@@ -262,11 +262,6 @@ fn concurrent_flags(runs: &[Run], now: u64) -> Vec<bool> {
     flags
 }
 
-pub fn daily(board: &Board, tasks: &[Task], days: u32, now: u64) -> Result<Value> {
-    let titles: HashMap<u32, &str> = tasks.iter().map(|t| (t.id, t.title.as_str())).collect();
-    daily_with_titles(board, &titles, days, now)
-}
-
 pub fn daily_with_titles(board: &Board, titles: &HashMap<u32, &str>, days: u32, now: u64) -> Result<Value> {
     let mut cache = DayCache::default();
     let (from_start, _, from) = cache.bounds(now.saturating_sub(u64::from(days.max(1) - 1) * 86_400));

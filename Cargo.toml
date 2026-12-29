@@ -21,7 +21,7 @@ members = [
 
 [dependencies]
 anyhow = "1"
-ctrlc = "3.4"
+ctrlc = { version = "3.4", features = ["termination"] }
 ed25519-dalek = { version = "2.2", default-features = false, features = ["std"] }
 sha2 = "0.10"
 getrandom = "0.3"

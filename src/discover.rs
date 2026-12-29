@@ -146,18 +146,22 @@ pub struct DiscoverConfig {
 impl DiscoverConfig {
     pub fn for_machine() -> Self {
         let mut cfg = Self::default();
-        if let Some(home) = user_home() {
+        let home = user_home();
+        if let Some(ref home) = home {
             let env_or = |var, sub: &str| env::var_os(var).filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| home.join(sub));
             cfg.claude_dirs.push(env_or("CLAUDE_CONFIG_DIR", ".claude"));
             collect_subdirs(&home.join(".claude-accounts"), &mut cfg.claude_dirs);
-            collect_subdirs(&home.join(".entomatica").join("sign-ins").join("claude"), &mut cfg.claude_dirs);
             cfg.codex_homes.push(env_or("CODEX_HOME", ".codex"));
             collect_subdirs(&home.join(".codex-accounts"), &mut cfg.codex_homes);
-            collect_subdirs(&home.join(".entomatica").join("sign-ins").join("codex"), &mut cfg.codex_homes);
             cfg.grok_homes.push(env_or("GROK_HOME", ".grok"));
             collect_subdirs(&home.join(".grok-accounts"), &mut cfg.grok_homes);
-            collect_subdirs(&home.join(".entomatica").join("sign-ins").join("grok"), &mut cfg.grok_homes);
             cfg.agy_stores.extend([home.join(".gemini").join("antigravity"), home.join(".gemini").join("antigravity-cli")]);
+        }
+        let ento_home = crate::home::dir().ok().or_else(|| home.as_ref().map(|h| h.join(".entomatica")));
+        if let Some(ref eh) = ento_home {
+            collect_subdirs(&eh.join("sign-ins").join("claude"), &mut cfg.claude_dirs);
+            collect_subdirs(&eh.join("sign-ins").join("codex"), &mut cfg.codex_homes);
+            collect_subdirs(&eh.join("sign-ins").join("grok"), &mut cfg.grok_homes);
         }
         #[cfg(target_os = "linux")] { cfg.proc_dir = Some(PathBuf::from("/proc")); }
         cfg.own_pids.insert(std::process::id());
@@ -251,11 +255,29 @@ fn live_pid<F: Fn(u32) -> bool>(v: &Value, own: &HashSet<u32>, is_alive: &F) -> 
     json_u64(v, "pid").and_then(|n| u32::try_from(n).ok()).filter(|&p| p > 0 && !own.contains(&p) && is_alive(p))
 }
 
+#[cfg(any(windows, test))]
 pub(crate) fn is_pid_recycled_windows(proc_filetime: u64, session_started_raw: u64) -> bool {
     const EPOCH_DIFF_SECS: u64 = 11_644_473_600;
     let proc_secs = (proc_filetime / 10_000_000).saturating_sub(EPOCH_DIFF_SECS);
     let session_secs = if session_started_raw > 10_000_000_000 { session_started_raw / 1000 } else { session_started_raw };
     proc_secs > session_secs.saturating_add(60)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn is_pid_recycled_linux(proc_secs: u64, session_started_raw: u64) -> bool {
+    let session_secs = if session_started_raw > 10_000_000_000 { session_started_raw / 1000 } else { session_started_raw };
+    proc_secs > session_secs.saturating_add(60)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_proc_start_secs(start_ticks: u64) -> Option<u64> {
+    // SAFETY: reads constant clock ticks per second from the OS.
+    let clk_tck = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok().filter(|&t| t > 0).unwrap_or(100);
+    static BOOT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let btime = (*BOOT.get_or_init(|| {
+        fs::read_to_string("/proc/stat").ok()?.lines().find_map(|l| l.strip_prefix("btime ")?.trim().parse::<u64>().ok())
+    }))?;
+    Some(btime.saturating_add(start_ticks / clk_tck))
 }
 
 fn pid_not_recycled(pid: u32, started_at: Option<u64>, proc_start: Option<&str>, verify_pid: bool) -> bool {
@@ -270,9 +292,15 @@ fn pid_not_recycled(pid: u32, started_at: Option<u64>, proc_start: Option<&str>,
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = started_at;
+        // User-owned agent processes always expose /proc/<pid>/stat; missing or another user's PID returns None.
+        let Some(actual) = crate::program::process_start(pid) else { return false };
         if let Some(expected) = proc_start.and_then(|s| s.parse::<u64>().ok()) {
-            if let Some(actual) = crate::program::process_start(pid) { return actual == expected; }
+            if actual != expected { return false; }
+        }
+        if let Some(st) = started_at {
+            if let Some(proc_secs) = linux_proc_start_secs(actual) {
+                if is_pid_recycled_linux(proc_secs, st) { return false; }
+            }
         }
         true
     }
@@ -342,7 +370,7 @@ pub fn claude_transcript_in(project: &Path, session_id: &str) -> Option<PathBuf>
 fn classify_proc(comm: &str, args: &[std::borrow::Cow<'_, str>]) -> Option<FoundProvider> {
     if comm == "codex" { return Some(FoundProvider::Codex); }
     if comm.starts_with("grok") { return Some(FoundProvider::Grok); }
-    if comm == "agy" { return Some(FoundProvider::Antigravity); }
+    if comm == "agy" || comm == "antigravity" { return Some(FoundProvider::Antigravity); }
     fn base_of(s: &str) -> &str { s.rsplit(['/', '\\']).next().unwrap_or(s) }
     if matches!(comm, "node" | "bun" | "deno" | "env") || comm.len() >= 15 {
         for arg in args.iter().skip(1).take(3) {
@@ -355,10 +383,29 @@ fn classify_proc(comm: &str, args: &[std::borrow::Cow<'_, str>]) -> Option<Found
             let b = base_of(first);
             if b == "codex" { return Some(FoundProvider::Codex); }
             if b.starts_with("grok") { return Some(FoundProvider::Grok); }
-            if b == "agy" { return Some(FoundProvider::Antigravity); }
+            if b == "agy" || b == "antigravity" { return Some(FoundProvider::Antigravity); }
         }
     }
     None
+}
+
+fn is_codex_non_interactive(args: &[std::borrow::Cow<'_, str>]) -> bool {
+    if args.is_empty() || args.iter().any(|a| a == "app-server") { return true; }
+    fn base_of(s: &str) -> &str { s.rsplit(['/', '\\']).next().unwrap_or(s) }
+    let mut i = 0;
+    if base_of(&args[i]) == "env" {
+        i += 1;
+        while i < args.len() && (args[i].starts_with('-') || args[i].contains('=')) { i += 1; }
+    }
+    if i >= args.len() { return true; }
+    let prog = base_of(&args[i]);
+    i += 1;
+    if matches!(prog, "node" | "bun" | "deno") {
+        while i < args.len() && args[i].starts_with('-') { i += 1; }
+        // Advance past the JS entrypoint script (e.g. .../codex.js).
+        if i < args.len() { i += 1; }
+    }
+    matches!(args.get(i).map(|s| s.as_ref()), Some("exec" | "review"))
 }
 
 fn scan_proc(repo: &RepoMatcher, cfg: &DiscoverConfig, grok_seen: &mut HashSet<String>, agy_seen: &mut HashSet<String>, report: &mut DiscoverReport) -> Vec<FoundSession> {
@@ -390,9 +437,7 @@ fn scan_proc(repo: &RepoMatcher, cfg: &DiscoverConfig, grok_seen: &mut HashSet<S
         let raw_cmd = fs::read(pdir.join("cmdline")).unwrap_or_default();
         let args: Vec<_> = raw_cmd.split(|&b| b == 0).filter(|s| !s.is_empty()).map(String::from_utf8_lossy).collect();
         let Some(kind) = classify_proc(&comm, &args) else { continue };
-        if kind == FoundProvider::Codex {
-            if args.is_empty() || args.iter().any(|a| a == "app-server") || matches!(args.get(1).map(|s| s.as_ref()), Some("exec" | "review")) { continue; }
-        }
+        if kind == FoundProvider::Codex && is_codex_non_interactive(&args) { continue; }
         let Some(cwd) = read_proc_link(&pdir.join("cwd"), fallback) else { continue };
         if !repo.matches(&cwd) { continue; }
         if kind == FoundProvider::Codex {
@@ -494,24 +539,16 @@ fn codex_rollout_status(file: &Path) -> FoundStatus {
     FoundStatus::Review
 }
 
-/// Non-Linux (Windows/macOS) active Codex rollout scanner: inspects recent rollouts in today's and
+/// Non-Linux (Windows) active Codex rollout scanner: inspects recent rollouts in today's and
 /// yesterday's `CODEX_HOME/sessions/YYYY/MM/DD` directories when a live Codex process exists.
+#[cfg(windows)]
 fn scan_codex_rollouts(repo: &RepoMatcher, cfg: &DiscoverConfig, verify_pid: bool, _report: &mut DiscoverReport) -> Vec<FoundSession> {
     const RECENT_SECS: u64 = 600;
-    let codex_pid: u32 = if verify_pid {
-        #[cfg(windows)]
-        {
-            let found = crate::program::everyone_named().into_iter()
-                .find(|(p, _, exe)| !cfg.own_pids.contains(p) && exe.to_ascii_lowercase().starts_with("codex"))
-                .map(|(p, _, _)| p);
-            let Some(p) = found else { return Vec::new() };
-            p
-        }
-        #[cfg(not(windows))]
-        { return Vec::new(); }
-    } else {
-        return Vec::new();
-    };
+    if !verify_pid { return Vec::new(); }
+    let Some(codex_pid) = crate::program::everyone_named().into_iter()
+        .find(|(p, _, exe)| !cfg.own_pids.contains(p) && exe.to_ascii_lowercase().starts_with("codex"))
+        .map(|(p, _, _)| p)
+    else { return Vec::new() };
     let now = now_u64();
     let days = [crate::history::day(now), crate::history::day(now.saturating_sub(86_400))];
     let mut out = Vec::new();
@@ -549,6 +586,12 @@ fn scan_codex_rollouts(repo: &RepoMatcher, cfg: &DiscoverConfig, verify_pid: boo
     out
 }
 
+#[cfg(not(windows))]
+fn scan_codex_rollouts(_repo: &RepoMatcher, _cfg: &DiscoverConfig, _verify_pid: bool, _report: &mut DiscoverReport) -> Vec<FoundSession> {
+    Vec::new()
+}
+
+#[cfg(windows)]
 fn read_codex_index_title(home: &Path, thread_id: &str) -> Option<String> {
     let idx = home.join("session_index.jsonl");
     for line in tail_lines(&idx, GROK_TAIL_BYTES)?.into_iter().rev() {
@@ -1098,5 +1141,62 @@ mod tests {
         let recycled_ft = (session_secs + 300 + EPOCH_DIFF) * 10_000_000;
         assert!(!is_pid_recycled_windows(same_ft, session_secs * 1000));
         assert!(is_pid_recycled_windows(recycled_ft, session_secs * 1000));
+    }
+
+    #[test]
+    fn linux_pid_recycled_guard_catches_newer_process() {
+        let session_secs = 1_766_850_000u64;
+        assert!(!is_pid_recycled_linux(session_secs, session_secs));
+        assert!(!is_pid_recycled_linux(session_secs + 60, session_secs * 1000));
+        assert!(is_pid_recycled_linux(session_secs + 61, session_secs));
+        assert!(is_pid_recycled_linux(session_secs + 300, session_secs * 1000));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_pid_not_recycled_rejects_missing_and_stale_sessions() {
+        assert!(!pid_not_recycled(u32::MAX / 2, None, None, true));
+        let me = std::process::id();
+        let now_secs = now_u64();
+        // Current process is alive and started near now -> not recycled for current timestamp.
+        assert!(pid_not_recycled(me, Some(now_secs), None, true));
+        // Current process started long after an old session's startedAt -> recycled!
+        assert!(!pid_not_recycled(me, Some(now_secs.saturating_sub(3600)), None, true));
+        // Mismatched proc_start ticks -> recycled!
+        assert!(!pid_not_recycled(me, None, Some("1"), true));
+    }
+
+    #[test]
+    fn classify_proc_matches_antigravity_and_filters_codex_subcommands() {
+        fn cows<'a>(xs: &[&'a str]) -> Vec<std::borrow::Cow<'a, str>> {
+            xs.iter().map(|s| std::borrow::Cow::Borrowed(*s)).collect()
+        }
+        assert_eq!(classify_proc("antigravity", &cows(&["/usr/bin/antigravity"])), Some(FoundProvider::Antigravity));
+        assert_eq!(classify_proc("agy", &cows(&["/usr/bin/agy"])), Some(FoundProvider::Antigravity));
+        assert!(is_codex_non_interactive(&cows(&["codex", "exec", "fix"])));
+        assert!(is_codex_non_interactive(&cows(&["codex", "review"])));
+        assert!(is_codex_non_interactive(&cows(&["node", "/usr/lib/node_modules/@openai/codex/bin/codex.js", "exec", "fix"])));
+        assert!(is_codex_non_interactive(&cows(&["node", "--no-warnings", "/opt/codex.js", "review"])));
+        assert!(is_codex_non_interactive(&cows(&["env", "FOO=1", "node", "/opt/codex.js", "exec"])));
+        assert!(!is_codex_non_interactive(&cows(&["node", "/usr/lib/node_modules/@openai/codex/bin/codex.js"])));
+        assert!(!is_codex_non_interactive(&cows(&["codex", "--model", "o3"])));
+    }
+
+    #[test]
+    fn for_machine_uses_entomatica_home_for_managed_sign_ins() {
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let eh = tmp.path().canonicalize().unwrap().join("ento-home");
+        let claude_acc = eh.join("sign-ins").join("claude").join("work");
+        let codex_acc = eh.join("sign-ins").join("codex").join("work");
+        let grok_acc = eh.join("sign-ins").join("grok").join("work");
+        for d in [&claude_acc, &codex_acc, &grok_acc] { fs::create_dir_all(d).unwrap(); }
+        let prev = env::var_os("ENTOMATICA_HOME");
+        env::set_var("ENTOMATICA_HOME", &eh);
+        let cfg = DiscoverConfig::for_machine();
+        match prev { Some(v) => env::set_var("ENTOMATICA_HOME", v), None => env::remove_var("ENTOMATICA_HOME") }
+        assert!(cfg.claude_dirs.contains(&claude_acc), "{:?}", cfg.claude_dirs);
+        assert!(cfg.codex_homes.contains(&codex_acc), "{:?}", cfg.codex_homes);
+        assert!(cfg.grok_homes.contains(&grok_acc), "{:?}", cfg.grok_homes);
     }
 }

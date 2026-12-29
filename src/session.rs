@@ -668,8 +668,14 @@ pub fn start(db: &mut Board, mut spec: Spec, detach: bool) -> Result<u8> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        // SAFETY: setsid is async-signal-safe and touches nothing shared with the parent.
-        unsafe { holder.pre_exec(|| { libc::setsid(); Ok(()) }); }
+        // SAFETY: setsid and signal(SIGINT, SIG_DFL) are async-signal-safe and touch only the child.
+        unsafe {
+            holder.pre_exec(|| {
+                libc::setsid();
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                Ok(())
+            });
+        }
     }
     #[cfg(windows)]
     let spawned = holder.spawn().or_else(|e| {

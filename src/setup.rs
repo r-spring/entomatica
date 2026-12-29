@@ -208,6 +208,7 @@ fn init_board_dir(dir: &Path, limit: u32) -> Result<bool> {
     if db_path.exists() { return Ok(false); }
     if !state.exists() { Board::init(dir, limit.max(1))?; return Ok(true); }
     ensure!(!is_symlink_or_reparse(&state), "Refusing symlink or reparse point at {}", state.display());
+    crate::util::path::ensure_private_dir(&state)?;
     let ignore = state.join(".gitignore");
     ensure!(!is_symlink_or_reparse(&ignore), "Refusing symlink or reparse point at {}", ignore.display());
     match OpenOptions::new().write(true).create_new(true).open(&ignore) {
@@ -222,17 +223,22 @@ fn init_board_dir(dir: &Path, limit: u32) -> Result<bool> {
         os.push(suf);
         let _ = fs::remove_file(PathBuf::from(os));
     };
-    let res = open_wal_db(&tmp, 5_000).and_then(|c| c.execute_batch(&format!(
-        "BEGIN IMMEDIATE; PRAGMA application_id = {}; {} PRAGMA user_version = {}; INSERT INTO settings(id, capacity) VALUES (1, {}); COMMIT; PRAGMA wal_checkpoint(TRUNCATE);",
-        crate::board::APP_ID, crate::board::BOARD_SCHEMA, crate::board::FORMAT, limit.max(1)
-    )).context("initializing Entomatica board schema"));
+    let res = open_wal_db(&tmp, 5_000).and_then(|c| {
+        crate::board::restrict_sqlite_perms(&tmp);
+        c.execute_batch(&format!(
+            "BEGIN IMMEDIATE; PRAGMA application_id = {}; {} PRAGMA user_version = {}; INSERT INTO settings(id, capacity) VALUES (1, {}); COMMIT; PRAGMA wal_checkpoint(TRUNCATE);",
+            crate::board::APP_ID, crate::board::BOARD_SCHEMA, crate::board::FORMAT, limit.max(1)
+        )).context("initializing Entomatica board schema")
+    });
     if let Err(err) = res { cleanup(&tmp); return Err(err); }
+    crate::board::restrict_sqlite_perms(&tmp);
     if db_path.exists() { cleanup(&tmp); return Ok(false); }
     if let Err(err) = fs::rename(&tmp, &db_path) {
         cleanup(&tmp);
         if db_path.exists() { return Ok(false); }
         return Err(err).with_context(|| format!("renaming {} to {}", tmp.display(), db_path.display()));
     }
+    crate::board::restrict_sqlite_perms(&db_path);
     Ok(true)
 }
 

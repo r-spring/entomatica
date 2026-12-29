@@ -118,7 +118,7 @@ fn is_excluded_helper_name(name: &str) -> bool {
     let base = base.strip_suffix(".exe").unwrap_or(&base);
     // Linux gives only the first 15 letters of a program's name.
     const CUT: usize = 15;
-    ["code", "code - insiders", "antigravity", "cursor", "explorer", "windowsterminal", "wt",
+    ["code", "code - insiders", "code-insiders", "claude", "codex", "grok", "agy", "antigravity", "cursor", "explorer", "windowsterminal", "wt",
         "openconsole", "conhost", "csrss", "services", "svchost", "wininit", "lsass",
         "alacritty", "kitty", "wezterm", "wezterm-gui", "ghostty", "foot", "konsole",
         "gnome-terminal", "gnome-terminal-server", "xfce4-terminal", "xterm", "tilix", "terminator",
@@ -136,17 +136,18 @@ pub(crate) fn kill_pid_tree(pid: u32) {
     #[cfg(unix)]
     if let Ok(p) = libc::pid_t::try_from(pid) {
         let root_start = program::started_at(p);
-        let desc = program::family(pid);
+        let mut desc = program::family(pid);
         let alive = |dp: libc::pid_t, st: Option<u64>| match st {
             Some(expected) => program::started_at(dp) == Some(expected),
             // SAFETY: signal 0 probes existence only.
             None => unsafe { libc::kill(dp, 0) == 0 },
         };
         let is_group_leader = unsafe { libc::getpgid(p) } == p;
+        let group_safe = || is_group_leader && root_start.is_none_or(|st| program::started_at(p).is_none_or(|actual| actual == st));
         if alive(p, root_start) {
             // SAFETY: verified live PID (and start time on Linux).
             unsafe {
-                if is_group_leader { libc::kill(-p, libc::SIGTERM); }
+                if group_safe() { libc::kill(-p, libc::SIGTERM); }
                 libc::kill(p, libc::SIGTERM);
             }
         }
@@ -157,15 +158,28 @@ pub(crate) fn kill_pid_tree(pid: u32) {
             }
         }
         let deadline = Instant::now() + Duration::from_millis(150);
-        while Instant::now() < deadline && (alive(p, root_start) || desc.iter().any(|&(dp, st)| alive(dp, st))) {
+        while Instant::now() < deadline
+            && (alive(p, root_start)
+                || desc.iter().any(|&(dp, st)| alive(dp, st))
+                || (group_safe() && unsafe { libc::kill(-p, 0) == 0 }))
+        {
             thread::sleep(Duration::from_millis(10));
+        }
+        let mut extra = Vec::new();
+        if alive(p, root_start) { extra.extend(program::family(pid)); }
+        for &(dp, st) in &desc {
+            if alive(dp, st) {
+                if let Ok(u) = u32::try_from(dp) { extra.extend(program::family(u)); }
+            }
+        }
+        for item in extra { if !desc.contains(&item) { desc.push(item); } }
+        if group_safe() {
+            // SAFETY: PGID still belongs to the original group even if the leader exited.
+            unsafe { libc::kill(-p, libc::SIGKILL); }
         }
         if alive(p, root_start) {
             // SAFETY: re-verified live PID.
-            unsafe {
-                if is_group_leader && libc::getpgid(p) == p { libc::kill(-p, libc::SIGKILL); }
-                libc::kill(p, libc::SIGKILL);
-            }
+            unsafe { libc::kill(p, libc::SIGKILL); }
         }
         for &(dp, st) in &desc {
             if alive(dp, st) {
@@ -194,13 +208,25 @@ fn is_interactive_shell_name(name: &str) -> bool {
 }
 
 /// Is this a provider's own program? Its session is the user's to end, and so is what it runs.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn is_provider_program(name: &str, cmd: &str) -> bool {
-    let base = name.to_ascii_lowercase();
+    let base = name.replace('\\', "/").rsplit('/').next().unwrap_or(name).to_ascii_lowercase();
     let base = base.strip_suffix(".exe").unwrap_or(&base);
     let cmd = cmd.replace('\\', "/").to_ascii_lowercase();
     ["claude", "codex", "grok", "agy", "antigravity"].contains(&base) || base.starts_with("entomatica")
-        || (matches!(base, "node" | "bun") && ["/@anthropic-ai/claude-code/", "/@openai/codex/"].iter().any(|p| cmd.contains(p)))
+        || (matches!(base, "node" | "bun" | "deno")
+            && ["/@anthropic-ai/claude-code/", "/@openai/codex/", "/@xai/grok", "/grok-cli/", "/@google/antigravity"]
+                .iter().any(|p| cmd.contains(p)))
+}
+
+#[cfg(target_os = "linux")]
+fn in_provider_tree(pid: u32, providers: &std::collections::HashSet<u32>, parents: &HashMap<u32, u32>) -> bool {
+    let (mut seen, mut cur) = (std::collections::HashSet::new(), Some(pid));
+    while let Some(p) = cur.filter(|p| seen.insert(*p)) {
+        if providers.contains(&p) { return true; }
+        cur = parents.get(&p).copied();
+    }
+    false
 }
 
 #[cfg(target_os = "linux")]
@@ -292,6 +318,7 @@ fn cleanup_worktree_helpers(project: &Path, id: u32, done: &mut Vec<String>) -> 
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::MetadataExt;
+        struct LinuxProc { pid: u32, start_time: u64, comm: String, exe_name: String, cmdline: String }
         // SAFETY: geteuid has no preconditions.
         let me = unsafe { libc::geteuid() };
         let (mut skip, mut pid) = (std::collections::HashSet::from([1u32]), std::process::id());
@@ -299,20 +326,40 @@ fn cleanup_worktree_helpers(project: &Path, id: u32, done: &mut Vec<String>) -> 
             let Some((ppid, _)) = linux_proc_stat(pid) else { break };
             pid = ppid;
         }
+        let mut parents: HashMap<u32, u32> = HashMap::new();
+        let mut providers: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut rows: Vec<LinuxProc> = Vec::new();
         for entry in fs::read_dir("/proc").into_iter().flatten().flatten() {
-            let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()).filter(|p| !skip.contains(p)) else { continue };
+            let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+            if pid <= 1 { continue; }
             if fs::metadata(format!("/proc/{pid}")).is_ok_and(|m| m.uid() != me) { continue; }
-            let Some((_, start_time)) = linux_proc_stat(pid) else { continue };
+            let Some((ppid, start_time)) = linux_proc_stat(pid) else { continue };
+            parents.insert(pid, ppid);
+            if skip.contains(&pid) { continue; }
             let comm = fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default().trim().to_owned();
-            if is_excluded_helper_name(&comm) { continue; }
+            let exe_name = fs::read_link(format!("/proc/{pid}/exe"))
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().trim_end_matches(" (deleted)").to_owned()))
+                .unwrap_or_default();
             let cmdline = fs::read(format!("/proc/{pid}/cmdline")).map(|b| String::from_utf8_lossy(&b).replace('\0', " ")).unwrap_or_default();
-            let cwd = fs::read_link(format!("/proc/{pid}/cwd")).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-            let cmd_hit = matches_worktree_target(&cmdline, &wt_norm);
-            let cwd_hit = !is_interactive_shell_name(&comm) && matches_worktree_target(&cwd, &wt_norm);
+            if is_provider_program(&comm, &cmdline) || (!exe_name.is_empty() && is_provider_program(&exe_name, &cmdline)) {
+                providers.insert(pid);
+            }
+            rows.push(LinuxProc { pid, start_time, comm, exe_name, cmdline });
+        }
+        for row in rows {
+            if is_excluded_helper_name(&row.comm)
+                || (!row.exe_name.is_empty() && is_excluded_helper_name(&row.exe_name))
+                || in_provider_tree(row.pid, &providers, &parents)
+            { continue; }
+            let cwd = fs::read_link(format!("/proc/{}/cwd", row.pid)).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+            let is_shell = is_interactive_shell_name(&row.comm) || (!row.exe_name.is_empty() && is_interactive_shell_name(&row.exe_name));
+            let cmd_hit = matches_worktree_target(&row.cmdline, &wt_norm);
+            let cwd_hit = !is_shell && matches_worktree_target(&cwd, &wt_norm);
             if cmd_hit || cwd_hit {
-                vlog(&format!("ending orphan helper pid {pid} ({comm}): {cmdline}"));
-                kill_pid_verified(pid, start_time);
-                killed.push(format!("{comm}#{pid}"));
+                vlog(&format!("ending orphan helper pid {} ({}): {}", row.pid, row.comm, row.cmdline));
+                kill_pid_verified(row.pid, row.start_time);
+                killed.push(format!("{}#{}", row.comm, row.pid));
             }
         }
     }
@@ -1349,7 +1396,7 @@ pub(crate) fn context_write_back(db: &mut Board, id: u32) {
             if let Err(e) = crate::context_store::append_obsidian_summary(&crate::context_store::ObsidianLink { folder, note }, &summary, true) { eprintln!("Obsidian write-back warning for #{id}: {e:#}"); }
         }
         crate::context_store::ContextLink::Asana { task_gid, write_back: true, .. } => {
-            let sources = [crate::context_store::TokenSource::default_env(), crate::context_store::TokenSource::secret_get("ASANA_TOKEN")];
+            let sources = crate::context_store::TokenSource::default_sources();
             let Ok(tok) = crate::context_store::resolve_asana_token(&sources).map_err(|e| eprintln!("Asana write-back skipped for #{id}: {e:#}")) else { return };
             let Ok(client) = crate::context_store::AsanaClient::new(tok).map_err(|e| eprintln!("Asana write-back skipped for #{id}: {e:#}")) else { return };
             if let Err(e) = client.post_completion_note(&task_gid, &summary, true) { eprintln!("Asana write-back warning for #{id}: {e:#}"); }
@@ -2426,9 +2473,19 @@ mod opt_tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_helper_exclusions_and_case_sensitive_paths() {
-        for name in ["alacritty", "kitty", "wezterm-gui", "gnome-terminal-server", "tmux", "zellij", "nvim", "emacs", "codium", "zed", "systemd", "dbus-daemon", "ssh-agent", "gpg-agent", "sshd", "entomatical-grok"] {
+        for name in ["alacritty", "kitty", "wezterm-gui", "gnome-terminal-server", "tmux", "zellij", "nvim", "emacs", "codium", "zed", "systemd", "dbus-daemon", "ssh-agent", "gpg-agent", "sshd", "entomatical-grok", "code-insiders", "claude", "codex", "grok", "agy"] {
             assert!(is_excluded_helper_name(name), "{name}");
         }
+        assert!(is_provider_program("claude", ""));
+        assert!(is_provider_program("node", "/usr/bin/node /usr/lib/node_modules/@anthropic-ai/claude-code/cli.js"));
+        assert!(is_provider_program("bun", "/home/u/.bun/bin/bun /opt/@openai/codex/bin/codex.js"));
+        assert!(!is_provider_program("node", "node server.js"));
+        let parents = HashMap::from([(200, 100), (300, 200), (400, 1)]);
+        let providers = std::collections::HashSet::from([100]);
+        assert!(in_provider_tree(100, &providers, &parents));
+        assert!(in_provider_tree(200, &providers, &parents));
+        assert!(in_provider_tree(300, &providers, &parents));
+        assert!(!in_provider_tree(400, &providers, &parents));
         assert!(matches_worktree_target("/work/Repo/.entomatica/worktrees/1", "/work/Repo/.entomatica/worktrees/1"));
         assert!(!matches_worktree_target("/work/repo/.entomatica/worktrees/1", "/work/Repo/.entomatica/worktrees/1"));
     }

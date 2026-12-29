@@ -297,7 +297,6 @@ impl<'a> Obj<'a> {
         if b.is_none() { e.push(format!("{} must be true or false.", self.label(k))); }
         b
     }
-    fn number(&self, e: &mut Errs, k: &str, low: u32, high: u32) -> Option<u32> { e.number(self.map.get(k), &self.label(k), low, high) }
 }
 
 fn value_ok(kind: InputKind, v: &InputValue) -> bool {

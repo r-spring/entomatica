@@ -360,20 +360,42 @@ pub(crate) fn end_patiently(child: &mut std::process::Child, patience: std::time
         let root_pid = child.id() as libc::pid_t;
         let root_start = started_at(root_pid);
         let root_alive = || root_start.map_or_else(|| unsafe { libc::kill(root_pid, 0) == 0 }, |st| started_at(root_pid) == Some(st));
+        let is_leader = unsafe { libc::getpgid(root_pid) } == root_pid;
+        let group_safe = || is_leader && root_start.is_none_or(|st| started_at(root_pid).is_none_or(|actual| actual == st));
         let mut fam = family(child.id());
         if !gone(child) && root_alive() {
-            // SAFETY: verified live child PID.
+            // SAFETY: verified live child PID (and group only when it leads its own PGID).
             unsafe {
+                if group_safe() {
+                    libc::kill(-root_pid, libc::SIGTERM);
+                    libc::kill(-root_pid, libc::SIGHUP);
+                }
                 libc::kill(root_pid, libc::SIGTERM);
                 libc::kill(root_pid, libc::SIGHUP);
             }
         }
         sig(&fam, libc::SIGTERM);
         sig(&fam, libc::SIGHUP);
-        while Instant::now() < deadline && !(gone(child) && fam.iter().all(|item| !alive(item))) {
+        while Instant::now() < deadline
+            && !(gone(child)
+                && fam.iter().all(|item| !alive(item))
+                && !(group_safe() && unsafe { libc::kill(-root_pid, 0) == 0 }))
+        {
             std::thread::sleep(Duration::from_millis(50));
         }
-        if !gone(child) { fam.extend(family(child.id())); }
+        // Re-scan descendants of both the child (if alive) and any surviving descendants before SIGKILL.
+        let mut extra = Vec::new();
+        if !gone(child) && root_alive() { extra.extend(family(child.id())); }
+        for &item in &fam {
+            if alive(&item) {
+                if let Ok(u) = u32::try_from(item.0) { extra.extend(family(u)); }
+            }
+        }
+        for item in extra { if !fam.contains(&item) { fam.push(item); } }
+        if group_safe() {
+            // SAFETY: PGID still belongs to the original group even if the leader exited.
+            unsafe { libc::kill(-root_pid, libc::SIGKILL); }
+        }
         sig(&fam, libc::SIGKILL);
         if !gone(child) && root_alive() {
             // SAFETY: verified live child PID.

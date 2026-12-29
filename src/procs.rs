@@ -341,11 +341,19 @@ fn script(command: &str) -> Option<String> {
     let low = command.to_ascii_lowercase();
     let at = [" -command ", " -c ", " -lc ", " -ic ", " /c ", " /s /c "].iter().filter_map(|f| low.find(f).map(|n| n + f.len())).min()?;
     let text = command.get(at..)?.trim();
-    // Claude Code runs `… && eval 'the command' …`.
-    let text = text.find("eval ").and_then(|n| { let rest = text[n + 5..].trim_start(); let q = rest.chars().next().filter(|c| matches!(c, '\'' | '"'))?; let rest = &rest[1..]; Some(&rest[..rest.rfind(&format!("{q} ")).or_else(|| rest.rfind(q)).unwrap_or(rest.len())]) }).unwrap_or(text);
+    // Claude Code runs `… && eval 'the command' …`. Also accept `\u{2019}` when a mixed-quote
+    // argv word was formatted by `procs_unix::format_cmdline`.
+    let text = text.find("eval ").and_then(|n| {
+        let rest = text[n + 5..].trim_start();
+        let q = rest.chars().next().filter(|c| matches!(c, '\'' | '"' | '\u{2019}'))?;
+        let rest = &rest[q.len_utf8()..];
+        let end = rest.rfind(&format!("{q} ")).or_else(|| rest.rfind(q)).unwrap_or(rest.len());
+        Some(&rest[..end])
+    }).unwrap_or(text);
     let text = text.trim();
     // One pair of quotes around all of it is the caller's, not the command's.
-    Some(['"', '\''].iter().find_map(|q| text.strip_prefix(*q)?.strip_suffix(*q)).unwrap_or(text).trim().to_owned())
+    let unwrapped = ['"', '\'', '\u{2019}'].iter().find_map(|q| text.strip_prefix(*q)?.strip_suffix(*q)).unwrap_or(text).trim();
+    Some(unwrapped.to_owned())
 }
 
 /// What kind of work a process is, and that in a few words.
@@ -522,5 +530,43 @@ mod tests {
         assert!(reader.all.values().all(|p| p.state == "ended"), "{text}");
         if cfg!(windows) { assert_eq!(find(shell).exit, Some(3)); }
         assert!(!text.contains("hunter2secret"), "{text}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_facts_preserve_claude_eval_script_and_sh_via_bash() {
+        // CORE-10: /bin/sh -> /usr/bin/bash preserves "sh" while regular bash keeps its exe path.
+        assert_eq!(base(&os::resolve_exe_path("/usr/bin/bash".into(), Some("sh"))), "sh");
+        assert_eq!(base(&os::resolve_exe_path("/usr/bin/bash".into(), Some("/bin/sh"))), "sh");
+        assert_eq!(base(&os::resolve_exe_path("/usr/bin/bash".into(), Some("-sh"))), "sh");
+        assert_eq!(base(&os::resolve_exe_path("/usr/bin/bash".into(), Some("bash"))), "bash");
+        assert_eq!(base(&os::resolve_exe_path("/usr/bin/dash".into(), Some("/bin/sh"))), "sh");
+
+        // CORE-7: format_cmdline output feeds cleanly into doing()/script() for both single-quoted
+        // and mixed-quote Claude Code eval wrappers.
+        let single = os::format_cmdline(&[
+            "/usr/bin/bash".into(), "-c".into(),
+            "source /x/snap.sh && eval 'npm run build' < /dev/null && pwd".into(),
+        ]);
+        assert_eq!(doing("bash", &single), ("shell", "npm run build".to_owned()));
+
+        let mixed = os::format_cmdline(&[
+            "/usr/bin/bash".into(), "-c".into(),
+            r#"source /x/snap.sh && eval 'echo "hello world"' < /dev/null && pwd"#.into(),
+        ]);
+        assert_eq!(doing("bash", &mixed), ("shell", r#"echo "hello world""#.to_owned()));
+
+        // Exercise real Linux Kept::facts() on a live bash subprocess.
+        let mut child = std::process::Command::new("bash")
+            .args(["-c", "source /dev/null && eval 'sleep 30' < /dev/null"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let facts = os::Kept::open(child.id()).expect("live bash process").facts();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(doing(&base(&facts.0), &facts.1), ("shell", "sleep 30".to_owned()), "facts={facts:?}");
     }
 }

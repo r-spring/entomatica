@@ -53,14 +53,41 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 #[cfg(unix)]
+const STALE_SOCKET_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[cfg(unix)]
+fn socket_owner_pid(name: &str, prefix: &str) -> Option<u32> {
+    let rest = name.strip_prefix(prefix)?.strip_prefix('p')?;
+    let (digits, _) = rest.split_once('-')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) { return None; }
+    digits.parse::<u32>().ok().filter(|&p| p > 0)
+}
+
+#[cfg(unix)]
 pub(crate) fn sweep_stale_sockets(dir: &std::path::Path, prefix: &str) {
+    sweep_stale_sockets_older_than(dir, prefix, STALE_SOCKET_GRACE);
+}
+
+#[cfg(unix)]
+fn sweep_stale_sockets_older_than(dir: &std::path::Path, prefix: &str, min_age: std::time::Duration) {
+    use std::os::unix::fs::FileTypeExt;
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name_s) = name.to_str() else { continue };
         if !name_s.starts_with(prefix) || !name_s.ends_with(".sock") { continue; }
         let p = entry.path();
-        if crate::util::path::is_symlink_or_reparse(&p) { continue; }
+        let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
+        if meta.file_type().is_symlink() || !meta.file_type().is_socket() { continue; }
+        if let Some(pid) = socket_owner_pid(name_s, prefix) {
+            // Never probe or unlink a socket owned by a live process (avoids mid-bind race and spurious connects).
+            if crate::program::process_start(pid).is_some() { continue; }
+        } else {
+            // Unnamed sockets (e.g. relay/bus sockets) require an age grace window so concurrent bind->listen cannot be unlinked.
+            let old_enough = min_age.is_zero()
+                || meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age >= min_age);
+            if !old_enough { continue; }
+        }
         if let Err(err) = std::os::unix::net::UnixStream::connect(&p) {
             if err.kind() == io::ErrorKind::ConnectionRefused {
                 let _ = std::fs::remove_file(&p);
@@ -71,16 +98,19 @@ pub(crate) fn sweep_stale_sockets(dir: &std::path::Path, prefix: &str) {
 
 #[cfg(unix)]
 pub(crate) fn private_socket_dir(preferred: Option<std::path::PathBuf>, file_name: &str) -> Result<std::path::PathBuf> {
-    let fits = |d: &std::path::Path| d.join(file_name).as_os_str().len() < 100;
+    let fits = |d: &std::path::Path| d.is_absolute() && d.join(file_name).as_os_str().len() < 100;
     if let Some(d) = preferred {
         if fits(&d) && crate::util::path::ensure_private_dir(&d).is_ok() {
             return Ok(d);
         }
     }
     if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-        let d = std::path::PathBuf::from(xdg).join("entomatica");
-        if fits(&d) && crate::util::path::ensure_private_dir(&d).is_ok() {
-            return Ok(d);
+        let xdg_path = std::path::PathBuf::from(xdg);
+        if xdg_path.is_absolute() {
+            let d = xdg_path.join("entomatica");
+            if fits(&d) && crate::util::path::ensure_private_dir(&d).is_ok() {
+                return Ok(d);
+            }
         }
     }
     // SAFETY: geteuid has no preconditions.
@@ -97,7 +127,7 @@ pub(crate) fn private_socket_dir(preferred: Option<std::path::PathBuf>, file_nam
 #[cfg(all(unix, not(test)))]
 pub fn endpoint() -> Result<Endpoint> {
     let tag = secret()?;
-    let file_name = format!("h-{}.sock", &tag[..24]);
+    let file_name = format!("h-p{}-{}.sock", std::process::id(), &tag[..16]);
     let dir = private_socket_dir(crate::home::folder("s").ok(), &file_name)?;
     sweep_stale_sockets(&dir, "h-");
     Ok(Endpoint { name: dir.join(file_name).to_string_lossy().into_owned(), token: secret()? })
@@ -422,20 +452,54 @@ mod tests {
         let _client = handle.join().unwrap();
         drop(server_stream);
         drop(listener);
-        // Dead socket should be swept by sweep_stale_sockets.
+
+        // Simulate crashed/SIGKILLed sockets left on disk (std::os::unix::net::UnixListener does not unlink on Drop).
+        let stale_path = dir.path().join("h-stale.sock");
+        let stale_l = std::os::unix::net::UnixListener::bind(&stale_path).unwrap();
+        drop(stale_l);
+        assert!(stale_path.exists());
+        // Fresh unnamed socket is protected by grace window against concurrent bind->listen races.
         sweep_stale_sockets(dir.path(), "h-");
-        assert!(!sock_path.exists());
-        // cleanup_endpoint removes non-symlink socket path.
-        let listener2 = listen(&ep).unwrap();
-        drop(listener2);
-        cleanup_endpoint(&ep);
-        assert!(!sock_path.exists());
+        assert!(stale_path.exists(), "fresh unnamed socket must be protected by grace window");
+        // Once past grace window, dead socket is swept.
+        sweep_stale_sockets_older_than(dir.path(), "h-", std::time::Duration::ZERO);
+        assert!(!stale_path.exists(), "aged dead socket must be swept");
+
+        // PID-tagged socket with live owner PID is never swept even if not listening; dead PID is swept immediately.
+        let live_sock = dir.path().join(format!("h-p{}-live.sock", std::process::id()));
+        let live_l = std::os::unix::net::UnixListener::bind(&live_sock).unwrap();
+        drop(live_l);
+        sweep_stale_sockets(dir.path(), "h-");
+        assert!(live_sock.exists(), "live owner PID socket must not be swept");
+        let _ = std::fs::remove_file(&live_sock);
+
+        let dead_sock = dir.path().join(format!("h-p{}-dead.sock", u32::MAX / 2));
+        let dead_l = std::os::unix::net::UnixListener::bind(&dead_sock).unwrap();
+        drop(dead_l);
+        sweep_stale_sockets(dir.path(), "h-");
+        assert!(!dead_sock.exists(), "dead owner PID socket should be swept immediately");
+
+        // cleanup_endpoint removes non-symlink socket path left behind on disk.
+        let leftover = dir.path().join("h-cleanup.sock");
+        let left_l = std::os::unix::net::UnixListener::bind(&leftover).unwrap();
+        drop(left_l);
+        assert!(leftover.exists());
+        cleanup_endpoint(&Endpoint { name: leftover.to_string_lossy().into_owned(), token: secret().unwrap() });
+        assert!(!leftover.exists());
     }
 
     #[test]
-    fn private_socket_dir_falls_back_when_preferred_is_too_long() {
+    fn private_socket_dir_falls_back_when_preferred_is_too_long_or_relative() {
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let long = std::path::PathBuf::from("/".to_owned() + &"a/".repeat(60));
         let chosen = private_socket_dir(Some(long), "h-0123456789abcdef01234567.sock").unwrap();
+        assert!(chosen.is_absolute());
         assert!(chosen.join("h-0123456789abcdef01234567.sock").as_os_str().len() < 100);
+
+        let prev_xdg = std::env::var_os("XDG_RUNTIME_DIR");
+        std::env::set_var("XDG_RUNTIME_DIR", "relative/runtime");
+        let rel = private_socket_dir(Some(std::path::PathBuf::from("relative/preferred")), "h-0123456789abcdef.sock").unwrap();
+        match prev_xdg { Some(v) => std::env::set_var("XDG_RUNTIME_DIR", v), None => std::env::remove_var("XDG_RUNTIME_DIR") }
+        assert!(rel.is_absolute(), "socket dir must always be absolute: {}", rel.display());
     }
 }

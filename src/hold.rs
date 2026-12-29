@@ -362,16 +362,22 @@ impl Session {
             if verified {
                 #[cfg(unix)]
                 if let Ok(pgid) = libc::pid_t::try_from(self.child_pid) {
-                    let desc = crate::program::family(self.child_pid);
+                    let mut desc = crate::program::family(self.child_pid);
                     let alive = |p: libc::pid_t, st: Option<u64>| match st {
                         Some(expected) => crate::program::started_at(p) == Some(expected),
                         // SAFETY: signal 0 probes existence only.
                         None => unsafe { libc::kill(p, 0) == 0 },
                     };
                     let is_leader = unsafe { libc::getpgid(pgid) } == pgid;
+                    let group_safe = || {
+                        is_leader
+                            && self.child_start.is_none_or(|expected| {
+                                crate::program::started_at(pgid).is_none_or(|actual| actual == expected)
+                            })
+                    };
                     // SAFETY: PTY child runs in its own session/process group; verified start time.
                     unsafe {
-                        if is_leader { libc::kill(-pgid, libc::SIGTERM); }
+                        if group_safe() { libc::kill(-pgid, libc::SIGTERM); }
                         libc::kill(pgid, libc::SIGTERM);
                     }
                     for &(dp, st) in &desc {
@@ -379,15 +385,27 @@ impl Session {
                     }
                     let deadline = Instant::now() + Duration::from_millis(400);
                     while Instant::now() < deadline
-                        && (alive(pgid, self.child_start) || desc.iter().any(|&(dp, st)| alive(dp, st)))
+                        && (alive(pgid, self.child_start)
+                            || desc.iter().any(|&(dp, st)| alive(dp, st))
+                            || (group_safe() && unsafe { libc::kill(-pgid, 0) == 0 }))
                     {
                         thread::sleep(Duration::from_millis(20));
                     }
-                    if alive(pgid, self.child_start) {
-                        unsafe {
-                            if is_leader && libc::getpgid(pgid) == pgid { libc::kill(-pgid, libc::SIGKILL); }
-                            libc::kill(pgid, libc::SIGKILL);
+                    // Re-scan descendants of any still-living leader or child before escalating to SIGKILL.
+                    let mut extra = Vec::new();
+                    if alive(pgid, self.child_start) { extra.extend(crate::program::family(self.child_pid)); }
+                    for &(dp, st) in &desc {
+                        if alive(dp, st) {
+                            if let Ok(u) = u32::try_from(dp) { extra.extend(crate::program::family(u)); }
                         }
+                    }
+                    for item in extra { if !desc.contains(&item) { desc.push(item); } }
+                    if group_safe() {
+                        // SAFETY: PGID still belongs to the original group even if the leader exited.
+                        unsafe { libc::kill(-pgid, libc::SIGKILL); }
+                    }
+                    if alive(pgid, self.child_start) {
+                        unsafe { libc::kill(pgid, libc::SIGKILL); }
                     }
                     for &(dp, st) in &desc {
                         if alive(dp, st) { unsafe { libc::kill(dp, libc::SIGKILL); } }
@@ -534,6 +552,9 @@ fn open(db: &Board, claim: &Claim, spec: &Spec, main: &SyncSender<Msg>) -> Resul
         return Err(err);
     }
     let plan = spec.attempt.and_then(|_| heard::Plan::new(db, claim.id, &spec.args, &cwd));
+    // Defensively restore default SIGINT disposition so PTY children never inherit SIG_IGN.
+    #[cfg(unix)]
+    unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL); }
     let mut child = pair.slave.spawn_command(cmd).map_err(|err| { wire::cleanup_endpoint(&endpoint); err }).with_context(|| format!("Unable to start {}", spec.program))?;
     drop(pair.slave);
     let (killer, pid) = (child.clone_killer(), child.process_id().unwrap_or(0));

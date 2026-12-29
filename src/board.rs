@@ -457,8 +457,31 @@ fn ensure_hot_indexes(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn restrict_sqlite_perms(db_path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for suf in ["", "-wal", "-shm"] {
+            let mut os = db_path.as_os_str().to_owned();
+            os.push(suf);
+            let p = PathBuf::from(os);
+            if let Ok(m) = fs::symlink_metadata(&p) {
+                if m.is_file() && !m.file_type().is_symlink() && (m.permissions().mode() & 0o077 != 0) {
+                    let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = db_path;
+}
+
 fn connect_with_flags(state: &Path, flags: OpenFlags) -> Result<Connection> {
-    let db = Connection::open_with_flags(state.join("board.sqlite3"), flags)?;
+    let db_path = state.join("board.sqlite3");
+    let db = Connection::open_with_flags(&db_path, flags)?;
+    if flags.contains(OpenFlags::SQLITE_OPEN_READ_WRITE) {
+        restrict_sqlite_perms(&db_path);
+    }
     db.busy_timeout(Duration::from_secs(5))?;
     db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-8000; PRAGMA mmap_size=67108864;")?;
     Ok(db)
@@ -536,10 +559,6 @@ fn pid_alive_verified(pid: Option<u32>, recorded_start: Option<u64>) -> bool {
     #[cfg(any(windows, target_os = "linux"))]
     return match crate::program::process_start(p) {
         Some(actual) => recorded_start.is_none_or(|expected| actual == expected),
-        #[cfg(target_os = "linux")]
-        // Treat EPERM from kill(p, 0) as alive when /proc/{pid}/stat is hidden; zombies/missing are dead.
-        None => i32::try_from(p).ok().is_some_and(|pid| unsafe { libc::kill(pid, 0) == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }),
-        #[cfg(windows)]
         None => false,
     };
     #[cfg(all(unix, not(target_os = "linux")))]
@@ -734,6 +753,7 @@ impl Board {
             File::create_new(state.join(".gitignore"))?.write_all(b"*\n")?;
             let db = connect(&state, true)?;
             ensure_journal(&db, true)?;
+            restrict_sqlite_perms(&state.join("board.sqlite3"));
             db.execute_batch(&format!("BEGIN IMMEDIATE; PRAGMA application_id = {APP_ID}; {BOARD_SCHEMA} PRAGMA user_version = {FORMAT};"))?;
             db.execute("INSERT INTO settings(id,capacity) VALUES (1,?1)", [limit])?;
             db.execute_batch("COMMIT")?;

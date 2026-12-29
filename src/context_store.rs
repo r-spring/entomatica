@@ -649,19 +649,20 @@ pub enum TokenSource { Env(String), Command { program: PathBuf, args: Vec<String
 impl TokenSource {
     pub fn default_env() -> Self { Self::Env("ASANA_PAT".to_owned()) }
     pub fn secret_get(name: impl Into<String>) -> Self { Self::Command { program: PathBuf::from("secret"), args: vec!["get".to_owned(), name.into()] } }
+    pub fn default_sources() -> Vec<Self> {
+        let mut sources = vec![Self::default_env(), Self::secret_get("ASANA_TOKEN")];
+        #[cfg(target_os = "linux")]
+        sources.push(Self::Command {
+            program: PathBuf::from("secret-tool"),
+            args: vec!["lookup".into(), "service".into(), "entomatica".into(), "account".into(), "asana".into()],
+        });
+        sources
+    }
 }
 
 pub fn resolve_asana_token(sources: &[TokenSource]) -> Result<AsanaToken> {
     let mut errors = Vec::new();
-    let mut all_sources = sources.to_vec();
-    #[cfg(target_os = "linux")]
-    if !all_sources.iter().any(|s| matches!(s, TokenSource::Command { program: p, .. } if p.as_os_str() == "secret-tool")) {
-        all_sources.push(TokenSource::Command {
-            program: PathBuf::from("secret-tool"),
-            args: vec!["lookup".into(), "service".into(), "entomatica".into(), "account".into(), "asana".into()],
-        });
-    }
-    for source in &all_sources {
+    for source in sources {
         match source {
             TokenSource::Env(var) => if let Ok(v) = env::var(var) { if !v.trim().is_empty() { return AsanaToken::new(v); } }
             TokenSource::Command { program: prog, args } => {

@@ -49,6 +49,15 @@ impl Split {
     }
 }
 
+fn has_win_drive(s: &str) -> bool {
+    let t = s.trim_start_matches(['"', '\'']);
+    let drive = |p: &str| {
+        let b = p.as_bytes();
+        b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+    };
+    drive(t) || t.split_once([':', '=']).is_some_and(|(_, rest)| drive(rest))
+}
+
 fn segments(command: &str) -> Vec<Segment> {
     let chars: Vec<char> = command.chars().collect();
     let (mut s, mut quote, mut at) = (Split::default(), None, 0);
@@ -59,16 +68,18 @@ fn segments(command: &str) -> Vec<Segment> {
             s.word.push(ch); s.raw.push(ch);
             if ch == open { quote = None; }
             else if open == '"' && ch == '\\' && (next == '"' || next == '\\') {
-                let win_path_like = cfg!(windows) || {
-                    let b = s.word.as_bytes();
-                    b.len() >= 3 && b[0] == b'"' && b[1].is_ascii_alphabetic() && b[2] == b':'
-                };
+                let win_path_like = cfg!(windows) || has_win_drive(&s.word);
                 let ends_path = win_path_like && next == '"' && chars.get(at + 1).copied().is_none_or(|c| c.is_whitespace() || ";|&)}".contains(c));
                 if !ends_path { s.word.push(next); s.raw.push(next); at += 1; }
             }
             continue;
         }
         match ch {
+            '\\' if !cfg!(windows) && next != '\0' && !has_win_drive(&s.word) => {
+                if next == '\n' { at += 1; }
+                else if next == '\r' && chars.get(at + 1) == Some(&'\n') { at += 2; }
+                else { s.word.push(ch); s.word.push(next); s.raw.push(ch); s.raw.push(next); at += 1; }
+            }
             '"' | '\'' => { quote = Some(ch); s.word.push(ch); s.raw.push(ch); }
             '\r' if next == '\n' => { s.end_segment(false); at += 1; }
             ';' | '\n' => s.end_segment(false),
@@ -83,7 +94,8 @@ fn segments(command: &str) -> Vec<Segment> {
     s.out
 }
 
-/// Removes balanced shell quotes (`"` and `'`) anywhere inside a token, catching tricks like `.e""nv` or `r'm'`.
+/// Removes balanced shell quotes (`"` and `'`) and unquoted POSIX backslash escapes anywhere
+/// inside a token, catching tricks like `.e""nv`, `r'm'`, `r\m`, or `.e\nv`.
 fn unquote(w: &str) -> String {
     let chars: Vec<char> = w.trim().chars().collect();
     let (mut out, mut quote, mut i) = (String::with_capacity(chars.len()), None::<char>, 0);
@@ -94,15 +106,17 @@ fn unquote(w: &str) -> String {
             Some(q) if ch == q => { quote = None; }
             Some('"') if ch == '\\' && i < chars.len() && matches!(chars[i], '"' | '\\' | '$' | '`') => {
                 // Keep trailing `\` before closing quote in Windows paths like `"C:\dir\"`.
-                let win_path_like = cfg!(windows) || {
-                    let b = out.as_bytes();
-                    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
-                };
+                let win_path_like = cfg!(windows) || has_win_drive(&out);
                 if win_path_like && chars[i] == '"' && i + 1 == chars.len() { out.push('\\'); quote = None; } else { out.push(chars[i]); }
                 i += 1;
             }
             Some(_) => out.push(ch),
             None if ch == '"' || ch == '\'' => { quote = Some(ch); }
+            None if !cfg!(windows) && ch == '\\' && i < chars.len() && !has_win_drive(&out) => {
+                if chars[i] == '\n' { i += 1; }
+                else if chars[i] == '\r' && chars.get(i + 1) == Some(&'\n') { i += 2; }
+                else { out.push(chars[i]); i += 1; }
+            }
             None => out.push(ch),
         }
     }
@@ -586,6 +600,25 @@ mod linux_tests {
     fn bash_trailing_backslash_does_not_hide_following_command() {
         assert!(bypass_hazard(r#"echo "foo\\" ; rm -rf /"#).is_some());
         assert!(bypass_hazard(r#"echo "foo\" bar"; rm -rf /"#).is_some());
+        assert!(bypass_hazard(r#"echo \" ; rm -rf /"#).is_some());
+        assert!(bypass_hazard(r#"echo \' ; rm -rf /"#).is_some());
+    }
+
+    #[test]
+    fn bash_unquoted_backslash_obfuscation_cannot_bypass_hazard() {
+        for cmd in [
+            r"r\m -rf /",
+            r"c\at .env",
+            r"cat .e\nv",
+            r"cat \.env",
+            r"g\it push --force",
+            r"g\it push -f origin main",
+            r"echo ok && r\m -rf ~",
+        ] {
+            assert!(bypass_hazard(cmd).is_some(), "{cmd} bypassed bypass_hazard");
+        }
+        // Legitimate escaped semicolon inside echo does not trigger a fake segment.
+        assert_eq!(bypass_hazard(r"echo foo\; bar"), None);
     }
 
     #[test]

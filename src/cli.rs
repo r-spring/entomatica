@@ -157,7 +157,7 @@ pub(crate) fn safe_transcript_path(raw: &Path) -> Option<PathBuf> {
     Some(canon)
 }
 fn asana_client() -> Result<context_store::AsanaClient> {
-    let src = [context_store::TokenSource::default_env(), context_store::TokenSource::secret_get("ASANA_TOKEN")];
+    let src = context_store::TokenSource::default_sources();
     context_store::AsanaClient::new(context_store::resolve_asana_token(&src)?)
 }
 fn verdict_opts(o: &Opts) -> Result<(Option<&'static str>, Option<String>)> { Ok((horizon::parse_verdict_flags(o.has("pass"), o.has("miss"))?, o.get("evidence"))) }
@@ -1600,7 +1600,15 @@ fn cmd_vault(db: &Board, args: &[OsString]) -> Result<()> {
     let (verb, mut raw) = (args.first().and_then(|s| s.to_str()).unwrap_or("show"), &args[..]);
     if !raw.is_empty() { raw = &raw[1..]; }
     match verb {
-        "show" => match vault::load_config(db)? { Some(d) => print_pretty(&d), None => { println!("No vault configured. Use  entomatica vault set --command CMD --target TARGET"); Ok(()) } },
+        "show" => {
+            let o = Opts::parse(raw, &[], &["json"])?;
+            ensure!(o.rest.is_empty(), "vault show takes no arguments");
+            match vault::load_config(db)? {
+                Some(d) => print_pretty(&d),
+                None if o.has("json") => print_pretty(&json!({ "configured": false })),
+                None => { println!("No vault configured. Use  entomatica vault set --command CMD --target TARGET"); Ok(()) }
+            }
+        }
         "set" => {
             let o = Opts::parse(raw, &["command", "target", "name", "args", "verify-args", "timeout"], &[])?;
             let mut overrides = vec![(vault::PREF_COMMAND, o.req("command", "Give --command CMD")?), (vault::PREF_TARGET, o.req("target", "Give --target TARGET")?)];

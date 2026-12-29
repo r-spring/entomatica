@@ -8,7 +8,33 @@ use ratatui::{
     layout::{Constraint::*, Layout, Rect}, style::{Color, Style, Stylize}, text::{Line, Span},
     widgets::{Block, Borders, List, ListItem, ListState, Padding, Paragraph, Wrap}, Frame,
 };
-use std::{env, fs, path::PathBuf, process::Command, time::{Duration, Instant}};
+use std::{env, fs, io, path::PathBuf, process::Command, time::{Duration, Instant}};
+#[cfg(unix)]
+use std::sync::atomic::{AtomicI32, Ordering};
+
+#[cfg(unix)]
+static TERM_SIG: AtomicI32 = AtomicI32::new(0);
+
+#[cfg(unix)]
+fn pending_term_signal() -> i32 { TERM_SIG.load(Ordering::SeqCst) }
+#[cfg(not(unix))]
+fn pending_term_signal() -> i32 { 0 }
+
+fn poll_event(timeout: Duration) -> io::Result<bool> {
+    match event::poll(timeout) {
+        Ok(ready) => Ok(ready),
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn read_event() -> io::Result<Option<Event>> {
+    match event::read() {
+        Ok(ev) => Ok(Some(ev)),
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(None),
+        Err(e) => Err(e),
+    }
+}
 
 const AGE_TICK: Duration = Duration::from_secs(30);
 
@@ -164,7 +190,7 @@ fn inspector(db: &Board, t: &Task, desk: &Desk) -> Result<Vec<Line<'static>>> {
     Ok(lines)
 }
 
-enum Action { Quit, New, Command(&'static str, u32) }
+enum Action { Quit, Terminated(i32), New, Command(&'static str, u32) }
 
 pub(super) fn needs_live_poll(board: &Snapshot) -> bool {
     board.tasks.iter().any(|t| {
@@ -195,9 +221,13 @@ fn browse(db: &mut Board, desk: &mut Desk, term: &mut ratatui::DefaultTerminal) 
     }
     let (mut refreshed, mut last_draw, mut dirty, mut size) = (Instant::now(), Instant::now(), true, Rect::default());
     loop {
+        let sig = pending_term_signal();
+        if sig != 0 { return Ok(Action::Terminated(sig)); }
         if desk.composing {
             if dirty { term.draw(|f| desk.draw_compose(f))?; (dirty, last_draw) = (false, Instant::now()); }
-            match event::read()? {
+            if !poll_event(Duration::from_millis(250))? { continue; }
+            let Some(ev) = read_event()? else { continue };
+            match ev {
                 Event::Resize(_, _) => dirty = true,
                 Event::Paste(txt) => { desk.draft.push_str(&txt.lines().map(clean).collect::<Vec<_>>().join("\n")); dirty = true; }
                 Event::Key(k) if k.kind != KeyEventKind::Release && !handle_text_key(&mut desk.draft, k.code, k.modifiers, &mut dirty) => match k.code {
@@ -228,8 +258,9 @@ fn browse(db: &mut Board, desk: &mut Desk, term: &mut ratatui::DefaultTerminal) 
             size = term.draw(|f| desk.draw(f, &board, &project, &rows, detail))?.area;
             (dirty, last_draw) = (false, Instant::now());
         }
-        if event::poll(Duration::from_millis(750))? {
-            match event::read()? {
+        if poll_event(Duration::from_millis(250))? {
+            let Some(ev) = read_event()? else { continue };
+            match ev {
                 Event::Resize(_, _) => dirty = true,
                 Event::Paste(txt) if desk.typing => { desk.query.push_str(&clean(&txt)); dirty = true; }
                 Event::Key(k) if k.kind != KeyEventKind::Release => {
@@ -324,16 +355,15 @@ pub(super) fn open(db: &mut Board) -> Result<()> {
         }
     }
     #[cfg(unix)]
-    extern "C" fn on_term_exit(sig: libc::c_int) {
-        // SAFETY: restore basic terminal flags and exit cleanly with signal code.
-        unsafe {
-            let mut msg = *b"\x1b[?2004l\x1b[?1049l\x1b[?25h";
-            let _ = libc::write(1, msg.as_mut_ptr().cast(), msg.len());
-            libc::_exit(128 + sig);
-        }
+    extern "C" fn on_term_signal(sig: libc::c_int) {
+        TERM_SIG.store(sig, Ordering::SeqCst);
     }
+    #[cfg(unix)]
+    extern "C" fn ignore_sigint(_: libc::c_int) {}
     let mut desk = Desk { mono: env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()), ..Desk::default() };
     loop {
+        #[cfg(unix)]
+        TERM_SIG.store(0, Ordering::SeqCst);
         let mut term = ratatui::try_init()?;
         let paste = execute!(stdout(), EnableBracketedPaste).is_ok();
         let paste_guard = PasteGuard(paste);
@@ -341,7 +371,7 @@ pub(super) fn open(db: &mut Board) -> Result<()> {
         let _term_sig = unsafe {
             let (mut pt, mut ph): (libc::sigaction, libc::sigaction) = (std::mem::zeroed(), std::mem::zeroed());
             let mut sa: libc::sigaction = std::mem::zeroed();
-            sa.sa_sigaction = on_term_exit as *const () as usize;
+            sa.sa_sigaction = on_term_signal as *const () as usize;
             sa.sa_flags = 0;
             libc::sigemptyset(&mut sa.sa_mask);
             let ot = (libc::sigaction(libc::SIGTERM, &sa, &mut pt) == 0).then_some(pt);
@@ -359,6 +389,10 @@ pub(super) fn open(db: &mut Board) -> Result<()> {
         let mut prompt_guard: Option<TempPromptFile> = None;
         match action? {
             Action::Quit => return Ok(()),
+            Action::Terminated(sig) => {
+                let _ = stdout().flush();
+                std::process::exit(128 + sig);
+            }
             Action::New => {
                 let prompt_file = db.state_dir().join("tmp").join(format!(".desk-prompt-{}-{}.txt", std::process::id(), hash::random_hex(8)?));
                 fsx::atomic_write_private(&prompt_file, desk.draft.trim().as_bytes())?;
@@ -378,13 +412,21 @@ pub(super) fn open(db: &mut Board) -> Result<()> {
                 cmd.arg(name).arg(id.to_string());
             }
         }
+        // Use a caught no-op SIGINT handler (not SIG_IGN) so the child automatically receives
+        // SIG_DFL across execve, and defensively reset SIGINT in pre_exec as well.
         #[cfg(unix)]
-        let _sigint_guard = unsafe {
-            let mut prev: libc::sigaction = std::mem::zeroed();
-            let mut ign: libc::sigaction = std::mem::zeroed();
-            ign.sa_sigaction = libc::SIG_IGN;
-            libc::sigemptyset(&mut ign.sa_mask);
-            SigRestore((libc::sigaction(libc::SIGINT, &ign, &mut prev) == 0).then_some(prev))
+        let _sigint_guard = {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: signal(SIGINT, SIG_DFL) is async-signal-safe and touches only the child.
+            unsafe { cmd.pre_exec(|| { libc::signal(libc::SIGINT, libc::SIG_DFL); Ok(()) }); }
+            unsafe {
+                let mut prev: libc::sigaction = std::mem::zeroed();
+                let mut sa: libc::sigaction = std::mem::zeroed();
+                sa.sa_sigaction = ignore_sigint as *const () as usize;
+                sa.sa_flags = libc::SA_RESTART;
+                libc::sigemptyset(&mut sa.sa_mask);
+                SigRestore((libc::sigaction(libc::SIGINT, &sa, &mut prev) == 0).then_some(prev))
+            }
         };
         let status = cmd.status();
         #[cfg(unix)]

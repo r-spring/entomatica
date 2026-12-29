@@ -159,6 +159,7 @@ fn title_of_body(body: &str, name: &str) -> String {
     name.strip_suffix(".md").unwrap_or(name).to_owned()
 }
 
+#[cfg(test)]
 fn title_of(text: &str, name: &str) -> String {
     title_of_body(strip_frontmatter(text).1, name)
 }

@@ -143,10 +143,6 @@ pub fn forget(provider: &str, account: &str) -> Result<bool> {
     }
 }
 
-pub fn accounts() -> Value {
-    accounts_for(&home::accounts().unwrap_or_default())
-}
-
 pub fn accounts_for(accounts: &[home::Account]) -> Value {
     Value::Array(accounts.iter().map(|account| {
         let mut row = serde_json::to_value(account).unwrap_or_default();

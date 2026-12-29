@@ -247,9 +247,6 @@ pub(crate) fn order_from(all: &Value, provider: &str) -> Vec<String> {
         .map(|a| a.iter().filter_map(|d| d.as_str().map(str::to_owned)).collect())
         .unwrap_or_default()
 }
-pub fn order(provider: &str) -> Vec<String> {
-    order_from(&read_orders(), provider)
-}
 pub fn place(order: &[String], dir: &str) -> usize { order.iter().position(|p| p == dir).unwrap_or(usize::MAX) }
 
 fn file_lock(path: &Path) -> Result<File> {
