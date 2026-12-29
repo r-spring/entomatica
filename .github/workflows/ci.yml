@@ -49,20 +49,22 @@ jobs:
           cargo --version
           node --version
       - name: Run Rust unit tests
-        run: cargo test --locked --lib
+        run: cargo test --workspace --locked --lib
+      - name: Test longhorizen workspace with all features
+        run: cargo test --locked -p longhorizen-core -p longhorizen-store -p longhorizen-embed --all-features
       - name: Test standalone terminals
         run: cargo test --locked --test standalone -- --exact independent_terminals --nocapture
       - name: Check Rust test targets
-        run: cargo check --locked --tests
+        run: cargo check --workspace --locked --tests
       - name: Lint with Clippy
-        run: cargo clippy --locked --all-targets
+        run: cargo clippy --workspace --locked --all-targets -- -D warnings
       - name: Check add-on system v2
         run: 'cargo test --locked --lib addons::'
       # Every engine test, with stand-ins for the providers' programs. Started by hand before a release:
       # gh workflow run CI --ref BRANCH
       - name: Test the whole engine
         if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
-        run: cargo test --locked --no-fail-fast
+        run: cargo test --workspace --locked --no-fail-fast
       - name: Test npm launcher
         run: node --test packages/npm/test.js
       - name: Test VS Code client

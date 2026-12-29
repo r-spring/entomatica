@@ -27,7 +27,7 @@ const folder = path.resolve(binBase, `${process.platform}-${process.arch}`);
 const programs = ['entomatica', 'entomatica-claude', 'entomatica-codex', 'entomatica-grok'].map((name) => path.join(folder, WINDOWS ? name + '.exe' : name));
 
 if (!fs.existsSync(programs[0])) {
-  console.error(`Entomatica: this package has no program for ${process.platform} on ${process.arch}, only for 64-bit Windows and Linux (x64).`);
+  console.error(`Entomatica: this package has no program for ${process.platform} on ${process.arch}, only for 64-bit Windows (x64) and Linux (x64, arm64).`);
   console.error('Build it from source instead: https://github.com/r-spring/entomatica/blob/main/docs/reference.md#build-and-install');
   process.exit(1);
 }

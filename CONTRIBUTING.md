@@ -37,6 +37,6 @@ All code in this repository is licensed under **GPL-3.0-only** (see `LICENSE`). 
 
 Run focused checks that cover what you changed, and note in your PR what remained untested:
 
-- Rust engine: `cargo check --locked --tests` (and the specific test covering your change)
+- Rust engine: `cargo check --workspace --locked --tests` (and the specific test covering your change)
 - VS Code client: `npm test` in `clients/vscode`
 - Privacy guard: `node tools/privacy-check.js --all`

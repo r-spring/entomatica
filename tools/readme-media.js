@@ -116,6 +116,24 @@ const GIFS = {
   }],
 };
 
+function launchOptions() {
+  const list = [];
+  const seen = new Set();
+  const addExec = (candidate) => {
+    if (!candidate || seen.has(candidate)) return;
+    seen.add(candidate);
+    if (fs.existsSync(candidate)) list.push({ executablePath: candidate });
+  };
+  addExec(process.env.CHROME_PATH);
+  list.push({}, { channel: 'chrome' });
+  if (process.platform === 'linux') {
+    for (const candidate of ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable']) {
+      addExec(candidate);
+    }
+  }
+  return list;
+}
+
 const rootResolved = path.resolve(root);
 const server = http.createServer((request, response) => {
   let reqPath;
@@ -139,11 +157,16 @@ const server = http.createServer((request, response) => {
 }).listen(0, '127.0.0.1', async () => {
   let browser;
   try {
-    try {
-      browser = await chromium.launch({});
-    } catch {
-      browser = await chromium.launch({ channel: 'chrome' });
+    let lastError;
+    for (const options of launchOptions()) {
+      try {
+        browser = await chromium.launch(options);
+        break;
+      } catch (err) {
+        lastError = err;
+      }
     }
+    if (!browser) throw lastError || new Error('No Chromium or Chrome found to launch');
     const wanted = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(GIFS);
     await Promise.all(wanted.map((name) => record(browser, 'http://127.0.0.1:' + server.address().port, name, ...GIFS[name])));
   } catch (error) {

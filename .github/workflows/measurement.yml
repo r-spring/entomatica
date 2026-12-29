@@ -1,7 +1,7 @@
 name: Measurement
 on:
   push:
-    branches: ['entomatica/**']
+    branches: ['main', 'entomatica/**']
     paths: ['src/measurement/**', 'tests/measurement/**', '.github/workflows/measurement.yml']
   pull_request:
     paths: ['src/measurement/**', 'tests/measurement/**', '.github/workflows/measurement.yml']
