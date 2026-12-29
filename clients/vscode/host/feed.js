@@ -10,7 +10,7 @@ const cp = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const { readSettings: cardTerminalSettings } = require('../card-terminal.js');
-const { endChild, isObj, parseJson, pipeJsonLines, reason, setTimer, stripErr } = require('../host-util.js');
+const { cliEnv, endChild, isObj, parseJson, pipeJsonLines, reason, setTimer, stripErr } = require('../host-util.js');
 const {
   ATTACH_MAX_BATCH_BYTES, ATTACH_MAX_BYTES, ATTACH_MAX_FILES, BLOCKED_ATTACH_EXT,
   CODEX_COOLDOWN_MS, IN_SESSION, LIM, MS, RE,
@@ -139,7 +139,7 @@ function createFeedMethods(rt) {
       // Why the last feeds could not open the board stays on the page until one can.
       this.setState(this.refused > 1 ? { folder: at.folder } : { mode: this.board ? 'board' : 'loading', folder: at.folder, error: '' });
       let child;
-      try { child = cp.spawn(at.cli, ['--project', at.root, 'follow', '--events', String(LIM.backlog)], { cwd: at.root, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] }); }
+      try { child = cp.spawn(at.cli, ['--project', at.root, 'follow', '--events', String(LIM.backlog)], { cwd: at.root, env: cliEnv(), windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] }); }
       catch (e) { return this.feedRefused('The entomatica command could not be started: ' + reason(e)); }
       const feed = { child, root: at.root, cli: at.cli, installed: installed(at.cli), greeted: false, live: false, said: '', lastBoardLine: '' };
       this.feed = feed; this.starting = true; this.watching = ''; this.detailing = ''; this.processing = '';

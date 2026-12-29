@@ -320,9 +320,27 @@ function guardTrustedCli(client, vscode, cliPath, webview, outType, verb) {
   return { root, cli, current, report };
 }
 
+const SESSION_ENV_KEYS = new Set(['ENTOMATICA_TASK', 'ENTOMATICA_ATTEMPT', 'ENTOMATICA_PROJECT']);
+
+function cliEnv(base = process.env) {
+  const out = {};
+  for (const [k, v] of Object.entries(base || {})) {
+    if (!SESSION_ENV_KEYS.has(k.toUpperCase())) out[k] = v;
+  }
+  return out;
+}
+
+function terminalClearEnv(base = process.env) {
+  const out = { ENTOMATICA_TASK: null, ENTOMATICA_ATTEMPT: null, ENTOMATICA_PROJECT: null };
+  for (const k of Object.keys(base || {})) {
+    if (SESSION_ENV_KEYS.has(k.toUpperCase())) out[k] = null;
+  }
+  return out;
+}
+
 function launchGuardedTerminal(vscode, name, cli, args, root, client) {
   if ([cli, ...args].some((s) => /\$\{|[\x00-\x1f\x7f\u0080-\u009f]/.test(s))) return client.warn('Choose a path without control characters or editor variables.');
-  vscode.window.createTerminal({ name, shellPath: cli, shellArgs: args, cwd: root, isTransient: true }).show();
+  vscode.window.createTerminal({ name, shellPath: cli, shellArgs: args, cwd: root, env: terminalClearEnv(), isTransient: true }).show();
 }
 
 function relaySetting(vscode, section, key) {
@@ -446,7 +464,7 @@ module.exports = {
   isObj, isPosInt, inside, stripErr, safeNonce, tmpFile, setTimer, isChildDone,
   parseVersion, compareVersions, atLeast,
   isFile, isFileAsync, isUncPath, samePath, parseJson, readJson, writeAtomicAsync, writeJsonAtomic, writeJsonAtomicAsync, reason, clampInt,
-  pipeJsonLines, endChild, defaultRelayMaxAgeMs, guardTrustedCli, launchGuardedTerminal,
+  pipeJsonLines, endChild, defaultRelayMaxAgeMs, guardTrustedCli, cliEnv, terminalClearEnv, launchGuardedTerminal,
   isLinuxZombie, relayBeside, readJsonc, relaySetting,
   readRelayAnnouncement, relayAnnounced, relayBefore, saveRelayBefore,
   relayConnectPlan, relayDisconnectPlan,

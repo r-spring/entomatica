@@ -23,7 +23,7 @@ const SETTINGS_HERE = require('../package.json').contributes.configuration.prope
 const agy = require('../antigravity.js');
 const grokPanel = require('../grok-panel.js');
 const {
-  atLeast, compareVersions, isFile, isLinuxZombie, isObj, isPosInt, isUncPath, parseJson, parseVersion,
+  atLeast, cliEnv, compareVersions, isFile, isLinuxZombie, isObj, isPosInt, isUncPath, parseJson, parseVersion,
   readJson, readJsonc, reason, samePath, stripErr, writeAtomicAsync,
 } = require('../host-util.js');
 
@@ -419,7 +419,7 @@ function exec(file, args, timeout = 15000) {
       r({ ok: !err, code: !err ? 0 : Number.isInteger(err.code) ? err.code : 1, stdout: String(out || ''), error: said || (err ? err.message : '') });
     };
     // Windows refuses a half-written program, or one its installer holds, by throwing here and not in the answer.
-    try { cp.execFile(file, args, { windowsHide: true, timeout, maxBuffer: 16 * 1024 * 1024 }, answer); } catch (err) { answer(err); }
+    try { cp.execFile(file, args, { env: cliEnv(), windowsHide: true, timeout, maxBuffer: 16 * 1024 * 1024 }, answer); } catch (err) { answer(err); }
   });
 }
 
@@ -442,7 +442,7 @@ function streamCommand(file, args, cwd, onLine) {
       resolve(res);
     };
     let child;
-    try { child = cp.spawn(file, args, { cwd, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }); }
+    try { child = cp.spawn(file, args, { cwd, env: cliEnv(), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }); }
     catch (e) { return done({ ok: false, code: 1, stdout: '', stderr: reason(e), error: reason(e) }); }
     for (const s of ['stdout', 'stderr']) if (child[s]) child[s].on('data', (c) => pump(s, c));
     child.on('error', (e) => done({ ok: false, code: 1, stdout: tails.stdout, stderr: tails.stderr, error: reason(e) }));

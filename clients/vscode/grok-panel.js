@@ -7,7 +7,7 @@
 
 const path = require('path');
 const {
-  inside, parseJson, samePath, setTimer, reason, relayBeside: utilRelayBeside, relaySetting, defaultRelayMaxAgeMs,
+  cliEnv, inside, parseJson, samePath, setTimer, reason, relayBeside: utilRelayBeside, relaySetting, defaultRelayMaxAgeMs,
   readRelayAnnouncement, relayAnnounced, relayBefore, relayConnectPlan, relayDisconnectPlan,
 } = require('./host-util');
 const { keepGrokRelayAsync, grokRelayIn } = require('./codex-relay');
@@ -108,7 +108,7 @@ async function disconnectGrokPanel(host) {
 }
 
 const ownerArgs = (root, id, pid, attach = false) => ['--project', root, 'panel', String(id), ...(attach ? ['--attach'] : []), '--window', String(pid)];
-const spawnGrokOwner = (cp, cli, root, id, pid, attach = false) => cp.spawn(cli, ownerArgs(root, id, pid, attach), { cwd: root, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+const spawnGrokOwner = (cp, cli, root, id, pid, attach = false) => cp.spawn(cli, ownerArgs(root, id, pid, attach), { cwd: root, env: cliEnv(), windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
 function checkSession(id) {
   if (typeof id !== 'string' || !SESSION_RE.test(id) || RESERVED_SESSION_RE.test(id)) throw new Error('This Grok session is not open in this window; open it in the Grok panel first.');
   return id;

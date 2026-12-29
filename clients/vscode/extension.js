@@ -24,7 +24,7 @@ const { CardTerminalHost, readSettings: cardTerminalSettings } = require('./card
 const { createReviewEditor, COMMANDS: REVIEW_COMMANDS } = require('./review-editor.js');
 const { NotificationRingBuffer } = require('./media/board/notifications.js');
 const grokPanel = require('./grok-panel.js');
-const { atLeast, isChildDone, isObj, parseJson, reason, relaySetting, setTimer } = require('./host-util.js');
+const { atLeast, isChildDone, isObj, parseJson, reason, relaySetting, setTimer, terminalClearEnv } = require('./host-util.js');
 const {
   ATTACH_MAX_BYTES, BASE_SCHEME, CODEX_KEY, CODEX_SEC, DEFER_WHEN_HIDDEN, HORIZON_SETTING,
   LIM, MS, PARTS, POLICY_PREF_MAP, POST_COALESCE_MS, PR_REFRESH_SETTING, PROVIDERS, RE,
@@ -282,7 +282,7 @@ class Client {
   openCliTerminal({ name, args, icon = 'layers', location, showPreserve }) {
     const root = this.root(), cli = cliPath();
     if (!root || !cli) return undefined;
-    const t = vscode.window.createTerminal({ name, shellPath: cli, shellArgs: ['--project', root, ...args], cwd: root, iconPath: new vscode.ThemeIcon(icon), isTransient: true, ...(location !== undefined ? { location } : {}) });
+    const t = vscode.window.createTerminal({ name, shellPath: cli, shellArgs: ['--project', root, ...args], cwd: root, env: terminalClearEnv(), iconPath: new vscode.ThemeIcon(icon), isTransient: true, ...(location !== undefined ? { location } : {}) });
     if (showPreserve !== undefined) t.show(showPreserve); else t.show();
     return t;
   }

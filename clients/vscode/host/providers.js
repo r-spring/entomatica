@@ -14,7 +14,7 @@ const agy = require('../antigravity.js');
 const grokPanel = require('../grok-panel.js');
 const { keepRelayAsync, keepWrapperAsync, keepGrokRelayAsync, relayIn, wrapperIn } = require('../codex-relay.js');
 const {
-  defaultRelayMaxAgeMs, endChild, inside, isFileAsync, isObj, isUncPath, parseJson, pipeJsonLines,
+  cliEnv, defaultRelayMaxAgeMs, endChild, inside, isFileAsync, isObj, isUncPath, parseJson, pipeJsonLines,
   reason, relayAnnounced, relayBefore, relayBeside, relayConnectPlan, relayDisconnectPlan,
   relaySetting, samePath, setTimer, stripErr, tmpFile, writeJsonAtomicAsync,
 } = require('../host-util.js');
@@ -305,7 +305,7 @@ function createProvidersMethods(rt) {
       let child;
       try {
         child = kind === 'grok' ? grokPanel.spawnGrokOwner(cp, cli, root, id, process.pid, attach)
-          : cp.spawn(cli, ['--project', root, 'panel', String(id), ...(attach ? ['--attach'] : []), ...(kind === 'codex' ? ['--window', String(process.pid)] : [])], { cwd: root, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+          : cp.spawn(cli, ['--project', root, 'panel', String(id), ...(attach ? ['--attach'] : []), ...(kind === 'codex' ? ['--window', String(process.pid)] : [])], { cwd: root, env: cliEnv(), windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
       } catch (e) { return { error: reason(e) }; }
       const owner = { id, kind, child, said: '', waiters: [], conversation: '', thread: '', session: '', told: '', running: false, settle: 0, missing: 0, closing: false, gone: false, quiet: false, title: '', folder: '', model: '', effort: '', orchestrator: undefined, sending: 0 };
       owner.first = this.ownerAnswer(owner, (m) => isObj(m.ready), MS.ready);

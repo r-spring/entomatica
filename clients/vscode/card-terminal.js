@@ -7,7 +7,7 @@
 const { EventEmitter } = require('events');
 const { StringDecoder } = require('string_decoder');
 const cp = require('child_process');
-const { atLeast, clampInt, endChild, reason, setTimer } = require('./host-util');
+const { atLeast, clampInt, cliEnv, endChild, reason, setTimer } = require('./host-util');
 
 const TAG = Object.freeze({ SIZE: 0x53, HISTORY: 0x48, OUTPUT: 0x4f, EXIT: 0x58, INPUT: 0x49, RESIZE: 0x52 });
 const HEADER = 5, LARGEST_OUT = 8 << 20, LARGEST_IN = 64 << 20, INPUT_CHUNK = 64 << 10;
@@ -127,7 +127,7 @@ class CardTerminalSession extends EventEmitter {
   start() {
     if (!this.id) throw new Error('A card terminal needs a task number that is a positive whole number');
     if (!this.cli) throw new Error('The entomatica command was not found');
-    const child = (this.child = this.spawnFn(this.cli, this.args(), { cwd: this.root || undefined, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] }));
+    const child = (this.child = this.spawnFn(this.cli, this.args(), { cwd: this.root || undefined, env: cliEnv(), windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] }));
     child.stdout.on('data', (c) => this.take(c));
     child.stderr.on('data', (c) => { this.stderr = (this.stderr + c.toString('utf8')).slice(-STDERR_KEPT); });
     child.stdin.on('error', () => {});

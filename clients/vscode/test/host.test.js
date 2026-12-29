@@ -76,7 +76,7 @@ const noFeed = () => {
 const refuseAll = { run: (argv, done) => setImmediate(() => done(new Error('refused'), '', 'Entomatica: no command in this test')), follow: noFeed };
 let command = refuseAll;
 cp.execFile = (file, args, options, done) => (command ? command.run(args, done) : realExecFile(file, args, options, done));
-cp.spawn = (file, args, options) => (command ? (command.spawn ? command.spawn(args) : command.follow(args)) : realSpawn(file, args, options));
+cp.spawn = (file, args, options) => (command ? (command.spawn ? command.spawn(args, options) : command.follow(args, options)) : realSpawn(file, args, options));
 
 function loadExtension(vscode) {
   const file = require.resolve('../extension.js');
@@ -4596,4 +4596,52 @@ test('Linux host parity: prepareClaudePanelResume expands ~, probes ENTOMATICA_H
   s.vscode.workspace.workspaceFolders = [{ uri: { scheme: 'file', fsPath: linkWs } }];
   assert.equal(s.client.isAllowedAgyFile(insideReal), true);
   assert.equal(s.client.isAllowedAgyFile(path.join(realWs, 'new-dir', 'future.js')), true);
+});
+
+test('extension host strips ENTOMATICA_TASK/ATTEMPT/PROJECT on follow, panel, and terminal launches while preserving ENTOMATICA_HOME', async (t) => {
+  const keys = ['ENTOMATICA_TASK', 'ENTOMATICA_ATTEMPT', 'ENTOMATICA_PROJECT'];
+  const prev = Object.fromEntries(keys.map((k) => [k, Object.hasOwn(process.env, k) ? process.env[k] : undefined]));
+  process.env.ENTOMATICA_TASK = '9';
+  process.env.ENTOMATICA_ATTEMPT = '2';
+  process.env.ENTOMATICA_PROJECT = '/tmp/other';
+  t.after(() => {
+    for (const k of keys) {
+      if (prev[k] === undefined) delete process.env[k];
+      else process.env[k] = prev[k];
+    }
+  });
+
+  const spawned = [];
+  const origSpawn = cp.spawn;
+  cp.spawn = (file, args, options) => {
+    spawned.push({ args, options });
+    return origSpawn(file, args, options);
+  };
+  t.after(() => { cp.spawn = origSpawn; });
+
+  const s = await open(t, true, { command: '0.34.3' });
+  const followSpawn = spawned.find((entry) => entry.args.includes('follow'));
+  assert.ok(followSpawn, 'expected follow spawn');
+  for (const k of keys) assert.equal(Object.hasOwn(followSpawn.options.env, k), false);
+  assert.equal(followSpawn.options.env.ENTOMATICA_HOME, process.env.ENTOMATICA_HOME);
+
+  const owner = s.client.spawnOwner(1, s.root, cliFile, 'antigravity');
+  const panelSpawn = spawned.find((entry) => entry.args.includes('panel'));
+  assert.ok(panelSpawn, 'expected panel spawn');
+  for (const k of keys) assert.equal(Object.hasOwn(panelSpawn.options.env, k), false);
+  assert.equal(panelSpawn.options.env.ENTOMATICA_HOME, process.env.ENTOMATICA_HOME);
+  owner.child.emit('close', 0);
+
+  s.client.openCliTerminal({ name: 'Test CLI', args: ['watch'] });
+  const term = s.terminals.at(-1);
+  assert.ok(term, 'expected terminal launch');
+  assert.deepEqual(term.options.env, {
+    ENTOMATICA_TASK: null,
+    ENTOMATICA_ATTEMPT: null,
+    ENTOMATICA_PROJECT: null,
+  });
+
+  assert.equal(process.env.ENTOMATICA_TASK, '9');
+  assert.equal(process.env.ENTOMATICA_ATTEMPT, '2');
+  assert.equal(process.env.ENTOMATICA_PROJECT, '/tmp/other');
 });
