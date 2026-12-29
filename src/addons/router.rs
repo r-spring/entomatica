@@ -7,12 +7,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const MAX_PENDING: usize = 1024;
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const MAX_QUEUE_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const MAX_STREAMS: usize = 16;
 pub(crate) const MAX_PAGE: usize = 200;
 const MAX_SNAPSHOTS: usize = 64;
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct StreamEvent {
     pub(crate) board_id: String,
@@ -26,13 +29,17 @@ pub(crate) struct StreamEvent {
 struct QueuedEvent {
     seq: u64,
     bytes: Vec<u8>,
+    #[cfg_attr(not(test), allow(dead_code))]
     coalesce_key: Option<(String, Capability, String)>,
 }
 
 struct StreamState {
     id: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     board_id: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     topics: Vec<Capability>,
+    #[cfg_attr(not(test), allow(dead_code))]
     next_seq: u64,
     last_sent_seq: u64,
     ack_seq: u64,
@@ -58,11 +65,13 @@ const fn can_ack(ack_seq: u64, sent_seq: u64, candidate: u64) -> Option<u64> {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[must_use]
 const fn would_overflow(len: usize, bytes: usize, add_bytes: usize) -> bool {
     len >= MAX_PENDING || bytes.saturating_add(add_bytes) > MAX_QUEUE_BYTES
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn encode_event_frame(
     stream_id: &str,
     seq: u64,
@@ -85,6 +94,7 @@ fn encode_event_frame(
     codec::encode(&msg).map_err(|_| "overflow")
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn encode_gap_frame(stream_id: &str, topic: Capability, reason: &str, lost: u64) -> Vec<u8> {
     let msg = json!({
         "method": "gap",
@@ -287,6 +297,7 @@ impl Router {
         }))
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn push_event(&mut self, ev: &StreamEvent) -> Result<(), &'static str> {
         if !ev.topic.is_stream_topic() || ev.revision > codec::MAX_COUNT {
             return Err("invalid_request");
@@ -416,11 +427,13 @@ impl Router {
         self.dropped
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     #[must_use]
     pub(crate) fn active_streams(&self) -> usize {
         self.streams.len()
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     #[must_use]
     pub(crate) fn subscribed_topics(&self) -> Vec<(String, Capability)> {
         let mut set = BTreeSet::new();

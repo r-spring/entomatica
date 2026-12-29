@@ -43,6 +43,7 @@ const USAGE_METRICS: &[&str] = &[
     "tool_wait_ms",
 ];
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Op {
@@ -447,6 +448,7 @@ pub(crate) fn project_activity_agent(task_id: u32, agent: &Value) -> Value {
 }
 
 /// Projects a Tier-2 `board.activity` `"context"` variant.
+#[cfg_attr(not(test), allow(dead_code))]
 #[must_use]
 pub(crate) fn project_activity_context(
     task_id: u32,

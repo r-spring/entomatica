@@ -292,6 +292,16 @@ impl CodexDriver {
         owner.record(&Told { title: Some(title), ..Told::default() });
     }
 
+    fn record_transcript_path(owner: &Owner<'_>) {
+        let id = owner.claim.id;
+        if owner.db.fact(id, "transcript.path").ok().flatten().is_some_and(|s| !s.trim().is_empty()) {
+            return;
+        }
+        if let Some((_, path)) = crate::agents::locate_transcript(owner.db, id) {
+            let _ = owner.db.set_fact(id, "transcript.path", &path.to_string_lossy());
+        }
+    }
+
     fn sync_index_title(owner: &mut Owner<'_>) {
         if owner.driver.thread.is_empty() || owner.db.named(owner.claim.id).unwrap_or(true) { return; }
         let thread = owner.driver.thread.clone();
@@ -450,6 +460,7 @@ impl PanelDriver for CodexDriver {
             ("turn/started", None) => {
                 owner.driver.turn = params["turn"]["id"].as_str().map(str::to_owned);
                 owner.busy = true; owner.driver.spoken = true; owner.reply.clear();
+                Self::record_transcript_path(owner);
                 if !std::mem::take(&mut owner.announced) { owner.working(); }
             }
             ("serverRequest/resolved", None) => {
@@ -488,6 +499,7 @@ impl PanelDriver for CodexDriver {
                     _ => owner.event(json!({ "hook_event_name": "Interrupt" })),
                 }
                 Self::sync_index_title(owner);
+                Self::record_transcript_path(owner);
                 if owner.interrupting.is_some() { return Some(owner.stop_immediate("you asked with entomatica stop, and Codex interrupted the turn")); }
             }
             ("thread/closed", None) => {
@@ -598,6 +610,7 @@ fn begin(owner: &mut Owner<'_>, opening: &Opening, sent: &mut bool) -> std::resu
     } else { owner.driver.thread = task.session.clone(); }
     let thread = owner.driver.thread.clone();
     owner.bind_conversation(&thread, "thread")?;
+    CodexDriver::record_transcript_path(owner);
     if let Some(name) = started_name.as_deref() { CodexDriver::apply_title(owner, name); }
     else if !task.session.is_empty() { CodexDriver::sync_index_title(owner); }
     // Its tab may be open from before, and then Codex's extension names it no more.

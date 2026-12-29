@@ -66,13 +66,13 @@ pub fn locate_and_read_usage(
     let found = match prov.as_str() {
         "claude" => {
             let cfg = config_dir.map(Path::to_path_buf).or_else(|| env_dir("CLAUDE_CONFIG_DIR"));
-            locate_cwd_log(cfg.as_deref(), ".claude", "projects", &format!("{sid}.jsonl"), None, worktree_path)
+            locate_cwd_log(cfg.as_deref(), ".claude", "projects", &format!("{sid}.jsonl"), None, worktree_path, CwdEncoding::Claude)
         }
         "codex" => locate_codex_log(sid, config_dir),
         "antigravity" => locate_antigravity_log(sid, config_dir),
         "grok" => {
             let cfg = config_dir.map(Path::to_path_buf).or_else(|| env_dir("GROK_HOME"));
-            locate_cwd_log(cfg.as_deref(), ".grok", "sessions", sid, Some("usage.json"), worktree_path)
+            locate_cwd_log(cfg.as_deref(), ".grok", "sessions", sid, Some("usage.json"), worktree_path, CwdEncoding::Grok)
         }
         _ => None,
     }?;
@@ -147,13 +147,74 @@ fn read_full_capped(path: &Path, max_bytes: usize) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
-fn locate_cwd_log(config_dir: Option<&Path>, dot: &str, sub: &str, child: &str, nested: Option<&str>, wt: Option<&Path>) -> Option<PathBuf> {
+#[derive(Clone, Copy)]
+enum CwdEncoding {
+    Claude,
+    Grok,
+}
+
+fn percent_encode_cwd(raw: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[usize::from(b >> 4)] as char);
+            out.push(HEX[usize::from(b & 0x0f)] as char);
+        }
+    }
+    out
+}
+
+fn encode_claude_cwd(raw: &str) -> String {
+    raw.chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+        .collect()
+}
+
+fn cwd_bucket_candidates(raw: &str, encoding: CwdEncoding) -> Vec<String> {
+    let mut out = Vec::with_capacity(4);
+    let mut push_unique = |s: String| {
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    };
+    match encoding {
+        CwdEncoding::Grok => {
+            push_unique(percent_encode_cwd(raw));
+            let forward = raw.replace('\\', "/");
+            if forward != raw {
+                push_unique(percent_encode_cwd(&forward));
+            }
+            push_unique(encode_path_segment(raw, false));
+            push_unique(encode_path_segment(raw, true));
+        }
+        CwdEncoding::Claude => {
+            push_unique(encode_claude_cwd(raw));
+            push_unique(encode_path_segment(raw, false));
+            push_unique(encode_path_segment(raw, true));
+        }
+    }
+    out
+}
+
+fn locate_cwd_log(
+    config_dir: Option<&Path>,
+    dot: &str,
+    sub: &str,
+    child: &str,
+    nested: Option<&str>,
+    wt: Option<&Path>,
+    encoding: CwdEncoding,
+) -> Option<PathBuf> {
     let root = config_dir.map(Path::to_path_buf).or_else(|| home_dir().map(|h| h.join(dot)))?.join(sub);
     let join = |b: PathBuf| nested.map_or_else(|| b.join(child), |f| b.join(child).join(f));
     if let Some(cwd) = wt {
         let raw = cwd.to_string_lossy();
-        for sp in [false, true] {
-            let p = join(root.join(encode_path_segment(&raw, sp)));
+        for bucket in cwd_bucket_candidates(&raw, encoding) {
+            let p = join(root.join(bucket));
             if p.is_file() { return Some(p); }
         }
     }
@@ -222,6 +283,52 @@ mod tests {
         assert!(!is_safe_session_id("a\\b"));
         assert_eq!(encode_path_segment("C:\\work\\repo", false), "C--work-repo");
         assert_eq!(encode_path_segment("C:\\my work\\repo.rs", true), "C--my-work-repo-rs");
+        assert_eq!(percent_encode_cwd("/srv/my_repo/work tree"), "%2Fsrv%2Fmy_repo%2Fwork%20tree");
+        assert_eq!(encode_claude_cwd("/srv/my_repo@v1/sub+dir"), "-srv-my-repo-v1-sub-dir");
+    }
+
+    #[test]
+    fn locate_cwd_log_direct_hits_linux_grok_and_claude_encodings() {
+        let base = std::env::temp_dir().join(format!("lh-cwd-enc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        // Grok: percent-encoded Linux path bucket (bypassing the 512-dir scan).
+        let grok_wt = Path::new("/srv/work_space/app repo");
+        let grok_bucket = percent_encode_cwd(&grok_wt.to_string_lossy());
+        let grok_usage = base.join("grok").join("sessions").join(&grok_bucket).join("sess-1").join("usage.json");
+        let created_grok = grok_usage.parent().is_some_and(|p| fs::create_dir_all(p).is_ok())
+            && fs::write(&grok_usage, r#"{"session":{"inputTokens":12,"outputTokens":8}}"#).is_ok();
+        assert!(created_grok);
+        let found_grok = locate_cwd_log(
+            Some(&base.join("grok")),
+            ".grok",
+            "sessions",
+            "sess-1",
+            Some("usage.json"),
+            Some(grok_wt),
+            CwdEncoding::Grok,
+        );
+        assert_eq!(found_grok.as_deref(), Some(grok_usage.as_path()));
+
+        // Claude: all non-ASCII-alphanumeric chars replaced with '-'.
+        let claude_wt = Path::new("/srv/my_project@2/feat+1");
+        let claude_bucket = encode_claude_cwd(&claude_wt.to_string_lossy());
+        let claude_log = base.join("claude").join("projects").join(&claude_bucket).join("sess-2.jsonl");
+        let created_claude = claude_log.parent().is_some_and(|p| fs::create_dir_all(p).is_ok())
+            && fs::write(&claude_log, "{\"message\":{\"id\":\"m1\",\"usage\":{\"input_tokens\":5,\"output_tokens\":3}}}\n").is_ok();
+        assert!(created_claude);
+        let found_claude = locate_cwd_log(
+            Some(&base.join("claude")),
+            ".claude",
+            "projects",
+            "sess-2.jsonl",
+            None,
+            Some(claude_wt),
+            CwdEncoding::Claude,
+        );
+        assert_eq!(found_claude.as_deref(), Some(claude_log.as_path()));
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

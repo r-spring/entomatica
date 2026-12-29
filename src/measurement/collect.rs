@@ -296,6 +296,7 @@ impl<'a> Collector<'a> {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn look(&mut self) -> Result<()> {
         let is_allowed = home::trusted_mark(&self.mark.0, &self.mark.1)
             && self.control.heard(self.generation)? == Some(Want::Run);
@@ -521,7 +522,10 @@ impl<'a> Collector<'a> {
         let main = match self.transcript_cache.get(&id) {
             Some((att, cached)) if *att == task.attempt => cached.clone(),
             _ => {
-                let Some((_, path)) = session::transcript(self.board, id) else { return Ok(()) };
+                let Some((_, path)) = session::transcript(self.board, id)
+                    .filter(|(_, p)| p.is_file())
+                    .or_else(|| crate::agents::locate_transcript(self.board, id))
+                else { return Ok(()) };
                 let Some(safe) = crate::cli::safe_transcript_path(&path) else { return Ok(()) };
                 self.transcript_cache.insert(id, (task.attempt, safe.clone()));
                 safe
@@ -635,9 +639,151 @@ impl Source {
         }
         // It can be caught half written. Then the next look reads it.
         let file = fsx::read_capped(path, USAGE_LIMIT).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-        if let Some(file) = file {
+            if let Some(file) = file {
             *seen = stamp;
             self.adapter.usage(&file, facts);
         }
+    }
+}
+
+#[cfg(test)]
+mod panel_fallback_tests {
+    use super::*;
+    use crate::board::Fields;
+
+    struct RestoreEnv(Vec<(&'static str, Option<std::ffi::OsString>)>);
+    impl RestoreEnv {
+        fn capture(keys: &[&'static str]) -> Self {
+            Self(keys.iter().map(|&k| (k, std::env::var_os(k))).collect())
+        }
+    }
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            for (k, v) in self.0.drain(..) {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn collector_reads_antigravity_codex_and_grok_without_transcript_path_fact() -> Result<()> {
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = RestoreEnv::capture(&["ENTOMATICA_HOME", "HOME", "CODEX_HOME", "GROK_HOME"]);
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let ento_home = root.join("ento");
+        let user_home = root.join("user");
+        let codex_home = root.join("codex");
+        let grok_home = root.join("grok");
+        let project = root.join("proj");
+        fs::create_dir_all(&project)?;
+        fs::create_dir_all(&user_home)?;
+        std::env::set_var("ENTOMATICA_HOME", &ento_home);
+        std::env::set_var("HOME", &user_home);
+        std::env::set_var("CODEX_HOME", &codex_home);
+        std::env::set_var("GROK_HOME", &grok_home);
+
+        Board::init(&project, 2)?;
+        let board = Board::open(&project)?;
+        let mut writer = Board::open(&project)?;
+        home::trust(&board)?;
+        let control = Control::of(&board)?;
+
+        let grant = Grant {
+            providers: Provider::ALL.to_vec(),
+            transcripts: true,
+            starts_counted: true,
+            unreviewed: true,
+            keep_days: 0,
+        };
+        let _owner = control.begin(&grant, 42)?;
+        let mut collector = Collector::new(&board, &control, grant, 42)?;
+        collector.look()?;
+
+        // 1) Antigravity task without `transcript.path` fact.
+        let agy_id = writer.add(Some("Agy task"), true, false, &Fields {
+            provider: Some("antigravity".into()),
+            place: Some("panel".into()),
+            ..Fields::default()
+        })?;
+        writer.conn().execute(
+            "UPDATE tasks SET state='running', attempt=1, session='agy-conv-1' WHERE id=?1",
+            [agy_id],
+        )?;
+        let agy_log = user_home.join(".gemini/antigravity/brain/agy-conv-1/.system_generated/logs/transcript.jsonl");
+        fs::create_dir_all(agy_log.parent().unwrap())?;
+        fs::write(
+            &agy_log,
+            "{\"created_at\":\"2099-01-01T00:00:01Z\",\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"model\":\"gemini-4\",\"input_tokens\":100,\"cache_read_tokens\":0,\"output_tokens\":40}\n",
+        )?;
+
+        // 2) Codex Panel task without `transcript.path` fact.
+        let codex_id = writer.add(Some("Codex panel task"), true, false, &Fields {
+            provider: Some("codex".into()),
+            place: Some("panel".into()),
+            ..Fields::default()
+        })?;
+        let codex_sid = "codex-panel-1";
+        writer.conn().execute(
+            "UPDATE tasks SET state='running', attempt=1, session=?2 WHERE id=?1",
+            rusqlite::params![codex_id, codex_sid],
+        )?;
+        let today = crate::history::day(crate::util::time::now_u64()).replace('-', "/");
+        let codex_dir = codex_home.join("sessions").join(today);
+        fs::create_dir_all(&codex_dir)?;
+        let codex_log = codex_dir.join(format!("rollout-2099-01-01T00-00-00-{codex_sid}.jsonl"));
+        fs::write(
+            &codex_log,
+            concat!(
+                "{\"timestamp\":\"2099-01-01T00:00:01Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-panel-1\",\"cli_version\":\"0.118.0\"}}\n",
+                "{\"timestamp\":\"2099-01-01T00:00:02Z\",\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5.4\"}}\n",
+                "{\"timestamp\":\"2099-01-01T00:00:03Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":50,\"cached_input_tokens\":10,\"output_tokens\":20,\"reasoning_output_tokens\":5,\"total_tokens\":70}}}}\n"
+            ),
+        )?;
+
+        // 3) Grok Panel task without `transcript.path` fact.
+        let grok_id = writer.add(Some("Grok panel task"), true, false, &Fields {
+            provider: Some("grok".into()),
+            place: Some("panel".into()),
+            ..Fields::default()
+        })?;
+        let grok_sid = "grok-panel-1";
+        writer.conn().execute(
+            "UPDATE tasks SET state='running', attempt=1, session=?2 WHERE id=?1",
+            rusqlite::params![grok_id, grok_sid],
+        )?;
+        let grok_dir = grok_home.join("sessions").join(crate::util::text::percent_encode(&project.to_string_lossy())).join(grok_sid);
+        fs::create_dir_all(&grok_dir)?;
+        fs::write(
+            grok_dir.join("events.jsonl"),
+            "{\"ts\":\"2099-01-01T00:00:01Z\",\"type\":\"turn_started\",\"session_id\":\"grok-panel-1\",\"model_id\":\"grok-4\"}\n{\"ts\":\"2099-01-01T00:00:02Z\",\"type\":\"turn_ended\",\"outcome\":\"completed\"}\n",
+        )?;
+        fs::write(
+            grok_dir.join("usage.json"),
+            "{\"session\":{\"inputTokens\":80,\"cachedReadTokens\":20,\"cacheCreationTokens\":0,\"outputTokens\":30,\"reasoningTokens\":5},\"turns\":[{\"turnNumber\":1,\"inputTokens\":80,\"cachedReadTokens\":20,\"cacheCreationTokens\":0,\"outputTokens\":30,\"reasoningTokens\":5,\"modelCalls\":1,\"modelUsage\":{\"grok-4\":1}}]}",
+        )?;
+
+        // Verify none of the three tasks has a `transcript.path` fact.
+        assert!(writer.fact(agy_id, "transcript.path")?.is_none());
+        assert!(writer.fact(codex_id, "transcript.path")?.is_none());
+        assert!(writer.fact(grok_id, "transcript.path")?.is_none());
+
+        collector.look()?;
+        collector.ledger.ended();
+        collector.flush()?;
+
+        let has_usage = |prefix: &str, out: u64| {
+            collector.records.iter().any(|r| {
+                r.source.starts_with(prefix)
+                    && matches!(&r.body, crate::measurement::record::Body::Usage(u) if u.output.value == Some(out))
+            })
+        };
+        assert!(has_usage("antigravity", 40), "missing antigravity usage: {:?}", collector.records);
+        assert!(has_usage("codex", 20), "missing codex usage: {:?}", collector.records);
+        assert!(has_usage("grok", 30), "missing grok usage: {:?}", collector.records);
+        Ok(())
     }
 }

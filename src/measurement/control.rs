@@ -79,7 +79,9 @@ impl Control {
     }
 
     fn lock_file(&self, name: &str) -> Result<File> {
-        Ok(File::options().read(true).write(true).create(true).truncate(false).open(self.folder.join(name))?)
+        let target = self.folder.join(name);
+        ensure!(!path::is_symlink_or_reparse(&target), "Refusing to lock through a link");
+        Ok(fsx::open_private_options().read(true).write(true).create(true).truncate(false).open(target)?)
     }
 
     /// The lock that the measuring process holds, or none while one does.

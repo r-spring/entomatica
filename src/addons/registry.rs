@@ -376,7 +376,7 @@ fn copy_bundle_atomic(
                 let mode = if unix_exec_rels.contains(rel.as_str()) {
                     base_mode | 0o700
                 } else {
-                    base_mode.max(0o600)
+                    base_mode | 0o600
                 };
                 let _ = fs::set_permissions(&target, fs::Permissions::from_mode(mode));
             }
@@ -826,7 +826,7 @@ pub(crate) fn uninstall(id: &str, delete_data: bool) -> Result<Value> {
     }
     let gf = grant_file(id)?;
     let _ = fsx::remove_if_exists(&gf);
-    let _ = super::supervisor::remove_runtime_logs(id);
+    let _ = super::supervisor::remove_runtime_state(id);
 
     let purged = if delete_data {
         purge_data(id)?["purged"].as_bool().unwrap_or(false)
@@ -845,11 +845,12 @@ pub(crate) fn list() -> Result<Value> {
     let mut items = Vec::with_capacity(reg.addons.len());
     for entry in reg.addons.values() {
         let grant = read_grant_opt(&entry.id).ok().flatten();
-        let panels = installed_root(entry)
+        let root = installed_root(entry);
+        let manifest = root
+            .as_ref()
             .and_then(|r| fsx::read_capped(&r.join("manifest.json"), MANIFEST_MAX_BYTES).ok())
-            .and_then(|b| manifest::parse_manifest(&b).ok())
-            .map(|m| m.ui.panels)
-            .unwrap_or_default();
+            .and_then(|b| manifest::parse_manifest(&b).ok());
+        let install_dir = root.map(|p| p.to_string_lossy().into_owned());
         items.push(json!({
             "id": entry.id,
             "name": entry.name,
@@ -862,11 +863,15 @@ pub(crate) fn list() -> Result<Value> {
             "state": entry.state,
             "enabled": entry.enabled,
             "auto_start": entry.auto_start,
+            "requires": manifest.as_ref().map(|m| &m.requires).cloned().unwrap_or_default(),
+            "optional": manifest.as_ref().map(|m| &m.optional).cloned().unwrap_or_default(),
             "grant_epoch": grant.as_ref().map_or(0, |g| g.grant_epoch),
             "granted": grant.as_ref().map(|g| &g.granted),
             "board_scope": grant.as_ref().map(|g| &g.board_scope),
             "retention": grant.as_ref().map(|g| g.retention.as_str()),
-            "panels": panels,
+            "panels": manifest.as_ref().map(|m| &m.ui.panels).cloned().unwrap_or_default(),
+            "slots": manifest.as_ref().map(|m| &m.ui.slots).cloned().unwrap_or_default(),
+            "install_dir": install_dir,
             "installed_at": entry.installed_at,
             "updated_at": entry.updated_at
         }));
@@ -932,6 +937,98 @@ mod tests {
             .join("example.exec-test/0.1.0/bin/linux-x64/demo");
         let mode = fs::symlink_metadata(&installed_bin)?.permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
+        Ok(())
+    }
+
+    #[test]
+    fn copy_bundle_atomic_preserves_exec_on_readonly_helpers() -> Result<()> {
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = RestoreHome(std::env::var_os("ENTOMATICA_HOME"));
+        let tmp = tempfile::tempdir()?;
+        let home = tmp.path().canonicalize()?;
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(src_dir.join("helpers"))?;
+        let ro_helper = src_dir.join("helpers/tool.sh");
+        fs::write(&ro_helper, b"#!/bin/sh\necho ok\n")?;
+        fs::set_permissions(&ro_helper, fs::Permissions::from_mode(0o555))?;
+        let ro_data = src_dir.join("helpers/readme.txt");
+        fs::write(&ro_data, b"hello\n")?;
+        fs::set_permissions(&ro_data, fs::Permissions::from_mode(0o444))?;
+        std::env::set_var("ENTOMATICA_HOME", &home);
+
+        let files = collect_bundle_files(&src_dir)?;
+        let exec_rels = BTreeSet::new();
+        copy_bundle_atomic("example.helper-exec", "0.1.0", &files, &exec_rels)?;
+
+        let installed_helper = installed_base()?
+            .join("example.helper-exec/0.1.0/helpers/tool.sh");
+        let helper_mode = fs::symlink_metadata(&installed_helper)?.permissions().mode() & 0o777;
+        assert_eq!(helper_mode, 0o700);
+
+        let installed_data = installed_base()?
+            .join("example.helper-exec/0.1.0/helpers/readme.txt");
+        let data_mode = fs::symlink_metadata(&installed_data)?.permissions().mode() & 0o777;
+        assert_eq!(data_mode, 0o600);
+        Ok(())
+    }
+
+    #[test]
+    fn uninstall_removes_runtime_json_and_list_exposes_panel_metadata() -> Result<()> {
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = RestoreHome(std::env::var_os("ENTOMATICA_HOME"));
+        let tmp = tempfile::tempdir()?;
+        let home = tmp.path().canonicalize()?;
+        std::env::set_var("ENTOMATICA_HOME", &home);
+
+        let bundle = tmp.path().join("bundle");
+        fs::create_dir_all(bundle.join("ui"))?;
+        fs::write(bundle.join("ui/panel.html"), b"<html></html>")?;
+        fs::write(
+            bundle.join("manifest.json"),
+            serde_json::to_vec_pretty(&json!({
+                "schema": 2,
+                "id": "example.panel-meta",
+                "name": "Panel Meta",
+                "version": "0.1.0",
+                "description": "Metadata contract test",
+                "publisher": { "name": "Test", "ed25519": null },
+                "mode": "companion",
+                "requires": ["telemetry.lifecycle", "ui.panel"],
+                "optional": ["ui.slots"],
+                "ui": {
+                    "panels": [{ "id": "main", "title": "Main Panel", "entry": "ui/panel.html", "placement": "tab" }],
+                    "slots": [{ "id": "pill", "mount": "bar.pill" }]
+                },
+                "storage": { "requested": false, "retention_options": ["volatile"], "default_retention": "volatile" }
+            }))?,
+        )?;
+        install(&bundle)?;
+
+        let listed = list()?;
+        let item = listed["addons"]
+            .as_array()
+            .and_then(|a| a.iter().find(|x| x["id"] == "example.panel-meta"))
+            .expect("addon in list");
+        assert_eq!(item["requires"], json!(["telemetry.lifecycle", "ui.panel"]));
+        assert_eq!(item["optional"], json!(["ui.slots"]));
+        assert_eq!(item["panels"][0]["entry"], "ui/panel.html");
+        assert_eq!(item["slots"][0]["id"], "pill");
+        assert!(item["install_dir"].as_str().is_some_and(|p| p.contains("example.panel-meta")));
+
+        // Touch runtime state via status, then uninstall and assert runtime/<id>.json is gone.
+        let status_val = super::super::supervisor::status(Some("example.panel-meta"))?;
+        assert_eq!(status_val["requires"], json!(["telemetry.lifecycle", "ui.panel"]));
+        assert_eq!(status_val["panels"][0]["entry"], "ui/panel.html");
+        assert_eq!(status_val["install_dir"], item["install_dir"]);
+
+        let rt_dir = addons_dir()?.join("runtime");
+        fs::create_dir_all(&rt_dir)?;
+        let rt_json = rt_dir.join("example.panel-meta.json");
+        fs::write(&rt_json, b"{}")?;
+        assert!(rt_json.exists());
+
+        uninstall("example.panel-meta", false)?;
+        assert!(!rt_json.exists());
         Ok(())
     }
 }

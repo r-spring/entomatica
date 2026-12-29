@@ -685,12 +685,16 @@ impl RawAttemptMeta {
     pub fn call(&self) -> Option<&str> { self.live_extra().and_then(|m| m.opt_str("call")).filter(|s| !s.is_empty()) }
     pub fn series(&self) -> Option<&str> { self.live_extra().and_then(|m| m.opt_str("series")) }
     pub fn side(&self) -> Option<&str> { self.live_extra().and_then(|m| m.opt_str("side")) }
+    #[cfg(feature = "standalone-hub")]
     pub fn factor(&self) -> Option<&str> { self.live_extra().and_then(|m| m.opt_str("factor")) }
+    #[cfg(feature = "standalone-hub")]
     pub fn source_receipt(&self) -> Option<i64> { self.live_extra().and_then(|m| m.i64("source_receipt")) }
     pub fn pilot_version(&self) -> Option<i64> { self.live_extra().and_then(|m| m.i64("pilot_version")) }
     pub fn reuse(&self) -> Option<i64> { self.live_extra().and_then(|m| m.i64("reuse")) }
     pub fn feedback(&self) -> Option<&str> { self.live_extra().and_then(|m| m.opt_str("feedback")) }
+    #[cfg(feature = "standalone-hub")]
     pub fn original_tokens(&self) -> Option<u64> { self.live_extra().and_then(|m| m.u64("original_tokens")) }
+    #[cfg(feature = "standalone-hub")]
     pub fn context_bytes(&self) -> Option<u64> { self.live_extra().and_then(|m| m.u64("context_bytes")) }
 
     fn from_map(ev: &EventRecord, d: Map<String, Value>, cohort: Cohort, is_import: bool) -> Self {

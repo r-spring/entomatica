@@ -5,7 +5,7 @@ use super::record::Record;
 use crate::util::{path, time::format_utc_day};
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -45,10 +45,8 @@ impl Store {
         ensure!(keep_days > 0, "Nothing may be kept");
         let file = self.folder.join(format!("{name}-{}-{keep_days}.jsonl", now.div_euclid(DAY)));
         ensure!(!path::is_symlink_or_reparse(&file), "Refusing to write through a link");
-        let mut options = OpenOptions::new();
+        let mut options = crate::util::fsx::open_private_options();
         options.append(true).create(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let mut lines = Vec::new();
         for record in records {
             serde_json::to_writer(&mut lines, record)?;

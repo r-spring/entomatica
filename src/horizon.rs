@@ -817,8 +817,10 @@ fn settled_task_ids_in_file(path: &Path) -> HashSet<u32> { read_telemetry_file_c
 fn append_telemetry_episode(dir: &Path, project: &Path, episode: &TelemetryEpisode) -> Result<()> {
     crate::util::path::ensure_private_dir(&telemetry_dir(dir))?;
     let path = telemetry_path(dir, project);
-    if fs::metadata(&path).map(|m| m.len()).unwrap_or(0) >= TELEMETRY_MAX_BYTES {
+    ensure!(!crate::util::path::is_symlink_or_reparse(&path), "Refusing to write symlinked telemetry log {}", path.display());
+    if fs::symlink_metadata(&path).map(|m| m.len()).unwrap_or(0) >= TELEMETRY_MAX_BYTES {
         let rotated = path.with_extension("jsonl.1");
+        ensure!(!crate::util::path::is_symlink_or_reparse(&rotated), "Refusing to rotate telemetry log over symlink {}", rotated.display());
         let _ = fs::rename(&path, rotated);
     }
     let mut buf = serde_json::to_vec(episode)?;
@@ -1348,5 +1350,33 @@ mod tests {
         assert!(DEPRECATION_NOTICE.contains("Ento-zon v2"));
         assert!(DEPRECATION_NOTICE.contains("entomatica measure"));
         assert!(DEPRECATION_NOTICE.contains("horizon checks"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn append_telemetry_episode_rejects_symlinks_on_log_and_rotation_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("horizon");
+        let project = tmp.path().join("proj");
+        fs::create_dir_all(&project).unwrap();
+        crate::util::path::ensure_private_dir(&telemetry_dir(&dir)).unwrap();
+
+        let ep = TelemetryEpisode { event_kind: EV_SETTLED.into(), task_id: 1, resolution: "finished".into(), ..Default::default() };
+        let path = telemetry_path(&dir, &project);
+        let decoy = tmp.path().join("decoy.jsonl");
+        fs::write(&decoy, b"secret\n").unwrap();
+
+        // Reject symlinked primary telemetry log.
+        std::os::unix::fs::symlink(&decoy, &path).unwrap();
+        assert!(append_telemetry_episode(&dir, &project, &ep).is_err());
+        fs::remove_file(&path).unwrap();
+
+        // Reject symlinked .jsonl.1 target during rotation.
+        let big = vec![b'x'; TELEMETRY_MAX_BYTES as usize + 16];
+        fs::write(&path, &big).unwrap();
+        let rotated = path.with_extension("jsonl.1");
+        std::os::unix::fs::symlink(&decoy, &rotated).unwrap();
+        assert!(append_telemetry_episode(&dir, &project, &ep).is_err());
+        assert_eq!(fs::read(&decoy).unwrap(), b"secret\n");
     }
 }

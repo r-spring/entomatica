@@ -23,20 +23,23 @@ use anyhow::{anyhow, ensure, Context, Result};
 use interprocess::local_socket::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
-#[cfg(windows)]
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::fs::TryLockError;
+#[cfg(unix)]
+use std::io::BufRead;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-#[cfg(windows)]
-use std::sync::Condvar;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 const CONTROL_ID: &str = "entomatica.control";
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(unix)]
+const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+const MAX_OUTBOX_FRAMES: usize = 256;
+const MAX_OUTBOX_BYTES: usize = 4 * 1024 * 1024;
 const HEALTH_TICK: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -44,11 +47,35 @@ pub(crate) struct BusInfo {
     pub(crate) v: u8,
     pub(crate) endpoint: String,
     pub(crate) pid: u32,
+    #[serde(default)]
+    pub(crate) process_start: Option<u64>,
     pub(crate) token: String,
 }
 
 pub(crate) fn bus_file() -> Result<PathBuf> {
     Ok(registry::addons_dir()?.join("bus.json"))
+}
+
+fn acquire_bus_lock() -> Result<std::fs::File> {
+    let lock_path = registry::addons_dir()?.join("bus.lock");
+    ensure!(
+        !path::is_symlink_or_reparse(&lock_path),
+        "Refusing to use symlinked bus.lock"
+    );
+    let file = fsx::open_private_options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("opening {}", lock_path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => {
+            anyhow::bail!("Another Entomatica Add-on Bus instance is already running")
+        }
+        Err(TryLockError::Error(err)) => Err(err).context("locking bus.lock"),
+    }
 }
 
 pub(crate) fn read_bus_file() -> Result<Option<BusInfo>> {
@@ -65,8 +92,15 @@ pub(crate) fn read_bus_file() -> Result<Option<BusInfo>> {
         return Ok(None);
     }
     #[cfg(any(windows, target_os = "linux"))]
-    if crate::program::process_start(info.pid).is_none() {
-        return Ok(None);
+    {
+        let Some(actual_start) = crate::program::process_start(info.pid) else {
+            return Ok(None);
+        };
+        if let Some(expected_start) = info.process_start {
+            if actual_start != expected_start {
+                return Ok(None);
+            }
+        }
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
@@ -95,11 +129,17 @@ fn write_bus_file(info: &BusInfo) -> Result<()> {
 }
 
 fn remove_bus_file(expected_pid: u32) {
-    if let Ok(Some(cur)) = read_bus_file() {
+    let Ok(f) = bus_file() else {
+        return;
+    };
+    if !f.exists() || path::is_symlink_or_reparse(&f) {
+        return;
+    }
+    // Read bus.json directly rather than via read_bus_file() so cleanup still deletes the file
+    // even if the Unix socket file was already unlinked by server.shutdown().
+    if let Ok(cur) = fsx::read_json_or_default::<BusInfo>(&f) {
         if cur.pid == expected_pid {
-            if let Ok(f) = bus_file() {
-                let _ = fsx::remove_if_exists(&f);
-            }
+            let _ = fsx::remove_if_exists(&f);
         }
     }
 }
@@ -126,15 +166,22 @@ pub(crate) fn make_endpoint() -> Result<Endpoint> {
     }
 }
 
+#[derive(Default)]
+struct OutboxState {
+    queue: VecDeque<Vec<u8>>,
+    bytes: usize,
+    closing: bool,
+}
+
 struct ClientSession {
     addon_id: String,
     manifest: Manifest,
     grant: Mutex<GrantRecord>,
     router: Mutex<Router>,
     send: Mutex<Pipe>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     pipe: Pipe,
-    #[cfg(windows)]
-    outbox: (Mutex<VecDeque<Vec<u8>>>, Condvar),
+    outbox: (Mutex<OutboxState>, Condvar),
     salts: Mutex<HashMap<String, [u8; 16]>>,
     accepted: AtomicU64,
     last_error: Mutex<Option<String>>,
@@ -150,31 +197,113 @@ impl ClientSession {
     }
 
     fn send_frame(&self, frame: Vec<u8>) -> Result<()> {
-        #[cfg(unix)]
-        {
-            self.write_frame_direct(&frame)
+        if self.closed.load(Ordering::Acquire) {
+            return Err(anyhow!("unavailable"));
         }
-        #[cfg(windows)]
-        {
+        let overflow = {
             let mut q = self.outbox.0.lock().map_err(|_| anyhow!("unavailable"))?;
-            q.push_back(frame);
-            drop(q);
-            self.outbox.1.notify_one();
-            Ok(())
+            if q.closing {
+                return Err(anyhow!("unavailable"));
+            }
+            if q.queue.len() >= MAX_OUTBOX_FRAMES
+                || q.bytes.saturating_add(frame.len()) > MAX_OUTBOX_BYTES
+            {
+                q.queue.clear();
+                q.bytes = 0;
+                q.closing = true;
+                true
+            } else {
+                q.bytes = q.bytes.saturating_add(frame.len());
+                q.queue.push_back(frame);
+                false
+            }
+        };
+        if overflow {
+            self.close();
+            return Err(anyhow!("unavailable"));
         }
+        self.outbox.1.notify_one();
+        Ok(())
+    }
+
+    fn close_with_json(&self, val: &Value) {
+        let Ok(frame) = codec::encode(val) else {
+            self.close();
+            return;
+        };
+        let immediate_close = {
+            let Ok(mut q) = self.outbox.0.lock() else {
+                self.close();
+                return;
+            };
+            if self.closed.load(Ordering::Acquire) || q.closing {
+                true
+            } else {
+                q.closing = true;
+                // Only enqueue the final frame when the client is not already backlogged.
+                // A stalled client with pending queued frames is closed immediately so
+                // shutdown/revocation never waits behind a full socket buffer.
+                if q.queue.is_empty() && frame.len() <= MAX_OUTBOX_BYTES {
+                    q.bytes = q.bytes.saturating_add(frame.len());
+                    q.queue.push_back(frame);
+                    false
+                } else {
+                    q.queue.clear();
+                    q.bytes = 0;
+                    true
+                }
+            }
+        };
+        self.outbox.1.notify_all();
+        if immediate_close {
+            self.close();
+        }
+    }
+
+    #[cfg(unix)]
+    fn run_writer(self: Arc<Self>) {
+        loop {
+            let next = {
+                let Ok(mut q) = self.outbox.0.lock() else {
+                    break;
+                };
+                loop {
+                    if let Some(frame) = q.queue.pop_front() {
+                        q.bytes = q.bytes.saturating_sub(frame.len());
+                        break Some(frame);
+                    }
+                    if q.closing || self.closed.load(Ordering::Acquire) {
+                        break None;
+                    }
+                    let Ok(guard) = self.outbox.1.wait(q) else {
+                        return;
+                    };
+                    q = guard;
+                }
+            };
+            let Some(frame) = next else {
+                break;
+            };
+            if self.write_frame_direct(&frame).is_err() {
+                break;
+            }
+        }
+        self.close();
     }
 
     #[cfg(windows)]
     fn drain_outbox(&self) -> Result<()> {
-        let pending = {
+        let (pending, closing) = {
             let mut q = self.outbox.0.lock().map_err(|_| anyhow!("unavailable"))?;
-            if q.is_empty() {
-                return Ok(());
-            }
-            std::mem::take(&mut *q)
+            let items = std::mem::take(&mut q.queue);
+            q.bytes = 0;
+            (items, q.closing)
         };
         for frame in pending {
             self.write_frame_direct(&frame)?;
+        }
+        if closing {
+            self.close();
         }
         Ok(())
     }
@@ -237,10 +366,14 @@ impl ClientSession {
 
     fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        if let Ok(mut q) = self.outbox.0.lock() {
+            q.closing = true;
+            q.queue.clear();
+            q.bytes = 0;
+        }
+        self.outbox.1.notify_all();
         #[cfg(unix)]
         wire::shutdown_pipe(&self.pipe);
-        #[cfg(windows)]
-        self.outbox.1.notify_all();
     }
 }
 
@@ -257,18 +390,23 @@ impl BusState {
 
     fn stop_all(&self) {
         self.running.store(false, Ordering::Release);
-        if let Ok(mut list) = self.clients.lock() {
-            for c in list.drain(..) {
-                let _ = c.send_json(&json!({
-                    "method": "shutdown",
-                    "params": { "reason": "host_exit" }
-                }));
-                c.close();
-            }
+        // Drain client list before any outbound signaling so `self.clients` is never held across I/O.
+        let snapshot: Vec<Arc<ClientSession>> = self
+            .clients
+            .lock()
+            .map(|mut list| list.drain(..).collect())
+            .unwrap_or_default();
+        let shutdown = json!({
+            "method": "shutdown",
+            "params": { "reason": "host_exit" }
+        });
+        for c in snapshot {
+            c.close_with_json(&shutdown);
         }
         self.wake_accept();
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn publish_event(&self, ev: &StreamEvent) {
         // Hard Tier-1 zero-leakage gate: never push any Tier-2 field on a Tier-1 topic.
         if ev.topic.tier() == 1 && !projection::is_tier1_safe_record(ev.topic, &ev.record) {
@@ -339,7 +477,7 @@ impl BusState {
                 }
                 _ => (Vec::new(), BoardScope::Specific(Vec::new())),
             };
-            let _ = client.send_json(&json!({
+            let notice = json!({
                 "method": "grants.changed",
                 "params": {
                     "grant_epoch": new_epoch,
@@ -347,8 +485,10 @@ impl BusState {
                     "board_scope": scope,
                     "reason": reason
                 }
-            }));
+            });
             if reason == "revoked" || reason == "disabled" {
+                client.close_with_json(&notice);
+            } else if client.send_json(&notice).is_err() {
                 client.close();
             }
         }
@@ -403,10 +543,12 @@ impl BusServer {
         &self.state.endpoint
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn publish_event(&self, ev: &StreamEvent) {
         self.state.publish_event(ev);
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn notify_grants_changed(&self, addon_id: &str, new_epoch: u64, reason: &str) {
         self.state.notify_grants_changed(addon_id, new_epoch, reason);
     }
@@ -416,6 +558,7 @@ impl BusServer {
         self.state.clients.lock().map(|l| l.len()).unwrap_or(0)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn has_subscribers(&self) -> bool {
         self.state.clients.lock().is_ok_and(|list| {
             list.iter().any(|c| {
@@ -558,13 +701,49 @@ fn write_stream_json(mut stream: &interprocess::local_socket::Stream, val: &Valu
     Ok(())
 }
 
+#[cfg(unix)]
+enum FrameRead {
+    Frame(Vec<u8>),
+    Overflow,
+    Eof,
+}
+
+#[cfg(unix)]
+fn read_client_frame(reader: &mut impl BufRead) -> FrameRead {
+    let mut frame = Vec::new();
+    let limit = (codec::MAX_FRAME_BYTES + 1) as u64;
+    match reader.take(limit).read_until(b'\n', &mut frame) {
+        Ok(0) => FrameRead::Eof,
+        Ok(_) => {
+            if frame.len() > codec::MAX_FRAME_BYTES
+                || (frame.len() == codec::MAX_FRAME_BYTES && frame.last() != Some(&b'\n'))
+            {
+                FrameRead::Overflow
+            } else if frame.last() != Some(&b'\n') {
+                FrameRead::Eof
+            } else {
+                FrameRead::Frame(frame)
+            }
+        }
+        Err(_) => FrameRead::Eof,
+    }
+}
+
 fn handle_connection(state: Arc<BusState>, stream: interprocess::local_socket::Stream) -> Result<()> {
     let _ = stream.set_recv_timeout(Some(HELLO_TIMEOUT));
     let _ = stream.set_send_timeout(Some(HELLO_TIMEOUT));
 
     let first_raw = match read_hello_frame(&stream) {
         Ok(b) => b,
-        Err(_) => return Ok(()),
+        Err(e) => {
+            if e.to_string().contains("overflow") {
+                let _ = write_stream_json(
+                    &stream,
+                    &reply_err(&Value::Null, "overflow", false, "Frame exceeds 256 KiB"),
+                );
+            }
+            return Ok(());
+        }
     };
     let hello = match codec::decode(&first_raw) {
         Ok(v) => v,
@@ -607,7 +786,7 @@ fn handle_connection(state: Arc<BusState>, stream: interprocess::local_socket::S
             ),
         )?;
         let _ = stream.set_recv_timeout(None);
-        let _ = stream.set_send_timeout(None);
+        let _ = stream.set_send_timeout(Some(HELLO_TIMEOUT));
         let mut link = Link::new(stream);
         handle_control_loop(&state, &mut link);
         return Ok(());
@@ -634,33 +813,8 @@ fn handle_connection(state: Arc<BusState>, stream: interprocess::local_socket::S
     let eff = effective_grants(&manifest, &grant);
     let boards = board_summaries(&manifest, &grant, epoch).unwrap_or_default();
 
-    let _ = stream.set_recv_timeout(None);
-    let _ = stream.set_send_timeout(None);
-    #[cfg(unix)]
-    let mut link = Link::new(stream);
-    #[cfg(windows)]
-    let link = Link::new(stream);
-    let pipe = link.send.clone();
     let board_scope = grant.board_scope.clone();
     let retention = grant.retention.clone();
-    let client = Arc::new(ClientSession {
-        addon_id: addon_id.to_owned(),
-        manifest,
-        grant: Mutex::new(grant),
-        router: Mutex::new(Router::new(epoch)),
-        send: Mutex::new(link.send),
-        pipe,
-        #[cfg(windows)]
-        outbox: (Mutex::new(VecDeque::new()), Condvar::new()),
-        salts: Mutex::new(HashMap::new()),
-        accepted: AtomicU64::new(0),
-        last_error: Mutex::new(None),
-        closed: AtomicBool::new(false),
-    });
-    if let Ok(mut list) = state.clients.lock() {
-        list.push(Arc::clone(&client));
-    }
-
     let hello_reply = reply_ok(
         &req_id,
         json!({
@@ -676,26 +830,76 @@ fn handle_connection(state: Arc<BusState>, stream: interprocess::local_socket::S
             "ui_host": "vscode"
         }),
     );
-    if let Err(e) = client.send_json(&hello_reply) {
-        state.remove_client(&client);
-        return Err(e);
-    }
+    write_stream_json(&stream, &hello_reply)?;
+
+    let _ = stream.set_recv_timeout(None);
+    #[cfg(unix)]
+    let _ = stream.set_send_timeout(Some(WRITE_TIMEOUT));
     #[cfg(windows)]
-    if let Err(e) = client.drain_outbox() {
-        state.remove_client(&client);
-        return Err(e);
+    let _ = stream.set_send_timeout(None);
+
+    #[cfg(unix)]
+    let mut link = Link::new(stream);
+    #[cfg(windows)]
+    let link = Link::new(stream);
+    let pipe = link.send.clone();
+    let client = Arc::new(ClientSession {
+        addon_id: addon_id.to_owned(),
+        manifest,
+        grant: Mutex::new(grant),
+        router: Mutex::new(Router::new(epoch)),
+        send: Mutex::new(link.send),
+        pipe,
+        outbox: (Mutex::new(OutboxState::default()), Condvar::new()),
+        salts: Mutex::new(HashMap::new()),
+        accepted: AtomicU64::new(0),
+        last_error: Mutex::new(None),
+        closed: AtomicBool::new(false),
+    });
+    if let Ok(mut list) = state.clients.lock() {
+        list.push(Arc::clone(&client));
     }
 
     // Main request loop: reads frames until EOF, shutdown, or revoke.
     #[cfg(unix)]
-    while state.running.load(Ordering::Acquire) && !client.closed.load(Ordering::Acquire) {
-        let raw = match codec::read_frame(&mut link.recv) {
-            Ok(b) => b,
-            Err(_) => break,
-        };
-        if !handle_client_frame(&state, &client, &raw) {
-            break;
+    {
+        let writer_client = Arc::clone(&client);
+        let writer_thread = thread::spawn(move || writer_client.run_writer());
+        let mut graceful_close = false;
+        while state.running.load(Ordering::Acquire) && !client.closed.load(Ordering::Acquire) {
+            match read_client_frame(&mut link.recv) {
+                FrameRead::Frame(raw) => {
+                    if !handle_client_frame(&state, &client, &raw) {
+                        break;
+                    }
+                }
+                FrameRead::Overflow => {
+                    client.close_with_json(&reply_err(
+                        &Value::Null,
+                        "overflow",
+                        false,
+                        "Frame exceeds 256 KiB",
+                    ));
+                    graceful_close = true;
+                    break;
+                }
+                FrameRead::Eof => break,
+            }
         }
+        state.remove_client(&client);
+        if !graceful_close {
+            let already_closing = client
+                .outbox
+                .0
+                .lock()
+                .map(|q| q.closing && !q.queue.is_empty())
+                .unwrap_or(false);
+            if !already_closing {
+                client.close();
+            }
+        }
+        let _ = writer_thread.join();
+        return Ok(());
     }
 
     // Windows synchronous named pipes serialize concurrent ReadFile + WriteFile in the kernel.
@@ -739,7 +943,8 @@ fn handle_connection(state: Arc<BusState>, stream: interprocess::local_socket::S
                     let Ok(guard) = client.outbox.0.lock() else {
                         break;
                     };
-                    if guard.is_empty()
+                    if guard.queue.is_empty()
+                        && !guard.closing
                         && state.running.load(Ordering::Acquire)
                         && !client.closed.load(Ordering::Acquire)
                     {
@@ -750,11 +955,10 @@ fn handle_connection(state: Arc<BusState>, stream: interprocess::local_socket::S
             }
         }
         let _ = client.drain_outbox();
+        client.close();
+        state.remove_client(&client);
+        Ok(())
     }
-
-    client.close();
-    state.remove_client(&client);
-    Ok(())
 }
 
 fn handle_client_frame(state: &Arc<BusState>, client: &Arc<ClientSession>, raw: &[u8]) -> bool {
@@ -1254,16 +1458,26 @@ fn collect_snapshot_rows(project_path: &std::path::Path, topic: Capability, mapp
 }
 
 pub(crate) fn serve_bus() -> Result<Value> {
+    let _bus_lock = acquire_bus_lock()?;
     let endpoint = make_endpoint()?;
     let pid = std::process::id();
     let info = BusInfo {
         v: PROTOCOL,
         endpoint: endpoint.name.clone(),
         pid,
+        process_start: crate::program::process_start(pid),
         token: endpoint.token.clone(),
     };
     let mut server = BusServer::start(endpoint)?;
     write_bus_file(&info)?;
+
+    struct BusFileGuard(u32);
+    impl Drop for BusFileGuard {
+        fn drop(&mut self) {
+            remove_bus_file(self.0);
+        }
+    }
+    let _file_guard = BusFileGuard(pid);
 
     let stop_state = Arc::clone(&server.state);
     let _ = ctrlc::set_handler(move || {
@@ -1275,8 +1489,9 @@ pub(crate) fn serve_bus() -> Result<Value> {
         thread::sleep(Duration::from_millis(250).min(HEALTH_TICK));
     }
 
-    server.shutdown();
+    // Remove bus.json before unlinking the socket and shutting down the listener.
     remove_bus_file(pid);
+    server.shutdown();
     Ok(json!({
         "v": PROTOCOL,
         "stopped": true,
@@ -1322,6 +1537,7 @@ fn control_call(method: &str, params: Value) -> Result<bool> {
     Ok(true)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn stop_via_control() -> Result<bool> {
     control_call("shutdown", json!({ "reason": "stop" }))
 }
@@ -1360,6 +1576,7 @@ mod tests {
             v: PROTOCOL,
             endpoint: home.join("missing.sock").to_string_lossy().into_owned(),
             pid: 1,
+            process_start: None,
             token: "tok".to_owned(),
         })?;
         assert!(read_bus_file()?.is_none());
@@ -1368,17 +1585,270 @@ mod tests {
         #[cfg(unix)]
         {
             let sock = home.join("missing.sock");
+            let pid = std::process::id();
+            let start = crate::program::process_start(pid);
             write_bus_file(&BusInfo {
                 v: PROTOCOL,
                 endpoint: sock.to_string_lossy().into_owned(),
-                pid: std::process::id(),
+                pid,
+                process_start: start,
                 token: "tok".to_owned(),
             })?;
             assert!(read_bus_file()?.is_none());
 
             std::fs::write(&sock, b"")?;
             assert!(read_bus_file()?.is_some());
+
+            // Mismatched process_start rejects PID reuse even when socket exists.
+            if let Some(s) = start {
+                write_bus_file(&BusInfo {
+                    v: PROTOCOL,
+                    endpoint: sock.to_string_lossy().into_owned(),
+                    pid,
+                    process_start: Some(s.wrapping_add(1)),
+                    token: "tok".to_owned(),
+                })?;
+                assert!(read_bus_file()?.is_none());
+            }
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_filesystem_socket_shutdown_removes_both_bus_json_and_sock() -> Result<()> {
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = RestoreHome(std::env::var_os("ENTOMATICA_HOME"));
+        let tmp = tempfile::tempdir()?;
+        let home = tmp.path().canonicalize()?;
+        std::env::set_var("ENTOMATICA_HOME", &home);
+
+        let sock_dir = wire::private_socket_dir(Some(home.join("addons")), "bus-test.sock")?;
+        let sock_path = sock_dir.join(format!("bus-fs-{}.sock", &wire::secret()?[..12]));
+        let ep = Endpoint {
+            name: sock_path.to_string_lossy().into_owned(),
+            token: hash::random_hex(32)?,
+        };
+        let pid = std::process::id();
+        let mut server = BusServer::start(Endpoint {
+            name: ep.name.clone(),
+            token: ep.token.clone(),
+        })?;
+        assert!(sock_path.exists());
+
+        write_bus_file(&BusInfo {
+            v: PROTOCOL,
+            endpoint: ep.name.clone(),
+            pid,
+            process_start: crate::program::process_start(pid),
+            token: ep.token.clone(),
+        })?;
+        assert!(bus_file()?.exists());
+        assert!(read_bus_file()?.is_some());
+
+        // Even if shutdown() unlinks the socket first, remove_bus_file() must still delete bus.json.
+        server.shutdown();
+        assert!(!sock_path.exists());
+        remove_bus_file(pid);
+        assert!(!bus_file()?.exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bus_singleton_lock_rejects_second_instance() -> Result<()> {
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = RestoreHome(std::env::var_os("ENTOMATICA_HOME"));
+        let tmp = tempfile::tempdir()?;
+        let home = tmp.path().canonicalize()?;
+        std::env::set_var("ENTOMATICA_HOME", &home);
+
+        let guard = acquire_bus_lock()?;
+        assert!(acquire_bus_lock().is_err());
+        drop(guard);
+        assert!(acquire_bus_lock().is_ok());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stalled_unix_client_does_not_deadlock_publish_revoke_or_shutdown() -> Result<()> {
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = RestoreHome(std::env::var_os("ENTOMATICA_HOME"));
+        let tmp = tempfile::tempdir()?;
+        let home = tmp.path().canonicalize()?;
+        std::env::set_var("ENTOMATICA_HOME", &home);
+
+        // Install + enable a companion add-on with telemetry.lifecycle.
+        let proj = tempfile::tempdir()?;
+        let proj_dir = proj.path().canonicalize()?;
+        Board::init(&proj_dir, 2)?;
+        let board = Board::open(&proj_dir)?;
+        home::trust(&board)?;
+        let board_id = board.pref("board")?.expect("board id");
+
+        let bundle = tempfile::tempdir()?;
+        std::fs::write(
+            bundle.path().join("manifest.json"),
+            serde_json::to_vec_pretty(&json!({
+                "schema": 2,
+                "id": "example.stalled-probe",
+                "name": "Stalled Probe",
+                "version": "0.1.0",
+                "description": "Stalled reader test",
+                "publisher": { "name": "Test", "ed25519": null },
+                "mode": "companion",
+                "requires": ["telemetry.lifecycle"],
+                "optional": [],
+                "storage": { "requested": false, "retention_options": ["volatile"], "default_retention": "volatile" }
+            }))?,
+        )?;
+        registry::install(bundle.path())?;
+        registry::enable(
+            "example.stalled-probe",
+            &["telemetry.lifecycle".to_owned()],
+            false,
+            Some(&board_id),
+            false,
+            Some("volatile"),
+        )?;
+
+        let ep = make_endpoint()?;
+        let mut server = BusServer::start(Endpoint {
+            name: ep.name.clone(),
+            token: ep.token.clone(),
+        })?;
+
+        // Client 1: subscribes and then NEVER reads again (stalled reader).
+        let stalled_stream = wire::connect(&ep)?;
+        let _ = stalled_stream.set_recv_timeout(Some(Duration::from_secs(5)));
+        let mut stalled = Link::new(stalled_stream);
+        let hello = codec::encode(&json!({
+            "id": "h1",
+            "method": "hello",
+            "params": { "protocol": 2, "token": ep.token, "addon_id": "example.stalled-probe", "version": "0.1.0", "mode": "companion", "nonce": "n1" }
+        }))?;
+        stalled.send.write_all(&hello)?;
+        stalled.send.flush()?;
+        let _ = codec::read_frame(&mut stalled.recv)?;
+        let sub = codec::encode(&json!({
+            "id": "s1",
+            "method": "subscribe",
+            "params": { "board_id": board_id, "topics": ["telemetry.lifecycle"] }
+        }))?;
+        stalled.send.write_all(&sub)?;
+        stalled.send.flush()?;
+        let _ = codec::read_frame(&mut stalled.recv)?;
+
+        // Client 2: healthy reader that keeps draining events.
+        let healthy_stream = wire::connect(&ep)?;
+        let _ = healthy_stream.set_recv_timeout(Some(Duration::from_secs(5)));
+        let mut healthy = Link::new(healthy_stream);
+        healthy.send.write_all(&hello)?;
+        healthy.send.flush()?;
+        let _ = codec::read_frame(&mut healthy.recv)?;
+        healthy.send.write_all(&sub)?;
+        healthy.send.flush()?;
+        let _ = codec::read_frame(&mut healthy.recv)?;
+
+        // Flood large events (~32 KiB each * 64 = ~2 MiB, far exceeding the Unix socket buffer)
+        // while `stalled` never reads. Publishing, revoking, and shutdown must all stay fast.
+        let payload = "x".repeat(32 * 1024);
+        let t0 = std::time::Instant::now();
+        for rev in 1..=64u64 {
+            server.publish_event(&StreamEvent {
+                board_id: board_id.clone(),
+                topic: manifest::Capability::TelemetryLifecycle,
+                op: projection::Op::Upsert,
+                revision: rev,
+                coalesce_key: None,
+                record: json!({
+                    "task_id": format!("t_{rev}"),
+                    "event_id": format!("e_{rev}"),
+                    "revision": rev,
+                    "state": "running",
+                    "elapsed_ms": rev,
+                    "pad": payload
+                }),
+            });
+        }
+        assert!(t0.elapsed() < Duration::from_secs(2), "publish_event blocked on stalled client");
+
+        // Healthy client still receives events immediately.
+        let ev = codec::decode(&codec::read_frame(&mut healthy.recv)?)?;
+        assert_eq!(ev["method"], "event");
+
+        // Revoke + shutdown must complete promptly without deadlocking on `stalled`.
+        let t1 = std::time::Instant::now();
+        server.notify_grants_changed("example.stalled-probe", 99, "revoked");
+        server.shutdown();
+        assert!(t1.elapsed() < Duration::from_secs(2), "revoke/shutdown deadlocked on stalled client");
+        drop(stalled);
+        drop(healthy);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn oversized_unix_frame_returns_overflow_error_frame() -> Result<()> {
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = RestoreHome(std::env::var_os("ENTOMATICA_HOME"));
+        let tmp = tempfile::tempdir()?;
+        let home = tmp.path().canonicalize()?;
+        std::env::set_var("ENTOMATICA_HOME", &home);
+
+        let bundle = tempfile::tempdir()?;
+        std::fs::write(
+            bundle.path().join("manifest.json"),
+            serde_json::to_vec_pretty(&json!({
+                "schema": 2,
+                "id": "example.overflow-probe",
+                "name": "Overflow Probe",
+                "version": "0.1.0",
+                "description": "Overflow frame test",
+                "publisher": { "name": "Test", "ed25519": null },
+                "mode": "companion",
+                "requires": ["telemetry.lifecycle"],
+                "optional": [],
+                "storage": { "requested": false, "retention_options": ["volatile"], "default_retention": "volatile" }
+            }))?,
+        )?;
+        registry::install(bundle.path())?;
+        registry::enable(
+            "example.overflow-probe",
+            &["telemetry.lifecycle".to_owned()],
+            false,
+            None,
+            false,
+            Some("volatile"),
+        )?;
+
+        let ep = make_endpoint()?;
+        let mut server = BusServer::start(Endpoint {
+            name: ep.name.clone(),
+            token: ep.token.clone(),
+        })?;
+        let stream = wire::connect(&ep)?;
+        let _ = stream.set_recv_timeout(Some(Duration::from_secs(5)));
+        let mut link = Link::new(stream);
+        let hello = codec::encode(&json!({
+            "id": "h1",
+            "method": "hello",
+            "params": { "protocol": 2, "token": ep.token, "addon_id": "example.overflow-probe", "version": "0.1.0", "mode": "companion", "nonce": "n1" }
+        }))?;
+        link.send.write_all(&hello)?;
+        link.send.flush()?;
+        let _ = codec::read_frame(&mut link.recv)?;
+
+        // Send a frame larger than MAX_FRAME_BYTES (256 KiB).
+        let mut huge = vec![b'a'; codec::MAX_FRAME_BYTES + 128];
+        huge.push(b'\n');
+        let _ = link.send.write_all(&huge);
+        let _ = link.send.flush();
+
+        let resp = codec::decode(&codec::read_frame(&mut link.recv)?)?;
+        assert_eq!(resp["error"]["code"], "overflow");
+        server.shutdown();
         Ok(())
     }
 }

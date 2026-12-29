@@ -105,9 +105,17 @@ pub fn save_active_sessions(path: &Path, entries: &[ActiveSessionEntry]) -> Resu
     atomic_write(path, text.as_bytes())
 }
 
-/// Detects an Entomatica/Entomatical card ID from `ENTOMATICAL_TASK` or a worktree path.
+fn resolve_task_env(entomatica: Option<String>, entomatical: Option<String>) -> Option<String> {
+    entomatica.or(entomatical)
+}
+
+fn active_task_env() -> Option<String> {
+    resolve_task_env(env_non_empty("ENTOMATICA_TASK"), env_non_empty("ENTOMATICAL_TASK"))
+}
+
+/// Detects an Entomatica/Entomatical card ID from `ENTOMATICA_TASK`, legacy `ENTOMATICAL_TASK`, or a worktree path.
 pub fn detect_card_id(cwd: &str) -> Option<String> {
-    env_non_empty("ENTOMATICAL_TASK").filter(|s| is_valid_card_id(s)).or_else(|| detect_card_id_from_path(cwd))
+    active_task_env().filter(|s| is_valid_card_id(s)).or_else(|| detect_card_id_from_path(cwd))
 }
 
 /// Detects the hub project name from a worktree path or nearest enclosing `.git` directory.
@@ -127,7 +135,7 @@ pub fn detect_project(cwd: &str) -> String {
 
 /// Builds the hub actor/session identifier matching `lh_track.py:build_actor`.
 pub fn build_actor(explicit_session: Option<&str>, card_id: &str, session_id: &str, project: &str, cwd_norm: &str) -> Option<String> {
-    if env_non_empty("ENTOMATICAL_TASK").is_some() { return None; }
+    if active_task_env().is_some() { return None; }
     if !card_id.is_empty() { return Some(format!("card/{card_id}")); }
     if let Some(ex) = explicit_session.map(str::trim).filter(|s| !s.is_empty()) { return Some(ex.into()); }
     if !session_id.is_empty() { return Some(format!("lh/{}", session_id.chars().take(16).collect::<String>())); }
@@ -305,7 +313,7 @@ fn nudge_output(provider: &str, reason: &str) -> String {
     json!({ "decision": if provider == "antigravity" { "continue" } else { "block" }, "reason": reason }).to_string()
 }
 fn detect_card_id_from_dirs(dirs: &[String]) -> Option<String> {
-    env_non_empty("ENTOMATICAL_TASK").filter(|s| is_valid_card_id(s))
+    active_task_env().filter(|s| is_valid_card_id(s))
         .or_else(|| dirs.iter().find_map(|raw| detect_card_id_from_path(&from_uri(raw))))
 }
 fn detect_card_id_from_path(raw: &str) -> Option<String> {
@@ -407,5 +415,18 @@ mod tests {
         assert!(!is_valid_card_id(".."));
         assert!(!is_valid_card_id("a..b"));
         assert_eq!(from_uri("file://日本語"), "日本語");
+    }
+
+    #[test]
+    fn task_env_prefers_entomatica_over_legacy() {
+        assert_eq!(
+            resolve_task_env(Some("42".to_string()), Some("99".to_string())),
+            Some("42".to_string())
+        );
+        assert_eq!(
+            resolve_task_env(None, Some("99".to_string())),
+            Some("99".to_string())
+        );
+        assert_eq!(resolve_task_env(None, None), None);
     }
 }
