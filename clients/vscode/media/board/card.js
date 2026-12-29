@@ -35,7 +35,7 @@ function panelConnectionView(which) {
   const agent = isGrok ? "Grok" : "Codex", relay = isGrok ? "entomatica-grok" : "entomatica-codex", setting = isGrok ? "grok.cliPath" : "chatgpt.cliExecutable";
   const act = (l, fn, tip) => button(l, (e) => { e.stopPropagation(); fn(); }, tip, "b-sec");
   const line = (text, btn = null) => el("div", { cls: isGrok ? "codex-link grok-link muted" : "codex-link muted", role: "status" }, el("span", { text }), btn);
-  if (how === "connected") return line(`${agent}’s panel in this window runs through ${relay}.${isGrok ? " " : ""}`, isGrok ? act("Disconnect…", () => send("grokDisconnect"), "Restore grok.cliPath to what it named before Connect. The editor says exactly what changes, for every profile on this PC, and asks first.") : null);
+  if (how === "connected") return line(`${agent}’s panel in this window runs through ${relay}.${isGrok ? " " : ""}`, isGrok ? act("Disconnect…", () => send("grokDisconnect"), "Restore grok.cliPath to what it named before Connect. The editor says exactly what changes, for every profile on this computer, and asks first.") : null);
   if (how === "missing") return line(`The ${agent} extension is not installed in this VS Code profile.`);
   if (how === "restart") return line(`${isGrok ? "grok.cliPath names entomatica-grok" : "Codex’s panel is connected"}, but ${agent} in this window has not started through ${relay} yet. `, act("Restart extensions…", () => send("restartExtensions"), `Restart every extension in this window, so that ${agent} starts through ${relay}. The editor says what that does and asks first. Terminals keep running.`));
   return line(`${agent}’s panel is not connected to Entomatica. `, act("Connect…", isGrok ? () => send("grokConnect") : () => send("codexConnect"), `Point ${setting} at ${relay}. The editor names the setting, what it holds now and what it would hold, and asks first.`));
@@ -359,9 +359,9 @@ function openTargetMenu(target, at, back, guard = false) {
   openMenu(title || found.hit, cardMenuItems(found.t), { at, back: back || (active && active !== document.body && found.hit.contains(active) ? active : title || found.hit), label: `Actions for ${found.t.title}` });
   if (openMenuEl) openMenuEl.dataset.task = found.t.id; return true;
 }
-// On selected text, a card's terminal included, the editor's own menu comes, which has Copy.
-const terminalSelection = (node) => !!node?.closest?.(".xterm")?.querySelector(".xterm-selection > *");
-document.addEventListener("contextmenu", (e) => { if (openMenuEl?.contains(e.target)) return e.preventDefault(); if (!terminalSelection(e.target) && partOn("keys.menu") && !typingInBox(e.target) && !selectionOn(e.target) && openTargetMenu(e.target, e.clientX || e.clientY ? { x: e.clientX, y: e.clientY } : null, null, true)) e.preventDefault(); });
+// Inside a card's terminal, or on selected text, leave the editor's own menu for Copy/Paste.
+const inCardTerminal = (node) => !!node?.closest?.(".card-terminal, .xterm");
+document.addEventListener("contextmenu", (e) => { if (openMenuEl?.contains(e.target)) return e.preventDefault(); if (!inCardTerminal(e.target) && partOn("keys.menu") && !typingInBox(e.target) && !selectionOn(e.target) && openTargetMenu(e.target, e.clientX || e.clientY ? { x: e.clientX, y: e.clientY } : null, null, true)) e.preventDefault(); });
 document.addEventListener("keydown", (e) => { if (!e.defaultPrevented && !e.ctrlKey && !e.altKey && !e.metaKey && (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) && document.activeElement && !typingInBox(document.activeElement) && openTargetMenu(document.activeElement, null, document.activeElement)) e.preventDefault(); });
 
 // ---- Chips, summaries, watches, delivery & nowBlocks --------------------------------------------

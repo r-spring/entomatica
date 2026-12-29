@@ -42,7 +42,7 @@ const BoardTheme = (() => {
   // Full palettes include geometry and typography as well as status colors.
   const LOOKS = {
     paper: zip(H_KEYS, ["#F2EDE2", "#EAE4D7", "#FFFCF5", "#FFFCF5", "#FAF6EC", "#34312B", "#665F53", "#251F18", "#8B3922", "#BEB29F", "#963F26", "#FFFFFF", "#74311D", "#EFE5D5", "#EDDAC6", "#12665D", "#AD242E", "#9D4500", "#076A56", "#24558C", "#665F53", "#53654B", "#983B1C", "#265984", "#166442", "#754693"],
-      { ...H_BASE, cornerRadius: 2, statusStripeWidth: 2, fontFamily: "Georgia, serif" }),
+      { ...H_BASE, cornerRadius: 2, statusStripeWidth: 2, fontFamily: 'Georgia, "Liberation Serif", "DejaVu Serif", "Noto Serif", serif' }),
     spruce: zip(H_KEYS, ["#0E1C19", "#10221E", "#172D27", "#1D362F", "#10211C", "#DFEDE5", "#ACC6BA", "#F4FFF7", "#91E8CC", "#426358", "#BCE77D", "#14240F", "#D4F59B", "#274439", "#315345", "#FFD889", "#FFA7A3", "#FFC476", "#BCE77D", "#75D7F2", "#C6BDE9", "#A4B8AD", "#FFBE99", "#92D9FF", "#ABE99C", "#DEB7FF"],
       { ...H_BASE, scale: 100, cornerRadius: 11, statusStripeWidth: 3, borderWidth: 0 }),
     graphite: zip(H_KEYS, ["#151519", "#19191F", "#222229", "#282830", "#1B1B21", "#E3E3EA", "#B5B5C5", "#FFFFFF", "#C1B6FF", "#484857", "#BDAAFF", "#1C1332", "#D6CAFF", "#33323C", "#403856", "#A5D7FF", "#FF989F", "#FFBC69", "#8ADBC3", "#97C5FF", "#C1BBD6", "#ADADBD", "#FFAF8F", "#92CBFF", "#8AE2AA", "#D4A7FF"],

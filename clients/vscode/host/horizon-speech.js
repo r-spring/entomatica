@@ -179,7 +179,7 @@ function createHorizonSpeechMethods(rt) {
             if ([...this.sinks].some((s) => s.webview === run.owner)) run.owner.postMessage({ type: 'dictated', target: run.target, text: words });
           },
           error: (text) => { run.ended = 'failed'; this.err(text); },
-        }, { recorder: this.speechRecorder || speech.recorderFor(this.folder), tempRoot });
+        }, this.speechRecorder ? { recorder: this.speechRecorder, tempRoot } : { recorders: speech.recordersFor(this.folder), tempRoot });
       } catch (e) { this.dictation = undefined; this.paintDictation(); return this.err('Dictate could not start: ' + reason(e)); }
       run.closed = run.handle.closed.then(() => { if (this.dictation === run) this.dictation = undefined; this.paintDictation(undefined, run); });
       return undefined;

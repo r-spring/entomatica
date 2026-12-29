@@ -61,7 +61,37 @@
     return { syncOffer, requestCopy, handleMessage, getUiState, clearNotice: () => { notice = ''; emit(); }, dispose: () => { clearTimeout(pending?.timer); pending = null; } };
   }
 
-  const shouldHandlePasteFiles = (cd) => { const files = cd ? Array.from(cd.files || []).filter(Boolean) : []; return files.length && !(typeof cd.getData === 'function' && cd.getData('text/plain')) ? files : []; };
+  const isFileRefLine = (line, names) => {
+    const s = line.replace(/^["']|["']$/g, '');
+    if (!s) return false;
+    const isFileUri = /^file:\/\/\//i.test(s);
+    const isAbsPath = /^\//.test(s) || /^[a-zA-Z]:[\\/]/.test(s);
+    if (!isFileUri && !isAbsPath) return false;
+    let decoded = s;
+    if (isFileUri) { try { decoded = decodeURIComponent(s); } catch { decoded = s; } }
+    const base = decoded.split(/[\\/]/).pop();
+    return Boolean(base && names.has(base));
+  };
+  const isFileUriList = (raw) => {
+    const lines = String(raw || '').split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
+    return lines.length > 0 && lines.every((l) => /^file:\/\/\//i.test(l));
+  };
+  const shouldHandlePasteFiles = (cd) => {
+    const files = cd ? Array.from(cd.files || []).filter(Boolean) : [];
+    if (!files.length) return [];
+    const getData = typeof cd.getData === 'function' ? (t) => String(cd.getData(t) || '') : () => '';
+    const plain = getData('text/plain');
+    if (!plain) return files;
+    const types = Array.from(cd.types || []);
+    if (types.includes('x-special/gnome-copied-files')) return files;
+    if (types.includes('text/uri-list')) {
+      const uriList = getData('text/uri-list');
+      if (!uriList || isFileUriList(uriList)) return files;
+    }
+    const lines = plain.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const names = new Set(files.map((f) => String(f.name || '')).filter(Boolean));
+    return lines.length > 0 && lines.every((l) => isFileRefLine(l, names)) ? files : [];
+  };
   const defaultReadBase64 = (file) => new Promise((resolve, reject) => {
     if (typeof FileReader !== 'function') return reject(new Error('FileReader unavailable'));
     const r = new FileReader();

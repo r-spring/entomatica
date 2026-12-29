@@ -332,7 +332,7 @@
       if (!path.length) { pick(null); return; }
       // What is already picked is what moves; else the innermost part that has somewhere to go.
       const held = chosen && path.find((p) => p.id === chosen.id && p.node === chosen.node);
-      drag = { kind: "wait", path, held, x, y, alt: ev.altKey, key: "nudge" + Date.now() };
+      drag = { kind: "wait", path, held, x, y, nudge: ev.altKey || ev.shiftKey, key: "nudge" + Date.now() };
     }
     marks.setPointerCapture?.(ev.pointerId);
     ev.preventDefault();
@@ -347,8 +347,8 @@
     }
     if (drag.kind === "wait") {
       if (Math.hypot(dx, dy) * scale < 5) return;
-      const goes = (p) => homeOf(p.id, p.node), item = drag.held || drag.path.find((p) => (drag.alt ? model.allows(p.id, "x") : goes(p))) || drag.path[0];
-      const home = drag.alt ? null : goes(item);
+      const goes = (p) => homeOf(p.id, p.node), item = drag.held || drag.path.find((p) => (drag.nudge ? model.allows(p.id, "x") : goes(p))) || drag.path[0];
+      const home = drag.nudge ? null : goes(item);
       if (!home && !model.allows(item.id, "x")) { say(`${Design.get(item.id).title} stays where it is.`); drag = null; return; }
       pick(item.id, item.node);
       Object.assign(drag, home ? { kind: "move", item, home } : { kind: "nudge", item, fromX: model.value(item.id, "x") || 0, fromY: model.value(item.id, "y") || 0 });
@@ -444,7 +444,13 @@
 
   // ---- One field ------------------------------------------------------------------------------------
   // Each is { node, sync }: sync puts in it what the theme now says, unless it is being typed in.
-  const busy = (n) => document.activeElement === n, FONTS = ["system-ui, sans-serif", "Segoe UI, sans-serif", "Inter, sans-serif", "Arial, sans-serif", "Verdana, sans-serif", "Trebuchet MS, sans-serif", "Georgia, serif", "Palatino, serif", "Times New Roman, serif", "Cascadia Code, monospace", "Consolas, monospace", "Courier New, monospace"];
+  const busy = (n) => document.activeElement === n, FONTS = [
+    "system-ui, sans-serif", "Ubuntu, sans-serif", "Cantarell, sans-serif", "Noto Sans, sans-serif", "Liberation Sans, sans-serif", "DejaVu Sans, sans-serif",
+    "Segoe UI, sans-serif", "Inter, sans-serif", "Arial, sans-serif", "Verdana, sans-serif", "Trebuchet MS, sans-serif",
+    "Georgia, Liberation Serif, DejaVu Serif, Noto Serif, serif", "Palatino, serif", "Times New Roman, Liberation Serif, serif",
+    "JetBrains Mono, monospace", "Ubuntu Mono, monospace", "DejaVu Sans Mono, monospace", "Liberation Mono, monospace",
+    "Cascadia Code, monospace", "Consolas, monospace", "Courier New, monospace",
+  ];
   const fontList = h("datalist", { id: "te-fonts" }, FONTS.map((f) => h("option", { value: f })));
   function field(title, control, get, set, hint) {
     const clear = iconBtn("reset", () => { set(undefined); model.settle(); }, `Reset ${title}`, "te-clear"), row = h("div", { cls: "te-f" }, h("label", { text: title, title: hint || title }), control.node, clear);
@@ -464,7 +470,7 @@
   }
   function flagInput(set, off) { const node = h("input", { type: "checkbox", onchange: () => { set(node.checked || off); model.settle(); } }); return { node, sync(v) { node.checked = v === true; } }; }
   function fontInput(set, drawn) {
-    const node = h("input", { type: "text", list: "te-fonts", title: "One font, or several with commas between them: the first one this PC has is used", oninput: () => { const v = node.value.trim(), ok = !v || Design.PROPS.font.ok(v); node.toggleAttribute("aria-invalid", !ok); if (ok) set(v || undefined); }, onchange: () => model.settle() });
+    const node = h("input", { type: "text", list: "te-fonts", title: "One font, or several with commas between them: the first one this computer has is used", oninput: () => { const v = node.value.trim(), ok = !v || Design.PROPS.font.ok(v); node.toggleAttribute("aria-invalid", !ok); if (ok) set(v || undefined); }, onchange: () => model.settle() });
     return { node, sync(v) { if (!busy(node)) node.value = v ?? ""; node.placeholder = drawn?.() ?? ""; } };
   }
   // A color of its own as #RRGGBB, or one of the board's by name, which follows the theme's colors. Both with an opacity.
@@ -545,7 +551,7 @@
     return add(field(spec.title, control, () => model.value(id, prop, state), set, prop === "lines" ? "0 shows all of it" : undefined));
   }
   function partPage() {
-    if (!chosen) return [h("p", { cls: "te-hint", text: "Click a part of the board to change it." }), h("ul", { cls: "te-hint" }, ["Drag a part to where you want it.", "Drag the squares on its edge to resize it. The one at the corner changes its text.", "Hold Alt and drag to nudge it out of its place.", "Delete hides it, and the eye on the left brings it back.", "Esc picks what it is in."].map((text) => h("li", { text })))];
+    if (!chosen) return [h("p", { cls: "te-hint", text: "Click a part of the board to change it." }), h("ul", { cls: "te-hint" }, ["Drag a part to where you want it.", "Drag the squares on its edge to resize it. The one at the corner changes its text.", "Hold Shift or Alt and drag to nudge it out of its place.", "Delete hides it, and the eye on the left brings it back.", "Esc picks what it is in."].map((text) => h("li", { text })))];
     const { id, node } = chosen, e = Design.get(id), out = [], up = node ? pathFrom(node).slice(1).reverse() : [];
     if (up.length) out.push(h("nav", { cls: "te-crumbs", "aria-label": "What it is in" }, up.map((p) => btn(Design.get(p.id).title, () => pick(p.id, p.node), "Pick this instead"))));
     const eye = btn("", () => toggle(id), ""), clear = btn("Reset", () => model.reset(id), "Take away all this theme says about this part, other than where it is");
@@ -631,7 +637,7 @@
     if (m?.type === "look" && model) model.takeLook(m.look);
     if (m?.type === "importedTheme" && model) {
       if (m.error) say(String(m.error), true);
-      else attempt(() => { const { dropped, hidden, ...theme } = Theme.readFile(m.text); model.adopt(theme); pick(null); say(["Imported. Save it to keep it.", hidden.length ? `It hides ${hidden.length} ${hidden.length === 1 ? "part" : "parts"}.` : "", dropped ? `${dropped} ${dropped === 1 ? "setting" : "settings"} this version cannot draw were left out.` : ""].filter(Boolean).join(" ")); });
+      else attempt(() => { const { dropped, hidden, ...theme } = Theme.readFile(m.text); model.adopt(theme); pick(null); drawNow(); say(["Imported. Save it to keep it.", hidden.length ? `It hides ${hidden.length} ${hidden.length === 1 ? "part" : "parts"}.` : "", dropped ? `${dropped} ${dropped === 1 ? "setting" : "settings"} this version cannot draw were left out.` : ""].filter(Boolean).join(" ")); });
     }
   });
   send("ready");
