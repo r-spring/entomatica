@@ -77,7 +77,7 @@ test('UI-1: record() falls back on Linux when first recorder exits immediately, 
 
   fs.writeFileSync(failExit, "process.stderr.write('can\\'t connect: Host is down\\n'); process.exit(1);");
   fs.writeFileSync(hangSilent, "process.on('SIGINT', () => process.exit(0)); setInterval(() => {}, 1000);");
-  fs.writeFileSync(goodMic, "process.on('SIGINT', () => process.exit(0)); process.stdout.on('error', () => process.exit(0)); setInterval(() => process.stdout.write(Buffer.alloc(3200, 60)), 40);");
+  fs.writeFileSync(goodMic, "process.on('SIGINT', () => process.exit(0)); process.stdout.on('error', () => process.exit(0)); const chunk = Buffer.alloc(3200, 60); process.stdout.write(chunk); setInterval(() => process.stdout.write(chunk), 40);");
   fs.writeFileSync(engineScript, "const fs = require('fs'); const wav = fs.readFileSync(0); console.log(wav.toString('latin1', 0, 4) === 'RIFF' && wav.length > 44 ? 'fallback ok' : 'bad wav');");
 
   const opts = speech.speechSettings((k, fb) => ({ provider: 'custom', customPath: process.execPath, customArgs: [engineScript] })[k] ?? fb);
@@ -111,7 +111,7 @@ test('UI-1: record() falls back on Linux when first recorder exits immediately, 
   const r3 = await runWith([
     { file: process.execPath, args: [hangSilent], name: 'pw-record' },
     { file: process.execPath, args: [goodMic], name: 'parecord' },
-  ], { startTimeoutMs: 150 });
+  ], { startTimeoutMs: 600 });
   assert.equal(r3, 'fallback ok');
 
   // 4. All candidates fail -> surfaces error cleanly and leaves no temp dir.

@@ -830,7 +830,6 @@ fn handle_connection(state: Arc<BusState>, stream: interprocess::local_socket::S
             "ui_host": "vscode"
         }),
     );
-    write_stream_json(&stream, &hello_reply)?;
 
     let _ = stream.set_recv_timeout(None);
     #[cfg(unix)]
@@ -856,9 +855,35 @@ fn handle_connection(state: Arc<BusState>, stream: interprocess::local_socket::S
         last_error: Mutex::new(None),
         closed: AtomicBool::new(false),
     });
-    if let Ok(mut list) = state.clients.lock() {
-        list.push(Arc::clone(&client));
+    // Pre-enqueue hello_reply before registering so it is guaranteed to be the first outbound
+    // frame (ahead of any concurrent grants.changed) and never reaches the peer before `client`
+    // is registered in `state.clients`.
+    client.send_json(&hello_reply)?;
+
+    let registered = match state.clients.lock() {
+        Ok(mut list) if state.running.load(Ordering::Acquire) => {
+            list.push(Arc::clone(&client));
+            true
+        }
+        _ => false,
+    };
+    if !registered {
+        client.close();
+        return Ok(());
     }
+    struct ClientRegistration<'a> {
+        state: &'a BusState,
+        client: &'a Arc<ClientSession>,
+    }
+    impl Drop for ClientRegistration<'_> {
+        fn drop(&mut self) {
+            self.state.remove_client(self.client);
+        }
+    }
+    let _registration = ClientRegistration {
+        state: &state,
+        client: &client,
+    };
 
     // Main request loop: reads frames until EOF, shutdown, or revoke.
     #[cfg(unix)]
