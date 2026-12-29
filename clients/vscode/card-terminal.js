@@ -17,6 +17,7 @@ const SESSION_EVENTS = [
   ['size', 'cardTermSize'], ['history', 'cardTermHistory'], ['output', 'cardTermData'],
   ['exit', 'cardTermExit'], ['fallback', 'cardTermFallback'], ['closed', 'cardTermClosed'],
 ];
+const HANDLED_TYPES = new Set(['cardTermOpen', 'cardTermInput', 'cardTermResize', 'cardTermClose']);
 
 const supportsFrames = (version) => atLeast(version, FRAMES_SINCE);
 const taskId = (v) => {
@@ -199,7 +200,7 @@ class CardTerminalSession extends EventEmitter {
   close() {
     if (!this.child || this.ended || this.closing) return;
     this.closing = true;
-    this.clearClose = endChild(this.child, 1500, () => this.kill());
+    this.clearClose = endChild(this.child, 1500);
   }
 
   kill() { try { if (this.child && this.child.exitCode === null && !this.child.killed) this.child.kill(); } catch {} }
@@ -224,7 +225,7 @@ class CardTerminalHost {
     });
   }
 
-  static handles(m) { return Boolean(m && typeof m.type === 'string' && m.type.startsWith('cardTerm')); }
+  static handles(m) { return Boolean(m && typeof m.type === 'string' && HANDLED_TYPES.has(m.type)); }
 
   handle(message, webview) {
     if (!CardTerminalHost.handles(message)) return false;

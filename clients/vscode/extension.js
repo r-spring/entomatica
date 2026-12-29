@@ -680,6 +680,18 @@ const MESSAGE_HANDLERS = {
   grokDisconnect() { return this.toggleGrokPanel(false); },
   pauseGoal(m) { return forwardGoal(this, m, 'pause'); },
   resumeGoal(m) { return forwardGoal(this, m, 'resume'); },
+  async cardTerminalPaste(m, w, id) {
+    if (!id || !w || typeof w.postMessage !== 'function') return undefined;
+    const gen = Number.isSafeInteger(m.gen) && m.gen >= 0 ? m.gen : undefined;
+    let text = '';
+    try {
+      const read = await vscode.env.clipboard.readText();
+      if (typeof read === 'string') text = read.slice(0, 2 * 1024 * 1024);
+    } catch { return undefined; }
+    if (this.gone) return undefined;
+    w.postMessage({ type: 'cardTerminalPasted', id, ...(gen !== undefined ? { gen } : {}), text });
+    return undefined;
+  },
   longHorizonResume(m) { return this.horizonOn() ? vscode.env.clipboard.writeText(horizonResumeCmd(m.live === true)) : undefined; },
   async chatPost(m, w) {
     const text = typeof m.text === 'string' ? m.text.trim() : '';

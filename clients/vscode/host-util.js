@@ -150,7 +150,8 @@ const writeJsonAtomicAsync = (p, val, indent = 2, opts = {}) => writeAtomicAsync
 
 const inside = (base, target, allowSelf = false) => {
   const rel = path.relative(path.resolve(base), path.resolve(target));
-  return (allowSelf ? rel === '' : Boolean(rel)) || (Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel));
+  if (rel === '') return allowSelf;
+  return rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
 };
 
 const reason = (err) => (err && typeof err.message === 'string' && err.message ? err.message : String(err));
@@ -345,6 +346,17 @@ function readRelayAnnouncement(dir, pid, opts = {}) {
   return said;
 }
 
+function isLinuxZombie(pid, fsImpl = fs) {
+  if (process.platform !== 'linux' || !isPosInt(pid) || typeof fsImpl.readFileSync !== 'function') return false;
+  try {
+    const stat = fsImpl.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const idx = stat.lastIndexOf(')');
+    if (idx < 0) return false;
+    const state = stat.slice(idx + 1).trim().split(/\s+/)[0];
+    return state === 'Z' || state === 'X';
+  } catch { return false; }
+}
+
 function relayAnnounced(dir, pid = process.pid, maxAgeMs = 0, opts = {}) {
   const o = maxAgeMs && typeof maxAgeMs === 'object' ? maxAgeMs : { ...opts, maxAgeMs };
   const said = readRelayAnnouncement(dir, pid, o);
@@ -357,6 +369,7 @@ function relayAnnounced(dir, pid = process.pid, maxAgeMs = 0, opts = {}) {
   try { probe(said.relay, 0); } catch (err) {
     if (err && (err.code === 'ESRCH' || (process.platform !== 'win32' && err.code === 'EPERM'))) return false;
   }
+  if (!o.kill && isLinuxZombie(said.relay, fsImpl)) return false;
   return true;
 }
 
@@ -392,7 +405,7 @@ function relayConnectPlan({
     : `That it names nothing is kept in ${beforeFile}, and ${disconnectLabel} removes it again.`;
   const detail = [
     `The setting ${setting} changes. ${previous} It will name ${binName}: ${relay}.`,
-    `${setting} is one setting for every VS Code profile on this PC, so ${label}\u2019s panel in every window starts through ${binName} from its next start. ${binName} passes everything between the panel and ${label} through unchanged and adds only what a board task asks for. It never answers an approval or a question.`,
+    `${setting} is one setting for every VS Code profile on this computer, so ${label}\u2019s panel in every window starts through ${binName} from its next start. ${binName} passes everything between the panel and ${label} through unchanged and adds only what a board task asks for. It never answers an approval or a question.`,
     ...middleDetail, keeping,
     ...(tailDetail !== undefined ? tailDetail : [`${label} has to start again for this to take effect.`]),
   ].filter(Boolean);
@@ -418,7 +431,7 @@ function relayDisconnectPlan({
       : `The setting ${setting} is removed (it names ${current || 'nothing'} now), so ${label}\u2019s panel starts its own program.`;
   const detail = [
     first,
-    joined ? '' : `It is one setting for every VS Code profile on this PC, so this holds in every window from ${label}\u2019s next start there.${beforeFile ? ` ${beforeFile} is deleted.` : ''}`,
+    joined ? '' : `It is one setting for every VS Code profile on this computer, so this holds in every window from ${label}\u2019s next start there.${beforeFile ? ` ${beforeFile} is deleted.` : ''}`,
     ...middleDetail,
     ...(tailDetail !== undefined ? tailDetail : [`A task set to open in ${label}\u2019s panel cannot start there until you connect it again.`]),
   ].filter(Boolean);
@@ -434,7 +447,7 @@ module.exports = {
   parseVersion, compareVersions, atLeast,
   isFile, isFileAsync, isUncPath, samePath, parseJson, readJson, writeAtomicAsync, writeJsonAtomic, writeJsonAtomicAsync, reason, clampInt,
   pipeJsonLines, endChild, defaultRelayMaxAgeMs, guardTrustedCli, launchGuardedTerminal,
-  relayBeside, readJsonc, relaySetting,
+  isLinuxZombie, relayBeside, readJsonc, relaySetting,
   readRelayAnnouncement, relayAnnounced, relayBefore, saveRelayBefore,
   relayConnectPlan, relayDisconnectPlan,
 };

@@ -23,7 +23,7 @@ const SETTINGS_HERE = require('../package.json').contributes.configuration.prope
 const agy = require('../antigravity.js');
 const grokPanel = require('../grok-panel.js');
 const {
-  atLeast, compareVersions, isFile, isObj, isPosInt, isUncPath, parseJson, parseVersion,
+  atLeast, compareVersions, isFile, isLinuxZombie, isObj, isPosInt, isUncPath, parseJson, parseVersion,
   readJson, readJsonc, reason, samePath, stripErr, writeAtomicAsync,
 } = require('../host-util.js');
 
@@ -211,20 +211,87 @@ function policyPrefArgs(config) {
   });
 }
 
-function expandHome(value) {
+function userHome(env = process.env) {
+  const raw = WINDOWS ? (env && env.USERPROFILE) : (env && env.HOME);
+  return typeof raw === 'string' && raw && path.isAbsolute(raw) ? raw : os.homedir();
+}
+
+function expandHome(value, env = process.env) {
   if (typeof value !== 'string') return value;
-  if (value === '~') return os.homedir();
-  if (value.startsWith('~/') || (WINDOWS && value.startsWith('~\\'))) return path.join(os.homedir(), value.slice(2));
+  const home = userHome(env);
+  if (value === '~') return home;
+  if (value.startsWith('~/') || (WINDOWS && value.startsWith('~\\'))) return path.join(home, value.slice(2));
   return value;
 }
 
-function which(name, env = process.env, kinds = RUNNABLE) {
+function sortedVersionBins(parentDir, suffixParts) {
+  let entries;
+  try { entries = fs.readdirSync(parentDir, { withFileTypes: true }); } catch { return []; }
+  const dirs = entries
+    .filter((e) => e.isDirectory() || e.isSymbolicLink())
+    .map((e) => e.name)
+    .sort((a, b) => compareVersions(b, a) || b.localeCompare(a));
+  return dirs.slice(0, 16).map((name) => path.join(parentDir, name, ...suffixParts));
+}
+
+function linuxUserBinDirs(env = process.env) {
+  if (WINDOWS) return [];
+  const home = userHome(env);
+  const dirs = [
+    path.join(home, '.local', 'bin'),
+    path.join(home, '.cargo', 'bin'),
+    path.join(home, '.npm-global', 'bin'),
+    path.join(home, '.volta', 'bin'),
+    path.join(home, '.bun', 'bin'),
+    path.join(home, '.claude', 'local'),
+    path.join(home, '.gemini', 'antigravity-cli', 'bin'),
+    path.join(home, '.local', 'share', 'pnpm'),
+    path.join(home, '.local', 'share', 'mise', 'shims'),
+    path.join(home, '.asdf', 'shims'),
+    path.join(home, '.nix-profile', 'bin'),
+  ];
+  const nvmBin = env && typeof env.NVM_BIN === 'string' && path.isAbsolute(env.NVM_BIN) ? env.NVM_BIN : '';
+  if (nvmBin) dirs.push(nvmBin);
+  const nvmDir = env && typeof env.NVM_DIR === 'string' && path.isAbsolute(env.NVM_DIR) ? env.NVM_DIR : path.join(home, '.nvm');
+  dirs.push(path.join(nvmDir, 'current', 'bin'));
+  dirs.push(...sortedVersionBins(path.join(nvmDir, 'versions', 'node'), ['bin']));
+  const fnmRoots = [
+    ...(env && typeof env.FNM_DIR === 'string' && path.isAbsolute(env.FNM_DIR) ? [env.FNM_DIR] : []),
+    path.join(home, '.local', 'share', 'fnm'),
+    path.join(home, '.fnm'),
+  ];
+  for (const fnmRoot of [...new Set(fnmRoots)]) {
+    dirs.push(path.join(fnmRoot, 'aliases', 'default', 'bin'));
+    dirs.push(path.join(fnmRoot, 'current', 'bin'));
+    dirs.push(...sortedVersionBins(path.join(fnmRoot, 'node-versions'), ['installation', 'bin']));
+  }
+  dirs.push(path.posix.join('/', 'home', 'linuxbrew', '.linuxbrew', 'bin'), '/snap/bin', '/usr/local/bin');
+  return [...new Set(dirs)];
+}
+
+function which(name, env = process.env, kinds = RUNNABLE, opts = {}) {
   if (!name) return undefined;
-  const expanded = expandHome(name);
+  const expanded = expandHome(name, env);
   if (isUncPath(expanded)) return undefined;
   const hasFolder = /[\\/]/.test(expanded), exts = !WINDOWS || kinds.includes(path.extname(expanded).toLowerCase()) ? [''] : kinds;
-  for (const folder of hasFolder ? [''] : String(env.PATH || env.Path || '').split(path.delimiter).filter(Boolean)) {
-    for (const ext of exts) { const cand = hasFolder ? path.resolve(expanded + ext) : path.join(folder, expanded + ext); if (isExec(cand)) return cand; }
+  if (hasFolder) {
+    if (!path.isAbsolute(expanded)) {
+      const base = opts && typeof opts.cwd === 'string' && opts.cwd && path.isAbsolute(opts.cwd) ? opts.cwd : '';
+      if (!base) return undefined;
+      for (const ext of exts) { const cand = path.resolve(base, expanded + ext); if (isExec(cand)) return cand; }
+      return undefined;
+    }
+    for (const ext of exts) { const cand = path.resolve(expanded + ext); if (isExec(cand)) return cand; }
+    return undefined;
+  }
+  const pathDirs = String((env && (env.PATH || env.Path)) || '').split(path.delimiter).filter(Boolean);
+  const useFallbacks = !WINDOWS && (!opts || opts.fallbacks !== false) && (env === process.env || Boolean(env && typeof env.HOME === 'string' && env.HOME));
+  const extraDirs = useFallbacks ? linuxUserBinDirs(env) : [];
+  const seen = new Set();
+  for (const folder of [...pathDirs, ...extraDirs]) {
+    if (seen.has(folder)) continue;
+    seen.add(folder);
+    for (const ext of exts) { const cand = path.join(folder, expanded + ext); if (isExec(cand)) return cand; }
   }
   return undefined;
 }
@@ -388,7 +455,20 @@ function streamCommand(file, args, cwd, onLine) {
 
 function pidAlive(pid) {
   if (!positive(pid)) return false;
-  try { process.kill(pid, 0); return true; } catch (e) { return Boolean(e && e.code === 'EPERM'); }
+  try { process.kill(pid, 0); } catch (e) { return Boolean(WINDOWS && e && e.code === 'EPERM'); }
+  return !isLinuxZombie(pid);
+}
+
+function linuxIsPgidLeader(pid) {
+  if (process.platform !== 'linux' || !positive(pid)) return false;
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const idx = stat.lastIndexOf(')');
+    if (idx < 0) return false;
+    const fields = stat.slice(idx + 1).trim().split(/\s+/);
+    const state = fields[0], pgrp = Number(fields[2]);
+    return state !== 'Z' && state !== 'X' && pgrp === pid;
+  } catch { return false; }
 }
 
 function linuxDescendants(rootPid) {
@@ -424,21 +504,27 @@ function killPidTree(pid) {
     if (WINDOWS) {
       return cp.execFile(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe'), ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 5000 }, (e) => resolve(!e));
     }
-    const desc = process.platform === 'linux' ? linuxDescendants(pid) : [];
+    const isLinux = process.platform === 'linux';
+    const pgidLeader = isLinux ? linuxIsPgidLeader(pid) : false;
+    const desc = isLinux ? linuxDescendants(pid) : [];
     const targets = [...desc.reverse(), pid];
     let hit = false;
     for (const t of targets) {
       try { process.kill(t, 'SIGTERM'); hit = true; } catch { /* gone */ }
     }
-    if (!hit) {
+    if (pgidLeader || !hit) {
       try { process.kill(-pid, 'SIGTERM'); hit = true; } catch { /* gone */ }
     }
     if (!hit) return resolve(false);
     const timer = setTimeout(() => {
-      for (const t of targets) {
+      const fresh = isLinux ? linuxDescendants(pid) : [];
+      const killTargets = [...new Set([...fresh.reverse(), ...targets])];
+      for (const t of killTargets) {
         try { process.kill(t, 0); process.kill(t, 'SIGKILL'); } catch { /* gone */ }
       }
-      try { process.kill(-pid, 'SIGKILL'); } catch { /* gone */ }
+      if (pgidLeader || !isLinux) {
+        try { process.kill(-pid, 'SIGKILL'); } catch { /* gone */ }
+      }
       resolve(true);
     }, 200);
     if (timer && typeof timer.unref === 'function') timer.unref();
@@ -733,13 +819,12 @@ function createRuntime({ vscode, defaultRoot, gradePart = 'msg.grade' }) {
     if (cliCache && cliCache.chosen === chosen && (cliCache.path || Date.now() - cliCache.at < CLI_NEG_CACHE_MS)) return cliCache.path;
     // It is started without a shell, and Windows starts no .cmd or .bat that way: one of those is passed over.
     const find = (name) => which(name, process.env, SHELL_FREE);
-    const home = os.homedir();
+    const home = userHome(process.env);
     const resolved = chosen
       ? find(chosen)
       : bundledCliPath()
         || find('entomatica')
         || find(path.join(home, '.cargo', 'bin', 'entomatica'))
-        || (!WINDOWS && (find(path.join(home, '.local', 'bin', 'entomatica')) || find('/usr/local/bin/entomatica')))
         || undefined;
     cliCache = { chosen, path: resolved, at: Date.now() };
     return resolved;
@@ -864,7 +949,7 @@ module.exports = {
   saysOpen, laneOf, isExec, positive, checkCount, idValidator, short, providerName, word, stable,
   numbered, deliveryTurns, turnsWords, validProfileName, validNonFlag, baseMatches, isOurCommand,
   isOurWrapper, isOurRelay, isEntomaticalRelay, firstLine, exactSemver, versionIn, installed,
-  readGlobalSetting, expandHome, homeDir, policyPrefArgs, which, splitCommand, findTopLevelJsoncKeySpan,
+  readGlobalSetting, expandHome, homeDir, linuxUserBinDirs, policyPrefArgs, which, splitCommand, findTopLevelJsoncKeySpan,
   dropCodexLeftover, bundledCodex, gitRead, exec, streamCommand, pidAlive, killPidTree,
   finishFixPromptText, cleanAgyOrchestrator, peerDraftFields, normalizePlanPresets, planSetup,
   safeAttachName, decodeAttachment, attachmentsFolderAsync, writeAttachmentAsync, taskList,

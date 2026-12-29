@@ -66,7 +66,11 @@ async function connectGrokPanel(host) {
   if (!cli) return err('the entomatica command was not found. Install it first.');
   if (!home || !path.isAbsolute(home)) return err('ENTOMATICA_HOME must be a full path.');
   const isExecPath = (p) => {
-    if (!fs.existsSync(p)) return false;
+    if (typeof fs.statSync === 'function') {
+      try { if (!fs.statSync(p).isFile()) return false; } catch { return false; }
+    } else if (!fs.existsSync(p)) {
+      return false;
+    }
     if (windows || typeof fs.accessSync !== 'function' || !fs.constants?.X_OK) return true;
     try { fs.accessSync(p, fs.constants.X_OK); return true; } catch { return false; }
   };

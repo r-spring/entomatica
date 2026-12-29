@@ -1,4 +1,5 @@
 test/**
+scripts/**
 *.vsix
 .vscodeignore
 .gitignore

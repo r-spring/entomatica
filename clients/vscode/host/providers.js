@@ -145,17 +145,28 @@ function createProvidersMethods(rt) {
       const session = typeof task.session === 'string' ? task.session.trim() : '', root = this.root();
       if (!session || !/^[A-Za-z0-9_-]{8,128}$/.test(session) || !root) return;
       const defDir = path.join(os.homedir(), '.claude'), tAt = (d, c) => path.join(d, 'projects', String(c || '').replace(/[^A-Za-z0-9]/g, '-'), `${session}.jsonl`);
-      const edDir = process.env.CLAUDE_CONFIG_DIR && path.isAbsolute(process.env.CLAUDE_CONFIG_DIR) ? process.env.CLAUDE_CONFIG_DIR : defDir;
+      const envDir = expandHome(String(process.env.CLAUDE_CONFIG_DIR || '').trim());
+      const edDir = envDir && path.isAbsolute(envDir) ? envDir : defDir;
       let ideDir = edDir;
-      try { const hit = (vscode.workspace.getConfiguration(WRAPPER_SEC).get('environmentVariables') || []).find((e) => e && typeof e.name === 'string' && e.name.toUpperCase() === 'CLAUDE_CONFIG_DIR' && typeof e.value === 'string' && path.isAbsolute(e.value.trim())); if (hit) ideDir = hit.value.trim(); } catch { /* fallback */ }
+      try {
+        const hit = (vscode.workspace.getConfiguration(WRAPPER_SEC).get('environmentVariables') || []).find((e) => {
+          if (!e || typeof e.name !== 'string' || e.name.toUpperCase() !== 'CLAUDE_CONFIG_DIR' || typeof e.value !== 'string') return false;
+          const v = expandHome(e.value.trim());
+          return Boolean(v && path.isAbsolute(v));
+        });
+        if (hit) ideDir = expandHome(hit.value.trim());
+      } catch { /* fallback */ }
       const taskCwd = task.isolated ? path.join(root, '.entomatica', 'worktrees', String(task.id)) : root, dirs = [];
       const add = (d) => { if (d && typeof d === 'string' && !dirs.some((x) => samePath(x, d))) dirs.push(d); };
       const isDirAsync = (p) => fs.promises.stat(p).then((s) => s.isDirectory(), () => false);
       let taskDir = defDir;
       if (typeof task.account === 'string' && RE.account.test(task.account)) {
         const row = (Array.isArray(this.usage) ? this.usage : []).find((r) => r && r.provider === 'claude' && Array.isArray(r.accounts) && r.accounts.includes(task.account));
+        const entoHome = homeDir();
+        const entoAcct = entoHome ? path.join(entoHome, 'sign-ins', 'claude', task.account) : '';
         const g = path.join(os.homedir(), '.claude-accounts', task.account);
         if (row && typeof row.dir === 'string' && row.dir.trim()) taskDir = row.dir.trim();
+        else if (entoAcct && await isDirAsync(entoAcct)) taskDir = entoAcct;
         else if (await isDirAsync(g)) taskDir = g;
       }
       for (const d of [taskDir, ideDir, edDir, defDir, ...(Array.isArray(this.usage) ? this.usage.filter((r) => r?.provider === 'claude' && typeof r.dir === 'string').map((r) => r.dir.trim()) : [])]) add(d);
@@ -177,11 +188,11 @@ function createProvidersMethods(rt) {
         try {
           await fs.promises.mkdir(path.dirname(dest), { recursive: true });
           try { await fs.promises.link(real, dest); } catch (err) {
-            if (err?.code === 'EXDEV') {
+            if (err?.code !== 'EEXIST') {
               const tmp = tmpFile(dest, 4);
               try { await fs.promises.copyFile(real, tmp); await fs.promises.rename(tmp, dest); }
               catch (copyErr) { await fs.promises.rm(tmp, { force: true }).catch(() => {}); throw copyErr; }
-            } else if (err?.code !== 'EEXIST') throw err;
+            }
           }
         } catch (err) { this.panelLog('claude', 'Entomatica: Claude\u2019s panel', `could not prepare resume transcript ${dest}: ${reason(err)}`); }
       }
@@ -896,12 +907,26 @@ function createProvidersMethods(rt) {
 
     isAllowedAgyFile(fsPath) {
       if (!fsPath || isUncPath(fsPath)) return false;
-      const resolved = path.resolve(fsPath);
+      const canonical = (p) => {
+        const abs = path.resolve(p);
+        try { return fs.realpathSync(abs); } catch { /* walk up to nearest existing ancestor */ }
+        const tail = [];
+        let cur = abs;
+        for (;;) {
+          const parent = path.dirname(cur);
+          if (parent === cur) return abs;
+          tail.unshift(path.basename(cur));
+          cur = parent;
+          try { return path.join(fs.realpathSync(cur), ...tail); } catch { /* continue */ }
+        }
+      };
+      const resolved = canonical(fsPath);
       const roots = [
         ...(vscode.workspace.workspaceFolders || []).filter((f) => f?.uri?.scheme === 'file').map((f) => f.uri.fsPath),
         path.join(os.homedir(), '.gemini', 'antigravity'),
+        path.join(os.homedir(), '.gemini', 'antigravity-cli'),
         homeDir(),
-      ].filter(Boolean);
+      ].filter(Boolean).map(canonical);
       return roots.some((base) => inside(base, resolved, true));
     },
 
@@ -963,7 +988,7 @@ function createProvidersMethods(rt) {
     codexSetting() { return relaySetting(vscode, CODEX_SEC, CODEX_KEY); },
     codexAnnounced() { const h = homeDir(); return !!h && relayAnnounced(path.join(h, 'codex-relay'), process.pid, defaultRelayMaxAgeMs()); },
     grokAnnounced() { return grokPanel.grokAnnounced(homeDir(), process.pid); },
-    codexAuto() { return this.has('codexSharing') && !vscode.env.remoteName && globalSetting('entomatica', 'codex.connect', true) !== false && vscode.workspace.getConfiguration(CODEX_SEC).get('runCodexInWindowsSubsystemForLinux', false) !== true; },
+    codexAuto() { return this.has('codexSharing') && !vscode.env.remoteName && globalSetting('entomatica', 'codex.connect', true) !== false && (!WINDOWS || vscode.workspace.getConfiguration(CODEX_SEC).get('runCodexInWindowsSubsystemForLinux', false) !== true); },
     codexThrough(s) { if (isOurRelay(s)) return true; if (!isEntomaticalRelay(s) || !this.codexAuto()) return false; const r = firstLine(path.join(path.dirname(s), 'codex-inner')); return isOurRelay(r) && isExec(r); },
     offerCodexRestart(text) { Promise.resolve(vscode.window.showInformationMessage(text, 'Restart extensions\u2026')).then((a) => (a === 'Restart extensions\u2026' ? this.restartExtensions() : undefined)); },
 
@@ -1017,7 +1042,7 @@ function createProvidersMethods(rt) {
       if (leftover === 'stuck') { this.warn('Codex\u2019s panel is not connected in this VS Code profile. Its own settings.json has an old chatgpt.cliExecutable line that wins over the setting for every profile. Take that line out, then restart extensions.'); return true; }
       const [restart, undo] = ['Restart extensions\u2026', 'Disconnect\u2026'], running = (now || ext.isActive) && !this.codexAnnounced();
       const text = [
-        `${lead}Codex\u2019s panel is connected, so that Codex tasks can open in it. chatgpt.cliExecutable names entomatica-codex now, in every VS Code profile on this PC.`,
+        `${lead}Codex\u2019s panel is connected, so that Codex tasks can open in it. chatgpt.cliExecutable names entomatica-codex now, in every VS Code profile on this computer.`,
         leftover ? 'An old copy of that setting in this profile\u2019s own settings.json was in the way and has been taken out.' : theirs ? 'Entomatical joins it when it next starts, and both apps then have the panel.' : '',
         running ? `Codex in this window has to start again first${now ? ', then press Start again' : ''}.` : '',
       ].filter(Boolean).join(' ');

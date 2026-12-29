@@ -7,7 +7,7 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const { parseVersion, atLeast, isFile, isFileAsync, parseJson, readJson, tmpFile, writeJsonAtomic, writeJsonAtomicAsync } = require('./host-util');
+const { parseVersion, atLeast, isFile, isFileAsync, parseJson, readJson, relayBeside, tmpFile, writeJsonAtomic, writeJsonAtomicAsync } = require('./host-util');
 
 const WINDOWS = process.platform === 'win32';
 const EXE = WINDOWS ? '.exe' : '';
@@ -25,7 +25,7 @@ function keepCopy(name, from, home, version) {
   const note = path.join(home, name + '.json');
   const source = fs.statSync(from);
   const kept = isFile(file, true) ? readJson(note) : null;
-  if (kept && ((kept.size === source.size && kept.time === source.mtimeMs) || (parseVersion(kept.version) && !atLeast(version, kept.version)))) return file;
+  if (kept && ((kept.size === source.size && kept.time === source.mtimeMs) || (parseVersion(version) && parseVersion(kept.version) && !atLeast(version, kept.version)))) return file;
   fs.mkdirSync(home, { recursive: true, mode: 0o700 });
   const fresh = tmpFile(path.join(home, name), 4);
   try {
@@ -55,7 +55,7 @@ async function keepCopyAsync(name, from, home, version) {
   const hasFile = (await isFileAsync(file))
     && (WINDOWS || await fs.promises.access(file, fs.constants.X_OK).then(() => true, () => false));
   const kept = hasFile ? parseJson(await fs.promises.readFile(note, 'utf8').catch(() => null), null) : null;
-  if (kept && ((kept.size === source.size && kept.time === source.mtimeMs) || (parseVersion(kept.version) && !atLeast(version, kept.version)))) return file;
+  if (kept && ((kept.size === source.size && kept.time === source.mtimeMs) || (parseVersion(version) && parseVersion(kept.version) && !atLeast(version, kept.version)))) return file;
   await fs.promises.mkdir(home, { recursive: true, mode: 0o700 });
   const fresh = tmpFile(path.join(home, name), 4);
   try {
@@ -80,17 +80,20 @@ async function keepCopyAsync(name, from, home, version) {
 const keepRelay = (from, home, version) => keepCopy('entomatica-codex', from, home, version);
 const keepRelayAsync = (from, home, version) => keepCopyAsync('entomatica-codex', from, home, version);
 
-// Keep both Claude panel binaries from `cli`'s folder (`entomatica` first so a new wrapper never meets an older one).
+// Keep both Claude panel binaries from `cli`'s resolved folder (`entomatica` first so a new wrapper never meets an older one).
 async function keepWrapperAsync(cli, home, version) {
-  const [from, to] = [path.dirname(cli), path.dirname(wrapperIn(home))];
-  await keepCopyAsync('entomatica', cli, to, version);
-  return keepCopyAsync('entomatica-claude', path.join(from, 'entomatica-claude' + EXE), to, version);
+  const to = path.dirname(wrapperIn(home));
+  const engineSrc = relayBeside(cli, 'entomatica', WINDOWS);
+  const wrapperSrc = relayBeside(cli, 'entomatica-claude', WINDOWS);
+  await keepCopyAsync('entomatica', engineSrc, to, version);
+  return keepCopyAsync('entomatica-claude', wrapperSrc, to, version);
 }
 
 // Keep Grok relay binary (+ sibling entomatica if present) under ENTOMATICA_HOME/bin.
 async function keepGrokRelayAsync(from, home, version, cli) {
   const to = path.dirname(grokRelayIn(home));
-  if (cli && await isFileAsync(cli)) await keepCopyAsync('entomatica', cli, to, version);
+  const engineSrc = cli ? relayBeside(cli, 'entomatica', WINDOWS) : path.join(path.dirname(from), 'entomatica' + EXE);
+  if (engineSrc && await isFileAsync(engineSrc)) await keepCopyAsync('entomatica', engineSrc, to, version);
   return keepCopyAsync('entomatica-grok', from, to, version);
 }
 
