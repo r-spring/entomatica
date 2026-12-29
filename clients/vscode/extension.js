@@ -59,6 +59,7 @@ class Client {
       asked: undefined, panel: undefined, ending: new AbortController(), fileRuns: new Set(),
       dictation: undefined, dictationItem: undefined, dictatingShown: false, speechRecorder: undefined,
       agyHost: undefined, agyPanel: undefined, owners: new Map(), panelStarting: new Set(), agyTabs: new Map(), claudeTabs: new WeakMap(),
+      swarms: new Map(), foldedWorkers: new Set(),
       reconcilingPanels: false, agyReconcileWoke: false, syncingTabs: false, lastAgySyncAt: 0, lastDiscoverCliAt: 0,
       panelAttachUnsupported: false, reloadResumeChecked: false, reloadResumeQueue: null, reloadClaudeTimers: new Map(), reloadResumeStartedAt: Date.now(),
       finishLogs: new Map(), finishingIds: new Set(), gradeSkipped: new Set(), finishing: new Map(), finishQueue: Promise.resolve(), goingOn: new Set(),
@@ -341,7 +342,7 @@ class Client {
     this.resetBoardState();
     Object.assign(this, {
       board: undefined, command: '', dueAsked: new Set(), dueRunning: new Set(), taskById: new Map(), taskByIdBoard: undefined, trusted: false, events: [], prefs: {}, policySynced: new Map(), look: undefined, lookStable: '', accounts: [],
-      screens: new Map(), details: new Map(), conflicts: null, conflictsPending: false, conflictsTimer: undefined, conflictsSig: '', agents: new Map(), processes: new Map(), prompts: undefined, models: undefined, modelsReadAt: 0,
+      screens: new Map(), details: new Map(), conflicts: null, conflictsPending: false, conflictsTimer: undefined, conflictsSig: '', agents: new Map(), swarms: new Map(), foldedWorkers: new Set(), processes: new Map(), prompts: undefined, models: undefined, modelsReadAt: 0,
       modelAsks: new Map(), modelFails: new Map(), limits: undefined, usage: undefined, moved: new Set(),
       pendingMoves: new Map(), pendingFinishes: new Map(), horizonStatus: undefined, closing: new Map(), scheduleTimer: undefined,
       reconcileTimer: undefined, agyFollow: undefined, followingPanels: false, followPanelsAgain: false,

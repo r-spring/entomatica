@@ -9,11 +9,14 @@ mod desk;
 fn interactive() -> bool { io::stdout().is_terminal() && env::var_os("TERM").is_none_or(|v| v != "dumb") }
 
 fn label(t: &Task) -> &str {
-    match (t.state.as_str(), t.attention.as_str()) {
-        ("running" | "starting", "asked") => "needs you",
-        ("running" | "starting", "idle") => "turn ended",
-        ("starting", _) if t.ticket => "opening",
-        (state, _) => state,
+    match (t.state.as_str(), t.attention.as_str(), t.running_via) {
+        (_, _, Some("agents")) if t.group == "running" => "subagents",
+        (_, _, Some("subcards")) if t.group == "running" => "subtasks",
+        (_, _, Some("parent")) if t.group == "running" => "parent runs",
+        ("running" | "starting", "asked", _) => "needs you",
+        ("running" | "starting", "idle", _) => "turn ended",
+        ("starting", _, _) if t.ticket => "opening",
+        (state, _, _) => state,
     }
 }
 
@@ -21,7 +24,7 @@ fn tag(name: &str, color: bool) -> String {
     let padded = format!("{name:<12}");
     if !color { return padded; }
     let code = match name {
-        "running" | "starting" | "opening" => "1;96",
+        "running" | "starting" | "opening" | "subagents" | "subtasks" | "parent runs" => "1;96",
         "review" | "turn ended" => "1;92",
         "interrupted" | "failed" | "needs you" => "1;91",
         "queued" => "1;93",
@@ -41,7 +44,7 @@ pub fn show(board: &Snapshot) -> Result<()> {
     let mut out = io::stdout().lock();
     let count = |st: &str| board.tasks.iter().filter(|t| t.state == st).count();
     let asking = board.tasks.iter().filter(|t| label(t) == "needs you").count();
-    let review = board.tasks.iter().filter(|t| matches!(label(t), "review" | "turn ended")).count();
+    let review = board.tasks.iter().filter(|t| t.group == "review").count();
     write!(out, "Entomatica   {}/{} slots occupied   {} queued   {} to review", board.occupied, board.limit, count("queued"), review)?;
     if asking > 0 { write!(out, "   {asking} need you")?; }
     writeln!(out)?;
@@ -58,6 +61,7 @@ pub fn show(board: &Snapshot) -> Result<()> {
         writeln!(out, "{:>6}   {}  {pid:<10} {folder:<11} {:<10} {}{with}{res}", t.id, tag(label(t), color), t.place, clean(&t.title))?;
         for sub in [
             (!t.line.is_empty() && matches!(t.state.as_str(), "running" | "starting")).then(|| clean(&t.line)),
+            swarm_line(t),
             flag(t),
             (t.state == "queued" && !t.ready).then(|| format!("Waits for {}", numbered(&t.needs))),
             scheduled(t),
@@ -68,6 +72,52 @@ pub fn show(board: &Snapshot) -> Result<()> {
     if count("interrupted") > 0 { writeln!(out, "\nAn owner disconnected. Check the process before using entomatica resolve ID.")?; }
     if count("queued") > 0 && board.occupied < board.limit as usize { writeln!(out, "\nIn another terminal   entomatica start next -- PROGRAM")?; }
     Ok(())
+}
+
+pub(crate) fn swarm_compact_tag(t: &Task) -> Option<String> {
+    let sw = t.swarm.as_ref()?;
+    if sw.remote {
+        return Some("swarm:remote".to_owned());
+    }
+    let mut parts = Vec::new();
+    if sw.working > 0 { parts.push(format!("{}w", sw.working)); }
+    if sw.waiting > 0 { parts.push(format!("{}p", sw.waiting)); }
+    if sw.done > 0 { parts.push(format!("{}d", sw.done)); }
+    if sw.attention > 0 { parts.push(format!("{}!", sw.attention)); }
+    if parts.is_empty() {
+        Some(format!("swarm:{}", sw.state))
+    } else {
+        Some(format!("swarm:{} {}", sw.state, parts.join("/")))
+    }
+}
+
+pub(crate) fn swarm_line(t: &Task) -> Option<String> {
+    let sw = t.swarm.as_ref()?;
+    if sw.remote {
+        return Some("Swarm (remote)".to_owned());
+    }
+    let mut parts = Vec::new();
+    if sw.working > 0 { parts.push(format!("{} working", sw.working)); }
+    if sw.waiting > 0 { parts.push(format!("{} waiting", sw.waiting)); }
+    if sw.done > 0 { parts.push(format!("{} done", sw.done)); }
+    if sw.killed > 0 { parts.push(format!("{} killed", sw.killed)); }
+    if sw.attention > 0 { parts.push(format!("{} attention", sw.attention)); }
+    if parts.is_empty() && sw.workers > 0 {
+        parts.push(format!("{} worker{}", sw.workers, if sw.workers == 1 { "" } else { "s" }));
+    }
+    if sw.posts > 0 {
+        parts.push(format!("{} post{}", sw.posts, if sw.posts == 1 { "" } else { "s" }));
+    }
+    let head = if parts.is_empty() {
+        format!("Swarm [{}]", clean(&sw.state))
+    } else {
+        format!("Swarm [{}]: {}", clean(&sw.state), parts.join(", "))
+    };
+    let tail = sw.latest.as_ref().map(|p| {
+        let preview = text::truncate_chars(&clean(&p.text), 72, "…");
+        format!(" — #{} {}: {preview}", p.seq, clean(&p.agent))
+    }).unwrap_or_default();
+    Some(format!("{head}{tail}"))
 }
 
 pub fn flag(t: &Task) -> Option<String> {
@@ -170,6 +220,15 @@ pub fn detail(t: &Task, events: &[Event], more: &Value) -> Result<()> {
         if !parts.is_empty() { fields.push(("orchestrator", clean(&parts.join(" · ")))); }
     }
     for opt in [
+        t.running_via.map(|via| {
+            ("running via", match via {
+                "agents" => "active subagents or swarm workers",
+                "subcards" => "active subtasks",
+                "parent" => "active parent task",
+                _ => via,
+            }.to_owned())
+        }),
+        swarm_line(t).map(|s| ("swarm", s)),
         t.background.as_ref().map(|b| {
             let o = b["output"].as_u64().map(|at| format!("; output last written {}", crate::cli::ago(at))).unwrap_or_default();
             ("background", format!("its turn ended {} with work still running{o}. It goes to Review when that work ends. A command holds it for 30 min after its last output and for 60 min after the turn ended at most, a sub-agent for 15 min after its last word", b["since"].as_u64().map(crate::cli::ago).unwrap_or_default()))
@@ -237,6 +296,36 @@ pub fn detail(t: &Task, events: &[Event], more: &Value) -> Result<()> {
     }
     section(&mut out, "Timeline", &arr(&more["timeline"]).iter().rev().take(20).rev()
         .map(|s| format!("{}  {}", s["time"].as_str().unwrap_or_default(), clean(s["text"].as_str().unwrap_or_default()))).collect::<Vec<_>>())?;
+    if let Some(sw) = more["swarm"].as_object() {
+        let mut rows = Vec::new();
+        if let Some(g) = sw.get("goal_line").or_else(|| sw.get("goal_title")).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            rows.push(format!("goal: {}", clean(g)));
+        }
+        if sw.get("remote").and_then(Value::as_bool) == Some(true) {
+            rows.push("remote swarm anchor".to_owned());
+        }
+        for m in sw.get("members").map(arr).unwrap_or_default() {
+            let name = clean(m["name"].as_str().unwrap_or_default());
+            let phase = clean(m["phase"].as_str().unwrap_or_default());
+            let role = m["role"].as_str().unwrap_or_default();
+            let model = m["model"].as_str().unwrap_or_default();
+            let meta: Vec<String> = [role, model].into_iter().filter(|s| !s.is_empty()).map(clean).collect();
+            let extra = m["doing"].as_str().or_else(|| m["task"].as_str()).filter(|s| !s.is_empty())
+                .map(|s| format!(" — {}", text::truncate_chars(&clean(s), 80, "…"))).unwrap_or_default();
+            let meta_s = if meta.is_empty() { String::new() } else { format!(" ({})", meta.join(", ")) };
+            rows.push(format!("{name} [{phase}]{meta_s}{extra}"));
+        }
+        let posts = sw.get("posts").map(arr).unwrap_or_default();
+        if !posts.is_empty() {
+            rows.push(String::new());
+            for p in posts.iter().rev().take(5).rev() {
+                let tag = p["tag"].as_str().filter(|s| !s.is_empty()).map(|t| format!(" [{t}]")).unwrap_or_default();
+                let txt = text::truncate_chars(&clean(p["text"].as_str().unwrap_or_default()), 96, "…");
+                rows.push(format!("#{} {}{tag}: {txt}", p["seq"].as_u64().unwrap_or(0), clean(p["agent"].as_str().unwrap_or_default())));
+            }
+        }
+        section(&mut out, "Swarm", &rows)?;
+    }
     section(&mut out, "Delegation", &arr(&more["delegation_log"]).iter().rev().take(40).rev()
         .map(|a| format!("{:<11} {}", a["at"].as_u64().map(crate::cli::ago).unwrap_or_default(), clean(a["text"].as_str().unwrap_or_default()))).collect::<Vec<_>>())?;
     section(&mut out, "Its own list", &arr(&more["todos"]).iter().map(|td| {

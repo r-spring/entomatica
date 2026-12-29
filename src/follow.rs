@@ -31,6 +31,7 @@ const MAX_OUTBOUND_ORDERED: usize = 512;
 const MAX_WATCH_LINES: u16 = 2000;
 const MOST_WATCHED: usize = 8;
 const BATCH: u32 = 1000;
+const SWARM_POST_LIMIT: usize = 30;
 
 #[derive(Deserialize)]
 struct Request {
@@ -511,7 +512,100 @@ fn details(
 }
 
 fn is_active_board(snap: &Snapshot) -> bool {
-    snap.occupied > 0 || snap.tasks.iter().any(|t| matches!(t.state.as_str(), "starting" | "running" | "interrupted") || t.held || t.ticket || t.schedule.is_some())
+    snap.occupied > 0 || snap.tasks.iter().any(|t| {
+        matches!(t.state.as_str(), "starting" | "running" | "interrupted")
+            || t.group == "running"
+            || t.swarm.as_ref().is_some_and(crate::agy_swarm::is_active)
+            || t.held
+            || t.ticket
+            || t.schedule.is_some()
+    })
+}
+
+fn has_live_agy_tasks(snap: &Snapshot) -> bool {
+    snap.tasks.iter().any(|t| {
+        t.provider == "antigravity"
+            && !t.session.is_empty()
+            && (t.state != "done" || t.swarm.as_ref().is_some_and(crate::agy_swarm::is_active))
+    })
+}
+
+fn summary_matches_detail(summary: Option<&crate::agy_swarm::SwarmSummary>, detail: Option<&crate::agy_swarm::SwarmDetail>) -> bool {
+    match (summary, detail) {
+        (None, None) => true,
+        (Some(s), Some(d)) => {
+            s.state == d.state
+                && s.remote == d.remote
+                && s.workers == d.counts.workers
+                && s.working == d.counts.working
+                && s.waiting == d.counts.waiting
+                && s.done == d.counts.done
+                && s.killed == d.counts.killed
+                && s.attention == d.counts.attention
+                && s.posts == d.posts_total
+                && s.head_seq == d.head_seq
+                && s.title == d.title
+                && s.goal == d.goal_line.clone().or_else(|| d.goal_title.clone())
+        }
+        _ => false,
+    }
+}
+
+/// Polls `crate::agy_swarm` for Antigravity tasks and emits coalesced `{"type":"swarm","id","swarm"}`
+/// frames whenever a swarm appears, changes, or clears. Returns `true` if any task's swarm changed
+/// or drifted from the last emitted `Snapshot` (so callers refresh the `board` frame even when
+/// `data_version` is unchanged).
+fn sync_swarms(
+    feed: &mut Feed,
+    sent_board: &Tracked<(Snapshot, bool)>,
+    sent_swarms: &mut HashMap<u32, crate::agy_swarm::SwarmDetail>,
+    force: bool,
+    scan_all: bool,
+) -> io::Result<bool> {
+    let Some((snap, _)) = sent_board.sent.as_ref() else { return Ok(false) };
+    let mut agy_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut targets: Vec<(u32, &str, Option<&crate::agy_swarm::SwarmSummary>, bool)> = Vec::new();
+    for t in &snap.tasks {
+        if t.provider == "antigravity" && !t.session.is_empty() {
+            agy_ids.insert(t.id);
+            let poll = scan_all || t.state != "done" || t.swarm.as_ref().is_some_and(crate::agy_swarm::is_active);
+            targets.push((t.id, t.session.as_str(), t.swarm.as_ref(), poll));
+        }
+    }
+    let mut changed = false;
+    let stale: Vec<u32> = sent_swarms.keys().copied().filter(|id| !agy_ids.contains(id)).collect();
+    for id in stale {
+        sent_swarms.remove(&id);
+        feed.send_coalesced("swarm", format!("swarm:{id}"), &json!({ "id": id, "swarm": Value::Null }))?;
+        changed = true;
+    }
+    if targets.is_empty() { return Ok(changed); }
+    let stores = crate::agy_swarm::stores();
+    for (id, session, snap_sum, poll) in targets {
+        if !poll { continue; }
+        let next = crate::agy_swarm::load_detail_in(&stores, session, SWARM_POST_LIMIT);
+        let drifted = !summary_matches_detail(snap_sum, next.as_ref());
+        match (next, sent_swarms.get(&id)) {
+            (Some(detail), prev) => {
+                let diff = prev != Some(&detail);
+                if force || diff {
+                    feed.send_coalesced("swarm", format!("swarm:{id}"), &json!({ "id": id, "swarm": &detail }))?;
+                    sent_swarms.insert(id, detail);
+                    if diff { changed = true; }
+                }
+                if drifted { changed = true; }
+            }
+            (None, Some(_)) => {
+                sent_swarms.remove(&id);
+                feed.send_coalesced("swarm", format!("swarm:{id}"), &json!({ "id": id, "swarm": Value::Null }))?;
+                changed = true;
+            }
+            (None, None) => {
+                if drifted { changed = true; }
+            }
+        }
+    }
+    Ok(changed)
 }
 
 fn note_board_change(screens: &mut Screens, attempts: &mut HashMap<u32, u32>, sent_board: &Tracked<(Snapshot, bool)>) {
@@ -565,8 +659,14 @@ fn run(db: &mut Board, backlog: u32, requests: &Receiver<Vec<u8>>, feed: &mut Fe
     let (mut watched, mut opened, mut lines) = (Vec::new(), Vec::new(), 0u16);
     let (mut screens, mut screened) = (Screens::new(), Instant::now());
     let (mut sent_details, mut readers) = (HashMap::new(), HashMap::new());
+    let mut sent_swarms: HashMap<u32, crate::agy_swarm::SwarmDetail> = HashMap::new();
     let mut transcript_stamps: HashMap<u32, (PathBuf, Option<(SystemTime, u64)>)> = HashMap::new();
     let mut attempts_by_task: HashMap<u32, u32> = sent_board.sent.iter().flat_map(|(b, _)| b.tasks.iter().map(|t| (t.id, t.attempt))).collect();
+    if sync_swarms(feed, &sent_board, &mut sent_swarms, true, true)?
+        && send_board(db, feed, &mut sent_board, &mut history_cache, &mut trust_cache, &usage_stamp, false)?
+    {
+        note_board_change(&mut screens, &mut attempts_by_task, &sent_board);
+    }
     let (ask, told) = agents::watch();
     let (mut unfolded, mut processed) = (Vec::new(), None::<Instant>);
     let mut processes: HashMap<u32, procs::Shown> = HashMap::new();
@@ -615,17 +715,31 @@ fn run(db: &mut Board, backlog: u32, requests: &Receiver<Vec<u8>>, feed: &mut Fe
             }
             reopened = true;
             detail_version_changed = true;
+            if sync_swarms(feed, &sent_board, &mut sent_swarms, refresh, true)? {
+                if send_board(db, feed, &mut sent_board, &mut history_cache, &mut trust_cache, &usage_stamp, false)? {
+                    note_board_change(&mut screens, &mut attempts_by_task, &sent_board);
+                }
+                sourced = false;
+            }
             if refresh || board_changed { sourced = false; }
         } else if wake || looked.elapsed() >= LOOK_AGAIN {
             looked = Instant::now();
             let active = sent_board.sent.as_ref().is_none_or(|(s, _)| is_active_board(s));
-            if active {
+            let watch_agy = sent_board.sent.as_ref().is_some_and(|(s, _)| has_live_agy_tasks(s)) || !sent_swarms.is_empty();
+            let swarm_changed = if watch_agy {
+                sync_swarms(feed, &sent_board, &mut sent_swarms, false, false)?
+            } else {
+                false
+            };
+            if active || swarm_changed {
                 reopened = true;
                 if send_board(db, feed, &mut sent_board, &mut history_cache, &mut trust_cache, &usage_stamp, false)? {
                     note_board_change(&mut screens, &mut attempts_by_task, &sent_board);
                     seen = db.data_version().ok();
                     send_events(db, feed, &mut cursor)?;
                     (detail_version_changed, sourced) = (true, false);
+                } else if swarm_changed {
+                    sourced = false;
                 }
             }
         }

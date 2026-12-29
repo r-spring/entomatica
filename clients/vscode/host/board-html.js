@@ -59,6 +59,7 @@ function createBoardHtmlMethods(rt) {
       if (want('screen')) for (const s of this.screens.values()) send(s);
       if (want('detail')) for (const d of this.details.values()) send(d);
       if (want('agents')) for (const [id, agents] of this.agents) send({ type: 'agents', id, reset: true, agents: [...agents.values()], gone: [] });
+      if (want('swarm') && this.swarms?.size) for (const [id, swarm] of this.swarms) send({ type: 'swarm', id, swarm });
       if (want('processes')) this.sendProcesses(sink, sink.procs);
       if (want('finishing') && (!greet || flush || this.finishing.size)) send({ type: 'finishing', active: Object.fromEntries(this.finishing) });
       if (want('pendingFinishes') && (!greet || flush || this.pendingFinishes.size)) send({ type: 'pendingFinishes', active: this.pendingFinishesSnapshot() });

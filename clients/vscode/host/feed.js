@@ -165,7 +165,7 @@ function createFeedMethods(rt) {
           if (m.protocol !== 1) { this.stopFeed(); this.forget(); return this.setState({ mode: 'error', error: 'The entomatica command is newer than this extension. Update this extension.' }); }
           feed.greeted = true; this.pushed = true; this.command = typeof m.command === 'string' ? m.command : ''; this.codexAttemptedAt = 0;
           if (this.swapped) { this.swapped = false; if (vscode.window.setStatusBarMessage) vscode.window.setStatusBarMessage(`Entomatica: now using command ${this.command || 'from before version numbers'}`, 10000); }
-          this.processes.clear(); this.askDetails(); this.askProcs(); this.agents.clear(); this.post({ type: 'agentsClear' }); this.askAgents();
+          this.processes.clear(); this.askDetails(); this.askProcs(); this.agents.clear(); this.swarms?.clear(); this.foldedWorkers?.clear(); this.post({ type: 'agentsClear' }); this.askAgents();
           this.readPrompts(); this.readModels(); this.readChat(true); this.claudeByItself(); this.grokByItself();
           return;
         case 'board': {
@@ -175,6 +175,7 @@ function createFeedMethods(rt) {
           const first = !this.board;
           this.board = m.board; this.indexBoard(m.board); this.trusted = m.trusted === true; this.adoptTerminals(); this.pruneClosing();
           for (const aid of [...this.agents.keys()]) if (!this.taskById.has(aid)) this.agents.delete(aid);
+          if (this.swarms) for (const sid of [...this.swarms.keys()]) if (!this.taskById.has(sid)) this.swarms.delete(sid);
           const watched = new Set(this.watching ? this.watching.split(',').map(Number) : []);
           for (const key of [...this.postThrottle.keys()]) {
             const tid = Number(key.slice(7)), t = this.taskById.get(tid);
@@ -211,13 +212,45 @@ function createFeedMethods(rt) {
         case 'limits': if (!Array.isArray(m.limits)) return; this.limits = m.limits; break;
         case 'usage': if (!Array.isArray(m.usage)) return; this.usage = m.usage; if (!feed.paced) this.paceReading(feed); break;
         case 'screen': if (!positive(m.id)) return; this.screens.set(m.id, m); break;
-        case 'detail': if (!positive(m.id) || !this.detailing.split(',').includes(String(m.id))) return; this.details.set(m.id, m); break;
+        case 'detail':
+          if (!positive(m.id) || !this.detailing.split(',').includes(String(m.id))) return;
+          this.details.set(m.id, m);
+          if (Object.hasOwn(m, 'swarm') && this.swarms) {
+            if (isObj(m.swarm)) this.swarms.set(m.id, m.swarm);
+            else if (m.swarm === null) this.swarms.delete(m.id);
+          }
+          break;
+        case 'swarm': {
+          if (!positive(m.id)) return;
+          if (isObj(m.swarm)) this.swarms?.set(m.id, m.swarm);
+          else if (m.swarm === null) this.swarms?.delete(m.id);
+          else return;
+          break;
+        }
         case 'agents': {
           if (!positive(m.id) || !Array.isArray(m.agents)) return;
-          const kept = (!m.reset && this.agents.get(m.id)) || new Map();
+          const prev = this.agents.get(m.id);
+          const hasLiveAgent = (map) => { if (!(map instanceof Map)) return false; for (const a of map.values()) if (a && !a.group && a.state === 'running') return true; return false; };
+          const hadRunning = hasLiveAgent(prev);
+          const kept = (!m.reset && prev) || new Map();
           for (const a of m.agents) if (a && typeof a.id === 'string') kept.set(a.id, a);
           for (const id of Array.isArray(m.gone) ? m.gone : []) kept.delete(id);
+          const nowRunning = hasLiveAgent(kept);
           if (kept.size) this.agents.set(m.id, kept); else this.agents.delete(m.id);
+          if (hadRunning !== nowRunning) {
+            let cur = m.id;
+            const seen = new Set();
+            while (positive(cur) && !seen.has(cur)) {
+              seen.add(cur);
+              const owner = this.owners?.get(cur);
+              if (owner && owner.kind === 'antigravity' && owner.conversation && !owner.closing && !owner.gone) {
+                this.followSoon(MS.followBusy);
+                break;
+              }
+              cur = this.task(cur)?.parent;
+            }
+            if (this.board) this.showStatus();
+          }
           break;
         }
         // Only for the pages that show this task's processes, and kept only as long.

@@ -58,7 +58,7 @@ Entomatica.register({
       v._barSig = String(max); v.notice = h("span", { role: "status", className: "dk-message", textContent: "Click a session to put it in the selected slot." });
       paint(v.bar, text("", "Session deck", "h1"), v.notice, text("dk-keys", `1 – ${max}   /   Select slot`));
     }
-    const shelfSig = `${index}|${slots.map((t) => t.id).join(",")}|${tasks.map((t) => t._sig || `${t.id}:${t.status}:${t.title}`).join(";")}`;
+    const shelfSig = `${index}|${slots.map((t) => t.id).join(",")}|${tasks.map((t) => `${ui.phase(t)}:${t._sig || `${t.id}:${t.status}:${t.title}`}`).join(";")}`;
     if (v._shelfSig !== shelfSig) {
       v._shelfSig = shelfSig;
       if (!v._shelfHead) { v._shelfCount = text("", tasks.length); v._shelfHead = box("dk-shelf-head", text("", "Sessions", "h2"), v._shelfCount); v.shelf.append(v._shelfHead); }
@@ -66,7 +66,7 @@ Entomatica.register({
       if (v._shelfHead.parentNode !== v.shelf) v.shelf.prepend(v._shelfHead);
       const slotById = new Map(slots.map((t, i) => [t.id, i]));
       reconcileKeyed(v.shelf, tasks, (t) => t.id,
-        (t) => `${slotById.get(t.id) ?? -1}|${slotById.get(t.id) === index ? 1 : 0}|${t._sig || `${t.status}:${t.title}`}`,
+        (t) => `${slotById.get(t.id) ?? -1}|${slotById.get(t.id) === index ? 1 : 0}|${ui.phase(t)}|${t._sig || `${t.status}:${t.title}`}`,
         (t) => {
           const i = slotById.get(t.id) ?? -1, chosen = i === index;
           const b = title(t, () => pick(t), "dk-pick", box("dk-menu-row", text("dk-num", i >= 0 ? num(i) : "+"), box("dk-label", text("", t.title, "strong"), box("dk-line", ui.status(t), text("", ui.providerName(t))))));
@@ -97,7 +97,7 @@ Entomatica.register({
       }
       if (full && ui.model.open?.id !== t.id) { rec.bodySig = ""; ui.mountCard(body, t); foot.hidden = true; }
       else {
-        const bSig = `${t._sig || t.updatedAt}|${ui.question(t) ? 1 : 0}|${ui.phase(t)}|${ui.modelName(t)}|${BoardAgents.has(t.id) ? 1 : 0}`;
+        const rw = runningWhyOf(t), bSig = `${t._sig || t.updatedAt}|${ui.question(t) ? 1 : 0}|${ui.phase(t)}|${rw ? `${rw.kind}:${rw.count || 0}` : ""}|${ui.modelName(t)}|${BoardAgents.has(t.id) ? 1 : 0}:${BoardAgents.runningCount(t.id)}`;
         if (rec.bodySig !== bSig) {
           rec.bodySig = bSig; const line = ui.brief(t);
           paint(body, box("dk-summary", box("dk-meta", ui.status(t), text("", ui.modelName(t)), ui.age(t.updatedAt, "short")),

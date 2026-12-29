@@ -119,8 +119,10 @@ if (query.get('quiet') && tasks.length) {
 // With a 0.13.0 command: #17 runs in Antigravity's panel (its card says so, offers Open panel, Stop
 // and a box to send a line), and #18 waits for an editor to open it there (Start).
 if (harnessAtLeast('0.13.0') >= 0 && tasks.length) {
+  const swarmOn = query.get('swarm') === '1';
   tasks.push(task(17, 'Try the Antigravity panel', 'running', { isolated: true, provider: 'antigravity', model: 'neon', effort: 'high', goal_mode: true, swarm_mode: true, place: 'panel', attention: 'working', pid: 30411,
-    session: '3f9c1a52-8e04-4b7d-a6c2-0d5e9b71c3aa', prompt: 'List the routes the settings page links to.', line: 'Working in Antigravity\u2019s panel' }));
+    session: '3f9c1a52-8e04-4b7d-a6c2-0d5e9b71c3aa', prompt: 'List the routes the settings page links to.', line: 'Working in Antigravity\u2019s panel',
+    ...(swarmOn ? { swarm: { title: 'Route audit swarm', goal: 'Audit routes, links, and redirects with test coverage', state: 'active', workers: 4, working: 2, waiting: 1, done: 0, killed: 1, attention: 0, posts: 6, head_seq: 6, latest: { seq: 6, agent: 'redirect-check', tag: 'done', text: 'Verified 301 redirect for /settings across nav and footer tests.', time: '2026-12-29 14:58:12' } } } : {}) }));
   tasks.push(task(18, 'Read the router in the panel', 'starting', { provider: 'antigravity', place: 'panel', ticket: true, prompt: 'Read src/router.ts and say what it does.' }));
 }
 // With a 0.15.0 command: #19 runs in Codex's panel, owned for the board by `entomatica panel ID --window`.
@@ -373,6 +375,46 @@ const sampleAgents = tasks.length ? {
     ...['nav', 'menu', 'footer', 'search'].map((n, i) => agent('w' + i, 'wf_1', 'review:' + n, ['completed', 'failed', 'running', 'quiet'][i], { role: 'Review', started: now - 900 + i, doing: 'Reading test/' + n + '.test.ts', steps: i ? null : 22 }))],
   3: [agent('01a2a457', null, 'column types', 'completed', { provider: 'codex', role: 'Nash', model: 'gpt-6.2-sol' }), agent('01a2a458', '01a2a457', 'read the schema', 'interrupted', { provider: 'codex', role: 'Fermat', model: 'gpt-6.2-sol' })],
   ...(query.get('many') ? { 12: Array.from({ length: 60 }, (_, i) => agent('m' + i, i % 6 ? 'm' + (i - i % 6) : null, 'Part ' + (i + 1), i > 50 ? 'running' : 'completed', { started: now - 3000 + i, doing: 'Bash npm test -- part' + i })) } : {}),
+  ...(query.get('swarm') === '1' ? {
+    17: [
+      agent('sw-links', null, 'link-scan', 'running', { provider: 'antigravity', role: 'worker', swarm_role: 'worker', swarm_phase: 'working', swarm_task: 'Scan nav and footer links', wake_mode: 'working', model: 'gemini-4-neon', doing: 'Grep href="/settings" in src/', steps: 14 }),
+      agent('sw-redirect', null, 'redirect-check', 'running', { provider: 'antigravity', role: 'worker', swarm_role: 'worker', swarm_phase: 'working', swarm_task: 'Verify /settings 301 redirects', wake_mode: 'working', model: 'gemini-4-carbon', doing: 'Running route redirect assertions', steps: 9 }),
+      agent('sw-docs', null, 'docs-audit', 'completed', { provider: 'antigravity', role: 'worker', swarm_role: 'worker', swarm_phase: 'waiting', swarm_task: 'Review docs links', wake_mode: 'mentions', model: 'gemini-4-neon', doing: 'Waiting for @docs-audit', steps: 6 }),
+      agent('sw-mon', null, 'monitor', 'completed', { provider: 'antigravity', role: 'monitor', swarm_role: 'monitor', swarm_phase: 'waiting', wake_mode: 'anything', model: 'gemini-4-hydrogen', doing: 'Watching swarm progress', steps: 3 }),
+      agent('sw-old', null, 'old-probe', 'interrupted', { provider: 'antigravity', role: 'worker', swarm_role: 'worker', swarm_phase: 'killed', swarm_task: 'Superseded probe', model: 'gemini-4-hydrogen', steps: 2 }),
+    ],
+  } : {}),
+} : {};
+const sampleSwarms = query.get('swarm') === '1' && tasks.length ? {
+  17: {
+    title: 'Route audit swarm',
+    goal_title: 'Route audit',
+    goal_line: 'Audit routes, links, and redirects with test coverage',
+    state: 'active',
+    remote: false,
+    backend: 'local',
+    created_at: '2026-12-29T14:40:00Z',
+    counts: { workers: 4, working: 2, waiting: 1, done: 0, killed: 1, attention: 0, total_members: 6 },
+    threads: [{ id: 't1', title: 'Audit', goal: 'Check every route', tasks: ['link-scan', 'redirect-check', 'docs-audit'] }],
+    members: [
+      { name: 'coordinator', conversation_id: '3f9c1a52-8e04-4b7d-a6c2-0d5e9b71c3aa', role: 'coordinator', phase: 'waiting', wake_mode: 'mentions', done: false, killed: false },
+      { name: 'link-scan', conversation_id: 'sw-links', role: 'worker', phase: 'working', model: 'gemini-4-neon', wake_mode: 'working', task: 'Scan nav and footer links', doing: 'Grep href="/settings" in src/', last_post_seq: 4, done: false, killed: false },
+      { name: 'redirect-check', conversation_id: 'sw-redirect', role: 'worker', phase: 'working', model: 'gemini-4-carbon', wake_mode: 'working', task: 'Verify /settings 301 redirects', doing: 'Running route redirect assertions', last_post_seq: 6, done: false, killed: false },
+      { name: 'docs-audit', conversation_id: 'sw-docs', role: 'worker', phase: 'waiting', model: 'gemini-4-neon', wake_mode: 'mentions', task: 'Review docs links', doing: 'Waiting for @docs-audit', last_post_seq: 5, done: false, killed: false },
+      { name: 'monitor', conversation_id: 'sw-mon', role: 'monitor', phase: 'waiting', model: 'gemini-4-hydrogen', wake_mode: 'anything', doing: 'Watching swarm progress', done: false, killed: false },
+      { name: 'old-probe', conversation_id: 'sw-old', role: 'worker', phase: 'killed', model: 'gemini-4-hydrogen', task: 'Superseded probe', done: false, killed: true },
+    ],
+    posts: [
+      { seq: 1, agent: 'coordinator', kind: 'brief', tag: 'brief', text: '@link-scan Scan src/ for links to /settings and list files.', time: '2026-12-29 14:41:05' },
+      { seq: 2, agent: 'coordinator', kind: 'brief', tag: 'brief', text: '@redirect-check Check 301 redirects and route table coverage.', time: '2026-12-29 14:41:10' },
+      { seq: 3, agent: 'monitor', channel: 'alerts', tag: 'stall', text: 'old-probe stopped responding; coordinator replaced it with redirect-check.', time: '2026-12-29 14:46:22' },
+      { seq: 4, agent: 'link-scan', text: 'Found 3 references in nav.ts, footer.ts, and menu.ts; checking dynamic links next.', time: '2026-12-29 14:51:40' },
+      { seq: 5, agent: 'docs-audit', text: 'Docs links clean except one legacy anchor in docs/guide.md.\nLeft a note for @coordinator on whether to keep the alias anchor for old bookmarks.', time: '2026-12-29 14:54:09' },
+      { seq: 6, agent: 'redirect-check', tag: 'done', text: 'Verified 301 redirect for /settings across nav and footer tests.\nAll 14 route assertions pass with no regressions.', time: '2026-12-29 14:58:12' },
+    ],
+    head_seq: 6,
+    posts_total: 6,
+  },
 } : {};
 const agentEntry = (o, kind, text, extra) => ({ o, i: 0, at: now - 1500 + o, kind, text, ...extra });
 const sampleRecord = [agentEntry(100, 'prompt', 'Map how the settings page is reached.\nList every link, redirect and test, with file and line.'), agentEntry(120, 'thinking', 'The router is the place to start. The menu may build links of its own.'),
@@ -425,6 +467,7 @@ window.acquireVsCodeApi = () => {
         post({ type: 'look', look });
         post({ type: 'accounts', accounts });
         for (const [id, agents] of Object.entries(sampleAgents)) post({ type: 'agents', id: Number(id), reset: true, agents, gone: [] });
+        for (const [id, swarm] of Object.entries(sampleSwarms)) post({ type: 'swarm', id: Number(id), swarm });
         if (query.get('agent')) setTimeout(() => BoardAgents.show('1', query.get('agent')), 300);
         if (sampleHanding) { post({ type: 'prompts', prompts: samplePrompts }); post({ type: 'models', providers: ownModels() }); }
         if (sampleSignIns) { post({ type: 'limits', limits: sampleLimits }); post({ type: 'usage', usage: sampleUsage }); }

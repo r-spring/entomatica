@@ -377,13 +377,18 @@ fn antigravity_swarm_workers_and_subagent_metadata_and_claude_jsonl_without_meta
     let tree = place.tree("1");
     assert_eq!(tree["w-running"], row("", 1, "running", 1), "{tree:?}");
     assert_eq!(tree["w-helper"], row("sw1", 2, "running", 1), "{tree:?}");
-    assert_eq!(tree["w-waiting"], row("", 1, "completed", 1), "{tree:?}");
+    assert_eq!(tree["w-waiting"], row("", 1, "quiet", 1), "{tree:?}");
     assert_eq!(tree["w-done"], row("", 1, "completed", 2), "{tree:?}");
     assert_eq!(tree["w-killed-mid"], row("", 1, "interrupted", 1), "{tree:?}");
     assert_eq!(tree["Audit Specialist"], row("", 1, "completed", 1), "{tree:?}");
     let rows: Vec<Value> = serde_json::from_str(&place.ok(&["agents", "1", "--json"])).unwrap();
     let w1 = rows.iter().find(|r| r["title"] == "w-running").unwrap();
     assert_eq!((w1["role"].as_str(), w1["model"].as_str()), (Some("swarm"), Some("gemini-4-neon-xhigh")));
+    assert_eq!((w1["swarm_phase"].as_str(), w1["swarm_role"].as_str(), w1["wake_mode"].as_str()), (Some("working"), Some("worker"), Some("working")));
+    let w2 = rows.iter().find(|r| r["title"] == "w-waiting").unwrap();
+    assert_eq!((w2["swarm_phase"].as_str(), w2["wake_mode"].as_str()), (Some("waiting"), Some("mentions")));
+    let w3 = rows.iter().find(|r| r["title"] == "w-done").unwrap();
+    assert_eq!(w3["swarm_phase"].as_str(), Some("killed"));
 
     // Claude subagent whose .jsonl exists before/without a matching .meta.json is still found.
     let claude_main = place.write("claude/p/s2.jsonl", &[asked("Lead")]);
@@ -391,4 +396,218 @@ fn antigravity_swarm_workers_and_subagent_metadata_and_claude_jsonl_without_meta
     place.session(2, "claude", "running", &claude_main);
     let tree = place.tree("2");
     assert_eq!(tree["Run live check"], row("", 1, "running", 1), "{tree:?}");
+}
+
+#[test]
+fn antigravity_db_busy_overrides_stale_parked_swarm_worker_and_reads_nested_swarms() {
+    let place = Place::new();
+    place.ok(&["add", "Antigravity Busy Override"]);
+    let agy_log = |id: &str| format!("agy/brain/{id}/.system_generated/logs/transcript.jsonl");
+    let agy_sub = |parent: &str, id: &str| format!("agy/brain/{parent}/.system_generated/subagents/{id}.json");
+    let agy_tool = |name: &str| json!({ "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{ "name": name, "args": {} }] });
+    let agy_msg = |text: &str| json!({ "source": "MODEL", "type": "GENERIC", "status": "DONE", "content": format!("Created At: x\nCompleted At: y\n{text}") });
+
+    let main = place.write(&agy_log("root_ov"), &[agy_tool("swarm_wait")]);
+    place.write("agy/brain/root_ov/.system_generated/swarm/members.json", &[json!({
+        "members": {
+            "coordinator": { "conversation_id": "root_ov", "role": "coordinator", "phase": "RUNNING", "wake_mode": "mentions", "killed": false },
+            "w-woke": { "conversation_id": "w_woke", "role": "worker", "phase": "RUNNING", "wake_mode": "mentions", "killed": false },
+            "w-parked": { "conversation_id": "w_parked", "role": "worker", "phase": "WAITING", "wake_mode": "mentions", "killed": false },
+            "w-killed": { "conversation_id": "w_killed", "role": "worker", "phase": "KILLED", "wake_mode": "working", "killed": true },
+            "w-stopped": { "conversation_id": "w_stopped", "role": "worker", "phase": "STOPPED", "wake_mode": "working", "killed": false }
+        }
+    })]);
+    for (id, role, state) in [
+        ("w_woke", "Swarm Worker (w-woke)", "SUBAGENT_STATE_ALIVE"),
+        ("w_parked", "Swarm Worker (w-parked)", "SUBAGENT_STATE_ALIVE"),
+        ("w_killed", "Swarm Worker (w-killed)", "SUBAGENT_STATE_KILLED"),
+        ("w_stopped", "Swarm Worker (w-stopped)", "SUBAGENT_STATE_ALIVE"),
+    ] {
+        place.write(&agy_sub("root_ov", id), &[json!({ "conversationId": id, "subagentDescriptor": { "typeName": "worker", "role": role }, "state": state })]);
+    }
+    place.write(&agy_log("w_woke"), &[agy_tool("swarm_wait"), agy_msg("Waiting for a message that calls on you by name.")]);
+    place.write(&agy_log("w_parked"), &[agy_tool("swarm_wait"), agy_msg("Waiting for a message that calls on you by name.")]);
+    place.write(&agy_log("w_killed"), &[agy_tool("run_command")]);
+    place.write(&agy_log("w_stopped"), &[agy_tool("run_command")]);
+
+    // Nested swarm owned by w_woke with NO subagents/ entry.
+    place.write("agy/brain/w_woke/.system_generated/swarm/members.json", &[json!({
+        "members": {
+            "coordinator": { "conversation_id": "w_woke", "role": "coordinator", "phase": "RUNNING", "wake_mode": "working", "killed": false },
+            "nested-helper": { "conversation_id": "w_nested", "role": "worker", "phase": "RUNNING", "wake_mode": "working", "killed": false }
+        }
+    })]);
+    place.write(&agy_log("w_nested"), &[agy_tool("read_file")]);
+
+    // SQLite marks w_woke busy (even with NO parent_conversation_id!), w_killed & w_stopped busy (must NOT revive!).
+    let db = rusqlite::Connection::open(place.root.join("agy/conversation_summaries.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT '',
+            not_fully_idle INTEGER NOT NULL DEFAULT 0,
+            workspace_uris TEXT NOT NULL DEFAULT '[]',
+            killed INTEGER NOT NULL DEFAULT 0,
+            has_waiting_steps INTEGER NOT NULL DEFAULT 0,
+            parent_conversation_id TEXT NOT NULL DEFAULT '',
+            spawner_conversation_id TEXT NOT NULL DEFAULT ''
+        );",
+    ).unwrap();
+    for (id, status, busy, killed) in [
+        ("root_ov", "CASCADE_RUN_STATUS_IDLE", 0, 0),
+        ("w_woke", "CASCADE_RUN_STATUS_RUNNING", 1, 0),
+        ("w_parked", "CASCADE_RUN_STATUS_IDLE", 0, 0),
+        ("w_killed", "CASCADE_RUN_STATUS_RUNNING", 1, 0),
+        ("w_stopped", "CASCADE_RUN_STATUS_RUNNING", 1, 0),
+    ] {
+        db.execute(
+            "INSERT INTO conversation_summaries(conversation_id,status,not_fully_idle,killed) VALUES (?1,?2,?3,?4)",
+            rusqlite::params![id, status, busy, killed],
+        ).unwrap();
+    }
+    drop(db);
+
+    place.session(1, "antigravity", "running", &main);
+    let tree = place.tree("1");
+    assert_eq!(tree["w-woke"], row("", 1, "running", 1), "db_busy must override stale wake_mode=mentions: {tree:?}");
+    assert_eq!(tree["nested-helper"], row("w_woke", 2, "running", 1), "nested swarm/members.json must be discovered: {tree:?}");
+    assert_eq!(tree["w-parked"], row("", 1, "quiet", 1), "{tree:?}");
+    assert_eq!(tree["w-killed"], row("", 1, "interrupted", 1), "killed worker must never revive: {tree:?}");
+    assert_eq!(tree["w-stopped"], row("", 1, "interrupted", 1), "stopped worker must never revive: {tree:?}");
+}
+
+#[test]
+fn antigravity_swarm_phases_nested_swarm_record_flag_and_review_liveness() {
+    let place = Place::new();
+    place.ok(&["add", "Coordinator Review"]);
+    let store = place.root.join("user").join(".gemini").join("antigravity-cli");
+    let coord = "11111111-1111-4111-8111-111111111111";
+    let w_work = "22222222-2222-4222-8222-222222222222";
+    let w_wait = "33333333-3333-4333-8333-333333333333";
+    let w_done = "44444444-4444-4444-8444-444444444444";
+    let w_kill = "55555555-5555-4555-8555-555555555555";
+    let w_err = "66666666-6666-4666-8666-666666666666";
+    let w_quota = "77777777-7777-4777-8777-777777777777";
+    let w_mon = "88888888-8888-4888-8888-888888888888";
+    let w_notx = "99999999-9999-4999-8999-999999999999";
+    let w_nested = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+
+    let agy_log = |id: &str| format!("user/.gemini/antigravity-cli/brain/{id}/.system_generated/logs/transcript.jsonl");
+    let swarm_file = |id: &str, name: &str| format!("user/.gemini/antigravity-cli/brain/{id}/.system_generated/swarm/{name}");
+    let tool = |name: &str| json!({ "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{ "name": name, "args": { "CommandLine": "\"cargo test\"" } }] });
+    let wait_done = json!({ "source": "MODEL", "type": "GENERIC", "status": "DONE", "content": "Waiting for a message" });
+
+    let coord_tx = place.write(&agy_log(coord), &[
+        json!({ "source": "USER", "type": "USER_INPUT", "status": "DONE", "content": "Coordinate swarm" }),
+        json!({ "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{ "name": "swarm_wait", "args": {} }] }),
+        wait_done.clone(),
+    ]);
+    place.write(&agy_log(w_work), &[tool("run_command")]);
+    place.write(&agy_log(w_wait), &[
+        json!({ "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{ "name": "swarm_wait", "args": {} }] }),
+        wait_done.clone(),
+    ]);
+    place.write(&agy_log(w_done), &[
+        json!({ "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{ "name": "swarm_wait", "args": {} }] }),
+        wait_done.clone(),
+    ]);
+    place.write(&agy_log(w_kill), &[tool("read_file")]);
+    place.write(&agy_log(w_err), &[json!({ "source": "SYSTEM", "type": "ERROR_MESSAGE", "status": "ERROR", "error": "boom failed" })]);
+    place.write(&agy_log(w_quota), &[json!({ "source": "SYSTEM", "type": "ERROR_MESSAGE", "status": "ERROR", "error": "RESOURCE_EXHAUSTED 429 quota" })]);
+    place.write(&agy_log(w_mon), &[
+        json!({ "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{ "name": "swarm_wait", "args": {} }] }),
+        wait_done,
+    ]);
+    // w_notx intentionally has NO transcript.jsonl on disk!
+    place.write(&agy_log(w_nested), &[tool("edit_file")]);
+
+    place.write(&swarm_file(coord, "swarm.json"), &[json!({ "version": 1, "backend": "local", "swarm_id": coord, "created_at": "2026-12-29T00:00:00Z" })]);
+    place.write(&swarm_file(coord, "members.json"), &[json!({
+        "title": "Build Swarm",
+        "members": {
+            "coordinator": { "conversation_id": coord, "role": "coordinator", "phase": "RUNNING", "wake_mode": "mentions", "killed": false, "last_read_seq": 35 },
+            "builder": { "conversation_id": w_work, "role": "worker", "phase": "RUNNING", "wake_mode": "working", "killed": false, "model": "gemini-4-neon" },
+            "parked": { "conversation_id": w_wait, "role": "worker", "phase": "RUNNING", "wake_mode": "mentions", "killed": false },
+            "finisher": { "conversation_id": w_done, "role": "worker", "phase": "RUNNING", "wake_mode": "mentions", "killed": false },
+            "stopped_mid": { "conversation_id": w_kill, "role": "worker", "phase": "KILLED", "wake_mode": "working", "killed": true },
+            "broken": { "conversation_id": w_err, "role": "worker", "phase": "RUNNING", "wake_mode": "working", "killed": false },
+            "throttled": { "conversation_id": w_quota, "role": "worker", "phase": "RUNNING", "wake_mode": "working", "killed": false },
+            "monitor": { "conversation_id": w_mon, "role": "worker", "phase": "RUNNING", "wake_mode": "mentions", "killed": false },
+            "pending": { "conversation_id": w_notx, "role": "worker", "phase": "RUNNING", "wake_mode": "working", "killed": false }
+        }
+    })]);
+    place.write(&swarm_file(coord, "plan.json"), &[json!({
+        "goal": { "title": "Ship tracking", "line": "Zero card spam" },
+        "tasks": { "builder": "Wire Rust engine", "pending": "Await startup" },
+        "threads": [{ "id": "t1", "title": "Core", "goal": "Engine", "tasks": ["builder", "pending"] }]
+    })]);
+    // Write 35 board posts to verify detail.swarm.posts is capped to newest 30 in ascending seq order.
+    let mut posts = Vec::new();
+    for seq in 1..=35u64 {
+        let (agent, text) = if seq == 2 {
+            ("finisher", "@coordinator [done] finished slice")
+        } else {
+            ("builder", "progress update")
+        };
+        posts.push(json!({ "seq": seq, "agent": agent, "text": text, "time": "2026-12-29 12:00:00" }));
+    }
+    place.write(&swarm_file(coord, "board.jsonl"), &posts);
+    // Nested swarm owned by builder!
+    place.write(&swarm_file(w_work, "members.json"), &[json!({
+        "title": "Nested Swarm",
+        "members": {
+            "coordinator": { "conversation_id": w_work, "role": "coordinator", "phase": "RUNNING", "wake_mode": "mentions", "killed": false },
+            "subhelper": { "conversation_id": w_nested, "role": "worker", "phase": "RUNNING", "wake_mode": "working", "killed": false }
+        }
+    })]);
+    let _ = store;
+
+    // Set task #1 to state='review' (NOT 'running') with session=coord and no transcript.path fact needed.
+    let db = rusqlite::Connection::open(place.root.join("project/.entomatica/board.sqlite3")).unwrap();
+    db.execute(
+        "UPDATE tasks SET provider='antigravity',state='review',attempt=1,session=?1 WHERE id=1",
+        rusqlite::params![coord],
+    ).unwrap();
+    drop(db);
+    let _ = coord_tx;
+
+    // `list --json` hydrates Task.swarm and promotes coordinator from review -> running via agents.
+    let snap: Value = serde_json::from_str(&place.ok(&["list", "--json"])).unwrap();
+    let t1 = &snap["tasks"][0];
+    assert_eq!(t1["state"], "review");
+    assert_eq!(t1["group"], "running", "active swarm keeps review coordinator in running group: {t1}");
+    assert_eq!(t1["running_via"], "agents");
+    assert_eq!(t1["swarm"]["state"], "active");
+    assert_eq!(t1["swarm"]["workers"], 7, "excludes coordinator and monitor: {}", t1["swarm"]);
+    assert_eq!(t1["swarm"]["attention"], 2, "error + quota count as attention: {}", t1["swarm"]);
+    assert_eq!(t1["swarm"]["posts"], 35);
+    assert_eq!(t1["swarm"]["head_seq"], 35);
+
+    // `show 1 --json` includes detail.swarm with newest 30 posts ascending.
+    let shown: Value = serde_json::from_str(&place.ok(&["show", "1", "--json"])).unwrap();
+    let detail_posts = shown["detail"]["swarm"]["posts"].as_array().unwrap();
+    assert_eq!(detail_posts.len(), 30);
+    assert_eq!(detail_posts.first().unwrap()["seq"], 6);
+    assert_eq!(detail_posts.last().unwrap()["seq"], 35);
+    assert_eq!(shown["detail"]["swarm"]["goal_line"], "Zero card spam");
+
+    // Human CLI views include compact swarm summary without crashing.
+    let list_txt = place.ok(&["list"]);
+    assert!(list_txt.contains("Swarm [active]"), "{list_txt}");
+    let show_txt = place.ok(&["show", "1"]);
+    assert!(show_txt.contains("Swarm") && show_txt.contains("Zero card spam"), "{show_txt}");
+
+    // `agents 1 --json` polls as live even though coordinator task state is 'review'.
+    let agents: Vec<Value> = serde_json::from_str(&place.ok(&["agents", "1", "--json"])).unwrap();
+    let find = |title: &str| agents.iter().find(|a| a["title"] == title).unwrap_or_else(|| panic!("missing {title} in {agents:?}"));
+    assert_eq!((find("builder")["state"].as_str(), find("builder")["swarm_phase"].as_str(), find("builder")["swarm_task"].as_str()), (Some("running"), Some("working"), Some("Wire Rust engine")));
+    assert_eq!((find("parked")["state"].as_str(), find("parked")["swarm_phase"].as_str()), (Some("quiet"), Some("waiting")));
+    assert_eq!((find("finisher")["state"].as_str(), find("finisher")["swarm_phase"].as_str()), (Some("completed"), Some("done")));
+    assert_eq!((find("stopped_mid")["state"].as_str(), find("stopped_mid")["swarm_phase"].as_str()), (Some("interrupted"), Some("killed")));
+    assert_eq!((find("broken")["state"].as_str(), find("broken")["swarm_phase"].as_str()), (Some("failed"), Some("error")));
+    assert_eq!((find("throttled")["state"].as_str(), find("throttled")["swarm_phase"].as_str()), (Some("failed"), Some("quota")));
+    assert_eq!(find("monitor")["swarm_role"].as_str(), Some("monitor"));
+    assert_eq!(find("pending")["record"].as_bool(), Some(false), "missing transcript must report record=false");
+    assert_eq!((find("subhelper")["parent"].as_str(), find("subhelper")["state"].as_str()), (Some(w_work), Some("running")));
 }

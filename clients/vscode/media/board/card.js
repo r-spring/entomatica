@@ -137,7 +137,14 @@ function paintBackground(root) {
   }
 }
 const backgroundLine = (t) => { const text = waitsWords(t); return { text, kind: "live", title: t.background ? backgroundSentences(t.background, text) : `${text}. Its turn ended with work still running, and it goes to Review when that work ends.`, bg: t.background ? t : null }; };
-const backgroundFacts = (t) => !heldForWork(t) ? null : ["Still in Running", t.background ? el("span", { text: backgroundSentences(t.background, waitsWords(t)), data: backgroundData(t, "sentences") }) : `Its turn ended, and it is ${waitsLower(waitsWords(t))}.`, "Why it is still in Running: its turn ended with work still running. Nothing here stops it or moves it."];
+const backgroundFacts = (t) => {
+  if (heldForWork(t)) return ["Still in Running", t.background ? el("span", { text: backgroundSentences(t.background, waitsWords(t)), data: backgroundData(t, "sentences") }) : `Its turn ended, and it is ${waitsLower(waitsWords(t))}.`, "Why it is still in Running: its turn ended with work still running. Nothing here stops it or moves it."];
+  const why = typeof runningWhyOf === "function" ? runningWhyOf(t) : null;
+  if (!why) return null;
+  const text = why.kind === "parent" ? "Its turn ended, and its parent task is still active, so it stays in Running."
+    : `Its turn ended, and ${runningWhyWords(why).toLowerCase()} keep it in Running.`;
+  return ["Still in Running", text, "Why it is still in Running: active related work or subagents are still running. Nothing here stops it or moves it."];
+};
 
 const limitText = (t) => (typeof detailOf(t)?.limit?.text === "string" ? detailOf(t).limit.text.trim() : "");
 const continuedNext = (t) => { const c = detailOf(t)?.continued; return handing() && t.state === "queued" && c && typeof c === "object" && c.attempt === t.runs + 1 ? c : null; };
@@ -161,13 +168,17 @@ function statusLine(t) {
   if (isRunning(t)) {
     if (t.ticket) return line("warn", `Waiting for ${t.place === "panel" ? panelName(t) : "its panel"} to open it`);
     if (t.attention === "asked") return line("warn", said || "Waiting for your answer", t.line || "Waiting for your answer");
-    if (t.attention === "idle") return line("plain", said || "Turn ended", t.line || "Turn ended");
     if (heldForWork(t)) return backgroundLine(t);
+    const why = typeof runningWhyOf === "function" ? runningWhyOf(t) : null;
+    if (why) { const text = runningWhyWords(why); return line("live", text, t.line ? `${text}. Last said: ${t.line}` : text); }
+    if (t.attention === "idle") return line("plain", said || "Turn ended", t.line || "Turn ended");
     if (t.state === "starting") return line("plain", "Starting…");
     if (said) return { ...line("live", said, t.line), at: t.updatedAt };
     return t.held || renderOwnSet.has(t.id) ? line("live", "Working") : line("plain", t.place === "panel" ? `Running in ${panelName(t)}` : "Running in a terminal outside this window");
   }
-  if (t.status === "review") return line("plain", said || "Turn ended", t.line || "Turn ended");
+  const why = typeof runningWhyOf === "function" ? runningWhyOf(t) : null;
+  if (why) { const text = runningWhyWords(why); return line("live", text, t.line ? `${text}. Last said: ${t.line}` : text); }
+  if (columnOf(t) === "review") return line("plain", said || "Turn ended", t.line || "Turn ended");
   if (scheduledNow(t)) {
     const w = scheduleWords(t), held = scheduleHeldWhy(t), also = waiting(t) ? ` · waits for ${numbered(waitsFor(t))}` : "";
     if (held) return line("warn", `${w} · waits for your Start`, `Its time has come, but ${held} It waits for your Start, and its schedule is kept.`);
@@ -226,7 +237,7 @@ function resumeHint(t) {
 const grading = () => state.longHorizon === true && state.horizon?.auto === true && state.horizon?.grading === true;
 function cardActions(t, full) {
   const main = [], card = [], rest = [], asks = isRunning(t) && t.attention === "asked", lead = asks ? "b-pri" : "b-sec";
-  const inReview = columnOf(t) === "review", needsYou = columnOf(t) === "needs-input", stage = finishing() && state.finishing?.[t.id];
+  const inReview = columnOf(t) === "review", needsYou = columnOf(t) === "needs-input", promoted = typeof runningWhyOf === "function" && !!runningWhyOf(t), stage = finishing() && state.finishing?.[t.id];
   const act = (label, type, title, kind = "b-sec", ic, extra) => taskAction(t, label, type, title, kind, ic, extra);
   const resume = (kind = "b-sec") => { const b = act("Resume", "resume", stage ? "Not while its Finish is under way" : resumeHint(t), kind); b.disabled = !!stage; return b; };
 
@@ -251,7 +262,7 @@ function cardActions(t, full) {
     if (t.place === "panel" && t.sessionId) main.push(act("Open panel", "show", `Show this conversation in ${panelName(t)}`, lead));
   } else if (t.state === "failed") main.push(resume("b-pri"));
   else if (t.state === "review" || t.state === "done") {
-    if (inReview && t.place === "panel" && t.sessionId) main.push(act("Open panel", "show", t.provider === "grok"
+    if ((inReview || (promoted && t.state === "review")) && t.place === "panel" && t.sessionId) main.push(act("Open panel", "show", t.provider === "grok"
       ? "Open Grok’s panel, at the conversation it has in front. Resume opens this one again."
       : `Open this conversation in ${panelName(t)}, to read it or to write to it. Nothing is sent.`));
     main.push(resume());
@@ -273,7 +284,7 @@ function cardActions(t, full) {
       : `End its session and close its panel, commit its work, merge it once its checks pass${push === "push" ? ", push" : ""}${pruneWorktreeOnFinish() ? ", remove its folder and branch" : ""} and mark it done.${push === "local" ? " Nothing is pushed." : push === "ask" ? " You choose first whether to push." : ""}`),
       needsYou ? "b-sec" : "b-pri", "done");
     main.push(fin);
-  } else if (finishing() && t.isolated && !inSession(t) && (branch === true || (branch === undefined && t.runs >= 1 && t.state !== "done"))) {
+  } else if (finishing() && !promoted && t.isolated && !inSession(t) && (branch === true || (branch === undefined && t.runs >= 1 && t.state !== "done"))) {
     card.push(act("Finish…", "finish", "Commit its work, merge it once its checks pass and mark it done. You confirm first, and choose whether to push."));
   }
 
@@ -281,7 +292,9 @@ function cardActions(t, full) {
   const canReview = commandAtLeast("0.21.0") && t.isolated && t.runs >= 1 && !(c && c.has_branch === false);
   const pushAll = (list) => { for (const [on, dest, make] of list) if (on) dest.push(make()); };
   pushAll([
-    [t.state === "review" || (stopsAnywhere() && (t.state === "queued" || t.state === "failed")), onlyDone && !confirms ? main : rest,
+    [finishing() && promoted && !stage && !pendingFin && (t.state === "review" || t.attention === "idle"), rest,
+      () => act(t.isolated && finishPush() === "ask" ? "Finish…" : "Finish", "finish", "Finish this task now even though related subtasks or subagents are still active.", "b-sec", "done")],
+    [t.state === "review" || (stopsAnywhere() && (t.state === "queued" || t.state === "failed")), onlyDone && !confirms && !promoted ? main : rest,
       () => act(confirms ? "Mark done…" : "Mark done", "done", `Change its status to Done and nothing else. Nothing is committed, merged, deleted or published${t.isolated ? ", and its folder and branch stay" : ""}.${confirms ? " You confirm first." : ""}`, onlyDone && !confirms ? "b-pri" : "b-sec", "done")],
     [carryOn && limited && !inReview, main, () => carryOn],
     [carryOn && !limited && partOn("act.carryOn"), rest, () => asPart("act.carryOn", carryOn)],
@@ -367,7 +380,7 @@ document.addEventListener("keydown", (e) => { if (!e.defaultPrevented && !e.ctrl
 // ---- Chips, summaries, watches, delivery & nowBlocks --------------------------------------------
 const QUIET_FLAGS = new Set(["quiet", "quiet_severe", "unstarted"]);
 function quietSince(t) {
-  if (!QUIET_FLAGS.has(t.flag) || !isRunning(t) || t.ticket || t.attention === "asked" || heldForWork(t)) return 0;
+  if (!QUIET_FLAGS.has(t.flag) || !isRunning(t) || t.ticket || t.attention === "asked" || heldForWork(t) || (typeof runningWhyOf === "function" && runningWhyOf(t))) return 0;
   return t.updatedAt || 0;
 }
 const quietWhy = (t) => (t.beganAt ? "Nothing reported since then. A long tool call can be this quiet." : "No word from the session since it started. It may be waiting at a question of its own: look at its terminal.");
@@ -427,7 +440,7 @@ function cardChips(t, notes = noticeChips(t)) {
 function summaryOf(t, { allChips = false } = {}) {
   const { main, stop } = cardActions(t, false), notes = noticeChips(t);
   const chips = cardChips(t, notes).filter((c) => partOn(c.dataset.part));
-  return { t, id: t.id, status: columnOf(t), title: t.title, age: t.statusAt || t.updatedAt, live: renderLiveSet.has(t.id), line: statusLine(t), chips: allChips ? chips : capChips(chips, partValue("card.chipsMost") ?? 4), notes, kids: [], main, stop, more: moreButton(t) };
+  return { t, id: t.id, status: columnOf(t), title: t.title, age: t.statusAt || t.updatedAt, live: renderLiveSet.has(t.id) || isEffectivelyRunning(t), line: statusLine(t), chips: allChips ? chips : capChips(chips, partValue("card.chipsMost") ?? 4), notes, kids: [], main, stop, more: moreButton(t) };
 }
 
 const cardSection = (key, h3, ...blocks) => { const kids = blocks.flat().filter(Boolean); return kids.length ? el("section", { cls: "d-sec", data: { sec: key } }, h3, kids) : null; };
@@ -717,7 +730,7 @@ function restoreInnerScrolls(root, saved) {
   }
 }
 function cardHeadEl(t, { nohead = false, pager = null } = {}) {
-  const live = renderLiveSet.has(t.id), column = columnOf(t), sid = sessionShort(t), tree = taskTreeInfo(t), chips = cardChips(t);
+  const column = columnOf(t), live = renderLiveSet.has(t.id) || isEffectivelyRunning(t), sid = sessionShort(t), tree = taskTreeInfo(t), chips = cardChips(t);
   const ageForm = live && column === "running" ? "live" : column === "needs-input" && isRunning(t) && t.attention === "asked" && t.turnedAt ? "wait" : column === "review" ? "review" : "full";
   const fmt = sid && (typeof BoardCardBadges === "object" && BoardCardBadges.formatSessionLabel ? BoardCardBadges.formatSessionLabel(providerLabel(t), t.provider ? modelName(t) : "", t.sessionId || sid) : { text: `${[providerLabel(t), t.provider ? modelName(t) : ""].filter(Boolean).join(" ")} Session ID: ${sid}`, title: t.sessionId });
   return el("header", { cls: "d-head" }, !nohead && el("div", { cls: "d-top" }, statusPill(column), ageSpan(ageForm === "wait" ? t.statusAt : t.updatedAt, ageForm), pager),
@@ -738,7 +751,7 @@ function cardSectionSpecs(t, sSig = summarySig(t)) {
     { key: "goal", sig: `${rawHash(goalData)}|d${dRev}|p${partValue("open.goal")}`, build: () => { const pg = goalData && typeof BoardGoalBadge === "object" && BoardGoalBadge.parseGoalFact ? BoardGoalBadge.parseGoalFact(goalData) : null; return pg && BoardGoalBadge.renderGoalBadge ? sec("goal", "Goal", BoardGoalBadge.renderGoalBadge(pg, { controls: true, onAction: (action) => send(action, { id, objective: pg.objective }) }), "open.goal") : null; } },
     { key: "context", sig: `d${dRev}|${t.state}|${t.runs}|${t.provider}|${partValue("open.contextWarm")}|${partValue("open.contextHot")}`, build: () => (B?.renderContextWarmth ? B.renderContextWarmth(det.context_budget || (det.context && (typeof det.context.percent === "number" || det.context.tier) ? det.context : null), { warmAt: partValue("open.contextWarm"), hotAt: partValue("open.contextHot"), onCarryOn: mayCarryOn(t) ? () => openCarryOn(renderTasksById.get(id) || t) : undefined }) : null) },
     { key: "now", sig: `${sSig}|d${dRev}|c${cRev}|${state.codexPanel || ""}|${state.grokPanel || ""}`, build: () => sec("now", "Now", nowBlocks(t)) },
-    { key: "run", sig: `ag${BoardAgents.has(id) || renderKidsByParent.has(id) ? 1 : 0}|p${partValue("open.subtasks")}`, build: () => sec("run", "Subtasks", BoardAgents.section(t), "open.subtasks") },
+    { key: "run", sig: `ag${BoardAgents.has(id) || renderKidsByParent.has(id) ? 1 : 0}|sw${BoardAgents.swarmSig?.(id, t.swarm) || ""}|p${partValue("open.subtasks")}`, build: () => { const hasSw = !!(t.swarm || BoardAgents.hasSwarm?.(id)), hasOther = !!(BoardAgents.hasNonSwarm?.(id) || renderKidsByParent.has(id)); return sec("run", hasSw ? (hasOther ? "Swarm & Subtasks" : "Swarm") : "Subtasks", BoardAgents.section(t), "open.subtasks"); } },
     { key: "processes", sig: `${t.runs > 0 ? 1 : 0}|p${partValue("open.processes")}`, build: () => BoardAgents.watchProcs(sec("processes", "Processes", t.runs > 0 && BoardAgents.procSection(id), "open.processes")) },
     { key: "activityStrip", sig: `d${dRev}|p${partValue("open.activityStrip")}`, build: () => { const st = B?.renderActivityStrip?.(det.activity_strip, [], { onOpenTask: (kidId) => openCard(String(kidId)) }); return st ? sec("activityStrip", "Activity strip", st, "open.activityStrip") : null; } },
     { key: "reply", sig: `${t.reply || ""}|${t.state}|${t.attention}|d${dRev}|p${partValue("open.reply")}`, build: () => { const r = t.reply && !(isRunning(t) && t.attention === "asked") && el("div", { cls: "reply quote", text: `↩ ${t.reply}`, title: "The last thing it said" }); return sec("reply", "Latest reply", [isRunning(t) && B?.renderPartialReply?.(det.partial_reply), r], "open.reply"); } },

@@ -338,3 +338,242 @@ fn agy_child_conversations_propagate_activity_and_appear_as_subtasks() {
     env.ok(&["add", "Normal task"]);
     assert_eq!(env.task(2)["title"], "Normal task");
 }
+
+#[test]
+fn agy_swarm_members_propagate_without_sqlite_parents_and_promote_board_task() {
+    let env = Env::new("reload-agy-swarm-");
+    let store = env.root.join("user").join(".gemini").join("antigravity");
+    let daemon = store.join("daemon");
+    fs::create_dir_all(&daemon).unwrap();
+    fs::write(daemon.join("hub_1.json"), json!({ "pid": 99992 }).to_string()).unwrap();
+
+    let parent_id = "swarm-parent-200";
+    let worker_id = "swarm-worker-201";
+    let sys_dir = store.join("brain").join(parent_id).join(".system_generated");
+    fs::create_dir_all(sys_dir.join("swarm")).unwrap();
+    fs::create_dir_all(sys_dir.join("logs")).unwrap();
+    fs::write(sys_dir.join("logs").join("transcript.jsonl"), "").unwrap();
+
+    let write_members = |phase: &str, wake_mode: &str, killed: bool| {
+        fs::write(
+            sys_dir.join("swarm").join("members.json"),
+            json!({
+                "members": {
+                    "coordinator": { "conversation_id": parent_id, "role": "coordinator", "phase": "RUNNING", "wake_mode": "mentions", "killed": false },
+                    "builder": { "conversation_id": worker_id, "role": "worker", "phase": phase, "wake_mode": wake_mode, "killed": killed }
+                }
+            }).to_string(),
+        ).unwrap();
+    };
+
+    // SQLite has NO parent_conversation_id or conversation_parents rows linking worker to parent.
+    let db_path = store.join("conversation_summaries.db");
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT '',
+            not_fully_idle INTEGER NOT NULL DEFAULT 0,
+            workspace_uris TEXT NOT NULL DEFAULT '[]',
+            killed INTEGER NOT NULL DEFAULT 0,
+            has_waiting_steps INTEGER NOT NULL DEFAULT 0,
+            parent_conversation_id TEXT NOT NULL DEFAULT '',
+            spawner_conversation_id TEXT NOT NULL DEFAULT ''
+        );",
+    ).unwrap();
+    let plain_proj = env.root.join("project").to_string_lossy().to_string();
+    let plain_proj = plain_proj.strip_prefix(r"\\?\").unwrap_or(&plain_proj).replace('\\', "/");
+    let proj_uri = format!("file:///{}", plain_proj.trim_start_matches('/'));
+    let uris = serde_json::to_string(&vec![proj_uri]).unwrap();
+    conn.execute(
+        "INSERT INTO conversation_summaries(conversation_id,title,status,not_fully_idle,workspace_uris,killed,has_waiting_steps,parent_conversation_id,spawner_conversation_id) VALUES (?1,'Swarm root','CASCADE_RUN_STATUS_IDLE',0,?2,0,0,'','')",
+        rusqlite::params![parent_id, uris],
+    ).unwrap();
+    conn.execute(
+        "INSERT INTO conversation_summaries(conversation_id,title,status,not_fully_idle,workspace_uris,killed,has_waiting_steps,parent_conversation_id,spawner_conversation_id) VALUES (?1,'Worker','CASCADE_RUN_STATUS_IDLE',0,?2,0,0,'','')",
+        rusqlite::params![worker_id, uris],
+    ).unwrap();
+
+    // 1. Active worker in members.json (RUNNING + working) propagates to idle parent in discover AND board!
+    write_members("RUNNING", "working", false);
+    let mut cfg = DiscoverConfig::default();
+    cfg.agy_stores.push(store.clone());
+    let report = discover_sessions_with_liveness(&env.root.join("project"), &cfg, &HashSet::new(), &Tombstones::new(), |p| p == 99992);
+    assert_eq!(report.sessions.len(), 1, "swarm worker must not duplicate as top-level: {:?}", report.sessions);
+    assert_eq!((report.sessions[0].session_id.as_str(), report.sessions[0].status), (parent_id, FoundStatus::Running));
+
+    // Seed a review Antigravity task with session=parent_id and a reply -> promoted to running via agents with `said` intact.
+    env.ok(&["add", "--provider", "antigravity", "--place", "panel", "Swarm parent card"]);
+    let bconn = Connection::open(env.root.join("project/.entomatica/board.sqlite3")).unwrap();
+    bconn.execute("UPDATE tasks SET state='review',attempt=1,session=?1 WHERE id=1", [parent_id]).unwrap();
+    bconn.execute("INSERT INTO turns(task,attempt,prompt,reply,replied) VALUES (1,1,'go','Waiting on swarm',unixepoch())", []).unwrap();
+    drop(bconn);
+
+    let listed = env.json(&["list", "--json"]);
+    let t_list = &listed["tasks"][0];
+    let t_show = env.task(1);
+    for t in [t_list, &t_show] {
+        assert_eq!((t["group"].as_str(), t["running_via"].as_str(), t["said"].as_str()), (Some("running"), Some("agents"), Some("Waiting on swarm")), "{t}");
+    }
+    let text_list = env.ok(&["list"]);
+    assert!(text_list.contains("subagents") && text_list.contains("0 to review"), "{text_list}");
+
+    // 2. Parked worker (wake_mode=mentions) + idle SQLite -> drops back to review!
+    write_members("RUNNING", "mentions", false);
+    let t_parked = env.task(1);
+    assert_eq!((t_parked["group"].as_str(), t_parked.get("running_via")), (Some("review"), None), "{t_parked}");
+
+    // 3. Parked worker + SQLite busy -> promoted back to running via agents!
+    conn.execute("UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_RUNNING',not_fully_idle=1 WHERE conversation_id=?1", [worker_id]).unwrap();
+    let t_woke = env.task(1);
+    assert_eq!((t_woke["group"].as_str(), t_woke["running_via"].as_str()), (Some("running"), Some("agents")), "{t_woke}");
+
+    // 4. Killed parent never revives even with busy worker!
+    conn.execute("UPDATE conversation_summaries SET killed=1 WHERE conversation_id=?1", [parent_id]).unwrap();
+    let t_dead = env.task(1);
+    assert_eq!((t_dead["group"].as_str(), t_dead.get("running_via")), (Some("review"), None), "{t_dead}");
+    let report_dead = discover_sessions_with_liveness(&env.root.join("project"), &cfg, &HashSet::new(), &Tombstones::new(), |p| p == 99992);
+    assert!(report_dead.sessions.is_empty(), "killed parent must not appear: {:?}", report_dead.sessions);
+}
+
+#[test]
+fn agy_swarm_workers_suppressed_across_discover_scan_proc_fallback_and_adopt() {
+    let env = Env::new("reload-agy-swarm-fold-");
+    let store = env.root.join("user").join(".gemini").join("antigravity-cli");
+    let daemon = store.join("daemon");
+    let convs = store.join("conversations");
+    fs::create_dir_all(&daemon).unwrap();
+    fs::create_dir_all(&convs).unwrap();
+    fs::write(daemon.join("hub_1.json"), json!({ "pid": 99992 }).to_string()).unwrap();
+
+    let coord_id = "11111111-1111-4111-8111-111111111112";
+    let worker_id = "22222222-2222-4222-8222-222222222223";
+    let now_ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+
+    // Coordinator parked on swarm_wait; worker actively running mid-turn (no DB parent edge!).
+    let coord_logs = store.join("brain").join(coord_id).join(".system_generated").join("logs");
+    let worker_logs = store.join("brain").join(worker_id).join(".system_generated").join("logs");
+    let swarm_dir = store.join("brain").join(coord_id).join(".system_generated").join("swarm");
+    fs::create_dir_all(&coord_logs).unwrap();
+    fs::create_dir_all(&worker_logs).unwrap();
+    fs::create_dir_all(&swarm_dir).unwrap();
+    fs::write(
+        coord_logs.join("transcript.jsonl"),
+        format!(
+            "{}\n{}\n{}\n",
+            json!({ "type": "USER_INPUT", "source": "USER", "status": "DONE", "created_at": now_ts, "content": "Run swarm" }),
+            json!({ "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "tool_calls": [{ "name": "swarm_wait", "args": {} }] }),
+            json!({ "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": "Waiting for a message" }),
+        ),
+    ).unwrap();
+    fs::write(
+        worker_logs.join("transcript.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({ "type": "SYSTEM_MESSAGE", "source": "SYSTEM", "status": "DONE", "created_at": now_ts, "content": "Assigned worker task" }),
+            json!({ "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "tool_calls": [{ "name": "run_command", "args": { "CommandLine": "\"cargo check\"" } }] }),
+        ),
+    ).unwrap();
+    fs::write(
+        swarm_dir.join("members.json"),
+        json!({
+            "title": "Folding Swarm",
+            "members": {
+                "coordinator": { "conversation_id": coord_id, "role": "coordinator", "phase": "RUNNING", "wake_mode": "mentions", "killed": false },
+                "worker-a": { "conversation_id": worker_id, "role": "worker", "phase": "RUNNING", "wake_mode": "working", "killed": false }
+            }
+        }).to_string(),
+    ).unwrap();
+
+    // conversation_summaries.db with NO parent_conversation_id on worker and idle coordinator!
+    let db_path = store.join("conversation_summaries.db");
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT '',
+            not_fully_idle INTEGER NOT NULL DEFAULT 0,
+            workspace_uris TEXT NOT NULL DEFAULT '[]',
+            killed INTEGER NOT NULL DEFAULT 0,
+            has_waiting_steps INTEGER NOT NULL DEFAULT 0,
+            parent_conversation_id TEXT NOT NULL DEFAULT '',
+            spawner_conversation_id TEXT NOT NULL DEFAULT ''
+        );",
+    ).unwrap();
+    let plain_proj = env.root.join("project").to_string_lossy().to_string();
+    let plain_proj = plain_proj.strip_prefix(r"\\?\").unwrap_or(&plain_proj).replace('\\', "/");
+    let proj_uri = format!("file:///{}", plain_proj.trim_start_matches('/'));
+    let uris = serde_json::to_string(&vec![proj_uri]).unwrap();
+    conn.execute(
+        "INSERT INTO conversation_summaries(conversation_id,title,status,not_fully_idle,workspace_uris,killed,has_waiting_steps,parent_conversation_id,spawner_conversation_id) VALUES (?1,'Coord tab','CASCADE_RUN_STATUS_IDLE',0,?2,0,0,'','')",
+        rusqlite::params![coord_id, uris],
+    ).unwrap();
+    conn.execute(
+        "INSERT INTO conversation_summaries(conversation_id,title,status,not_fully_idle,workspace_uris,killed,has_waiting_steps,parent_conversation_id,spawner_conversation_id) VALUES (?1,'Worker tab','CASCADE_RUN_STATUS_RUNNING',1,?2,0,0,'','')",
+        rusqlite::params![worker_id, uris],
+    ).unwrap();
+    drop(conn);
+
+    // 1. DB discover suppresses worker even without parent_conversation_id and keeps parked coordinator running.
+    let mut cfg = DiscoverConfig::default();
+    cfg.agy_stores.push(store.clone());
+    let report = discover_sessions_with_liveness(&env.root.join("project"), &cfg, &HashSet::new(), &Tombstones::new(), |p| p == 99992);
+    assert_eq!(report.sessions.len(), 1, "worker must be suppressed: {:?}", report.sessions);
+    assert_eq!(report.sessions[0].session_id, coord_id);
+    assert_eq!(report.sessions[0].status, FoundStatus::Running);
+
+    // 2. Fallback last_conversations.json suppresses worker when DB is absent.
+    fs::remove_file(&db_path).unwrap();
+    fs::create_dir_all(store.join("cache")).unwrap();
+    fs::write(
+        store.join("cache").join("last_conversations.json"),
+        json!({ env.root.join("project").to_string_lossy().to_string(): worker_id }).to_string(),
+    ).unwrap();
+    let fb_report = discover_sessions_with_liveness(&env.root.join("project"), &cfg, &HashSet::new(), &Tombstones::new(), |p| p == 99992);
+    assert!(fb_report.sessions.is_empty(), "fallback must suppress worker: {:?}", fb_report.sessions);
+
+    // 3. scan_proc suppresses open conversations/<worker>.db FD and keeps open coordinator .db FD.
+    let worker_db = convs.join(format!("{worker_id}.db"));
+    let coord_db = convs.join(format!("{coord_id}.db"));
+    fs::write(&worker_db, b"").unwrap();
+    fs::write(&coord_db, b"").unwrap();
+    let proc_dir = env.root.join("fake-proc");
+    for (pid, db_file) in [("7001", &worker_db), ("7002", &coord_db)] {
+        let pdir = proc_dir.join(pid);
+        fs::create_dir_all(pdir.join("fd")).unwrap();
+        fs::write(pdir.join("comm"), "agy\n").unwrap();
+        fs::write(pdir.join("cmdline"), b"agy\0").unwrap();
+        fs::write(pdir.join("cwd"), env.root.join("project").to_string_lossy().as_bytes()).unwrap();
+        fs::write(pdir.join("fd").join("3"), db_file.to_string_lossy().as_bytes()).unwrap();
+    }
+    let mut proc_cfg = DiscoverConfig::default();
+    proc_cfg.agy_stores.push(store.clone());
+    proc_cfg.proc_dir = Some(proc_dir);
+    let proc_report = discover_sessions_with_liveness(&env.root.join("project"), &proc_cfg, &HashSet::new(), &Tombstones::new(), |_| false);
+    assert_eq!(proc_report.sessions.len(), 1, "scan_proc must suppress worker FD: {:?}", proc_report.sessions);
+    assert_eq!(proc_report.sessions[0].session_id, coord_id);
+    assert_eq!(proc_report.sessions[0].status, FoundStatus::Running);
+
+    // 4. `adopt` refuses to create a top-level task for the worker and returns `folded_worker`.
+    let folded_before = env.json(&[
+        "adopt", "--provider", "antigravity", "--place", "panel",
+        "--session", worker_id, "--state", "running", "--title", "Noisy worker", "--json",
+    ]);
+    assert_eq!(folded_before, json!({ "action": "folded_worker", "coordinator_session": coord_id }));
+
+    let coord_adopt = env.json(&[
+        "adopt", "--provider", "antigravity", "--place", "panel",
+        "--session", coord_id, "--state", "running", "--title", "Coord tab", "--json",
+    ]);
+    assert_eq!(coord_adopt, json!({ "action": "needs_attach", "id": 1, "created": true }));
+
+    let folded_after = env.json(&[
+        "adopt", "--provider", "antigravity", "--place", "panel",
+        "--session", worker_id, "--state", "running", "--title", "Noisy worker", "--json",
+    ]);
+    assert_eq!(folded_after, json!({ "action": "folded_worker", "coordinator_session": coord_id, "coordinator_task": 1 }));
+    let list = env.json(&["list", "--json"]);
+    assert_eq!(list["tasks"].as_array().unwrap().len(), 1, "worker must never create a second task card");
+}

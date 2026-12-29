@@ -213,8 +213,16 @@ function signInOrder(r, account, id, peers) {
   const arrow = (by, ic, label, tip) => { const b = iconButton(label, ic, () => send("accountMove", { provider: r.provider, ...(account ? { account } : {}), by })); b.title = tip; b.disabled = place + by < 0 || place + by >= list.length; b.dataset.focusKey = `${id}:${by}`; return b; };
   return el("span", { cls: "account-order" }, arrow(-1, "up", "Move up the list", "Move this account higher in priority so it is chosen earlier when switching at a usage limit."), arrow(1, "down", "Move down the list", "Move this account lower in priority so other accounts are tried before it."));
 }
-const runningNow = () => (state.tasks || []).filter((t) => renderLiveSet.has(t.id));
-const runWord = (t) => (t.ticket ? "Waiting for its panel to open" : t.attention === "asked" ? "Waiting for your answer" : t.attention === "idle" ? "Turn ended" : heldForWork(t) ? waitsWords(t) : t.state === "starting" ? "Starting" : t.provider ? "Working" : "Running");
+const runningNow = () => (state.tasks || []).filter((t) => renderLiveSet.has(t.id) || isEffectivelyRunning(t));
+const runWord = (t) => {
+  const why = runningWhyOf(t);
+  return t.ticket ? "Waiting for its panel to open"
+    : t.attention === "asked" ? "Waiting for your answer"
+    : heldForWork(t) ? waitsWords(t)
+    : why ? runningWhyWords(why)
+    : t.attention === "idle" ? "Turn ended"
+    : t.state === "starting" ? "Starting" : t.provider ? "Working" : "Running";
+};
 const runSig = (t) => [t.id, t.title, t.provider, t.account, columnOf(t), runWord(t), agentModel(t)];
 const runningList = (tasks, where) => el("div", { cls: "ac-run", ariaLabel: "Running", attr: { role: "group" } }, el("span", { cls: "ac-run-h", text: tasks.length === 1 ? "Running: 1 task" : `Running: ${tasks.length} tasks` }),
   tasks.map((t) => el("button", { type: "button", cls: "ac-task", title: `Open #${t.id} ${t.title}`, data: { focusKey: `ac-task:${t.id}` }, onclick: () => eaPeek(t) },

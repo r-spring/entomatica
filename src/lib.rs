@@ -3,6 +3,7 @@ pub mod activity;
 mod addons;
 mod agents;
 mod agy;
+pub mod agy_swarm;
 mod alike;
 mod attach;
 mod board;

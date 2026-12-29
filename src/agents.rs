@@ -64,6 +64,10 @@ struct AgentView {
     #[serde(skip_serializing_if = "std::ops::Not::not")] cli: bool,
     #[serde(skip_serializing_if = "Option::is_none")] depth: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")] task: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")] swarm_phase: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")] swarm_role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")] swarm_task: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")] wake_mode: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -445,6 +449,8 @@ struct Found {
     id: String, parent: Option<String>, group: bool, role: String, title: String, model: Option<String>,
     effort: Option<String>, path: Option<PathBuf>, state: Option<State>, firm: bool,
     started: Option<u64>, ended: Option<u64>, steps: Option<u32>,
+    doing: Option<String>, swarm_phase: Option<String>, swarm_role: Option<String>,
+    swarm_task: Option<String>, wake_mode: Option<String>,
 }
 
 #[derive(Default)]
@@ -676,25 +682,24 @@ fn grok_found(record: &Path, small: &mut Small) -> Vec<Found> {
 pub struct Source { pub task: u32, pub kind: ProviderKind, pub path: PathBuf, pub live: bool, pub procs: PathBuf }
 struct Tree { source: Source, records: HashMap<String, Record>, runs: HashMap<String, Runs>, procs: crate::procs::Reader, unnamed: Vec<Run>, back: u64, small: Small, sent: BTreeMap<String, AgentView>, read: bool }
 
-#[derive(Clone, Debug)]
-struct SwarmMember { name: String, model: Option<String>, phase: String, wake_mode: String, killed: bool }
-
-fn agy_swarm_members(small: &mut Small, sys_dir: &Path) -> HashMap<String, SwarmMember> {
-    let mut out = HashMap::new();
-    let Some(members) = small.json(&sys_dir.join("swarm").join("members.json")).get("members").and_then(Value::as_object) else { return out };
-    for (name, v) in members {
-        if word(v, "role").eq_ignore_ascii_case("coordinator") { continue; }
-        let cid = word(v, "conversation_id");
-        if cid.is_empty() { continue; }
-        let phase = word(v, "phase").to_owned();
-        let killed = v["killed"] == true || phase.eq_ignore_ascii_case("KILLED") || word(v, "desired_state").eq_ignore_ascii_case("KILLED");
-        let model = some(word(v, "applied_model")).or_else(|| some(word(v, "model"))).or_else(|| some(word(v, "desired_model")));
-        out.insert(cid.to_owned(), SwarmMember { name: name.clone(), model, phase, wake_mode: word(v, "wake_mode").to_owned(), killed });
-    }
-    out
+fn agy_store_and_conv(path: &Path) -> Option<(PathBuf, String)> {
+    let sys_dir = path.ancestors().nth(2)?;
+    if name_of(sys_dir) != ".system_generated" { return None; }
+    let conv_dir = sys_dir.parent()?;
+    let brain = conv_dir.ancestors().skip(1).take(6).find(|a| name_of(a) == "brain")?;
+    let store = brain.parent()?.to_path_buf();
+    let rel = conv_dir.strip_prefix(brain).ok()?;
+    let parts: Vec<&str> = rel.components().filter_map(|c| c.as_os_str().to_str()).collect();
+    if parts.is_empty() { return None; }
+    Some((store, parts.join("/")))
 }
 
-fn agy_title_role(member: Option<&SwarmMember>, type_name: &str, desc_role: &str, fb_role: &str, fb_title: &str) -> (String, String) {
+fn agy_transcript_path(store: &Path, cid: &str) -> Option<PathBuf> {
+    crate::agy_swarm::brain_dir(store, cid)
+        .map(|d| d.join(".system_generated").join("logs").join("transcript.jsonl"))
+}
+
+fn agy_title_role(member: Option<&crate::agy_swarm::SwarmMemberInfo>, type_name: &str, desc_role: &str, fb_role: &str, fb_title: &str) -> (String, String) {
     if let Some(m) = member {
         let role = if !type_name.is_empty() && type_name != "worker" { type_name } else { "swarm" };
         return (role.to_owned(), m.name.clone());
@@ -707,23 +712,36 @@ fn agy_title_role(member: Option<&SwarmMember>, type_name: &str, desc_role: &str
     (role, title)
 }
 
-fn agy_state(rec: Option<&Record>, member: Option<&SwarmMember>, sub_killed: bool) -> (Option<State>, bool) {
+fn agy_swarm_member_state(info: &crate::agy_swarm::SwarmMemberInfo, rec: Option<&Record>, sub_killed: bool, db_killed: bool) -> (State, bool, String) {
+    if sub_killed || db_killed || info.killed || info.phase == "killed" || info.phase == "stopped" {
+        let phase = if info.phase == "stopped" && !info.killed && !sub_killed && !db_killed { "stopped" } else { "killed" };
+        let state = if info.done {
+            State::Completed
+        } else if let Some(r) = rec.filter(|r| matches!(r.state, State::Completed | State::Failed)) {
+            r.state
+        } else if rec.is_some_and(|r| r.parked) {
+            State::Completed
+        } else {
+            State::Interrupted
+        };
+        return (state, true, phase.to_owned());
+    }
+    match info.phase.as_str() {
+        "working" => (State::Running, true, "working".to_owned()),
+        "error" | "quota" => (State::Failed, true, info.phase.clone()),
+        "stuck" => (State::Quiet, true, "stuck".to_owned()),
+        "waiting" => (State::Quiet, true, "waiting".to_owned()),
+        "done" => (State::Completed, true, "done".to_owned()),
+        other => (State::Quiet, false, other.to_owned()),
+    }
+}
+
+fn agy_non_swarm_state(rec: Option<&Record>, sub_killed: bool) -> (Option<State>, bool) {
     let rec_state = rec.map_or(State::Running, |r| r.state);
     let parked = rec.is_some_and(|r| r.parked);
-    let killed = member.is_some_and(|m| m.killed) || sub_killed;
-    if killed || member.is_some_and(|m| m.phase.eq_ignore_ascii_case("STOPPED")) {
+    if sub_killed {
         let s = if matches!(rec_state, State::Completed | State::Failed) { rec_state } else if parked { State::Completed } else { State::Interrupted };
         return (Some(s), true);
-    }
-    if let Some(m) = member {
-        if m.phase.eq_ignore_ascii_case("WAITING")
-            || (m.phase.eq_ignore_ascii_case("RUNNING") && matches!(m.wake_mode.as_str(), "mentions" | "anything"))
-        {
-            return (Some(if rec_state == State::Failed { State::Failed } else { State::Completed }), true);
-        }
-        if m.phase.eq_ignore_ascii_case("RUNNING") && (m.wake_mode.is_empty() || m.wake_mode == "working") {
-            return (Some(if matches!(rec_state, State::Failed | State::Interrupted) { rec_state } else { State::Running }), true);
-        }
     }
     (None, false)
 }
@@ -736,17 +754,37 @@ fn created_secs(path: &Path) -> Option<u64> {
 impl Tree {
     fn new(source: Source) -> Self { Self { source, records: HashMap::new(), runs: HashMap::new(), procs: Default::default(), unnamed: Vec::new(), back: crate::cli_runs::MOST_READ, small: Small::default(), sent: BTreeMap::new(), read: false } }
     fn agy_found(&mut self, whole: u64) -> Vec<Found> {
-        let Some(brain) = self.source.path.ancestors().nth(4).map(Path::to_owned) else { return Vec::new() };
-        let Some(store) = brain.parent().map(Path::to_owned) else { return Vec::new() };
-        let root_conv = self.source.path.ancestors().nth(3).map(name_of).unwrap_or_default().to_owned();
-        let swarm = self.source.path.ancestors().nth(2).map(|sys| agy_swarm_members(&mut self.small, sys)).unwrap_or_default();
-        let db_children = crate::discover::agy_children_for(&store);
+        let Some((store, root_conv)) = agy_store_and_conv(&self.source.path) else { return Vec::new() };
+        let (db_children, db_status) = crate::discover::agy_summary_index_for(&store);
+        let mut swarm: HashMap<String, crate::agy_swarm::SwarmMemberInfo> = HashMap::new();
+        let mut swarm_owner: HashMap<String, (String, usize)> = HashMap::new();
+        let mut scanned_swarms: HashSet<String> = HashSet::new();
         let (mut out, mut seen, mut open) = (Vec::new(), HashSet::new(), VecDeque::from([(String::new(), self.source.path.clone(), 0usize)]));
         if !root_conv.is_empty() { seen.insert(root_conv.clone()); }
         let mut meta_of: HashMap<String, (bool, Option<u64>)> = HashMap::new();
         let mut db_info: HashMap<String, (bool, bool, bool)> = HashMap::new();
+        let load_node_swarm = |conv_id: &str, owner_id: &str, depth: usize,
+                                   swarm: &mut HashMap<String, crate::agy_swarm::SwarmMemberInfo>,
+                                   swarm_owner: &mut HashMap<String, (String, usize)>,
+                                   scanned_swarms: &mut HashSet<String>| -> Vec<crate::agy_swarm::SwarmMemberInfo> {
+            if conv_id.is_empty() || !scanned_swarms.insert(conv_id.to_owned()) { return Vec::new(); }
+            let Some(detail) = crate::agy_swarm::load_detail(&store, conv_id, 0) else { return Vec::new() };
+            let mut added = Vec::new();
+            for m in detail.members {
+                if m.conversation_id.is_empty() || m.conversation_id == conv_id || m.role == "coordinator" { continue; }
+                let cid = m.conversation_id.clone();
+                swarm.entry(cid.clone()).or_insert_with(|| m.clone());
+                swarm_owner.entry(cid).or_insert_with(|| (owner_id.to_owned(), depth));
+                added.push(m);
+            }
+            added
+        };
         while let Some((id, path, depth)) = open.pop_front() {
             let can_spawn = depth < MOST_DEPTH;
+            let node_conv = if id.is_empty() { root_conv.as_str() } else { id.as_str() };
+            if can_spawn {
+                let _ = load_node_swarm(node_conv, &id, depth, &mut swarm, &mut swarm_owner, &mut scanned_swarms);
+            }
             let made = {
                 let rec = self.records.entry(id.clone()).or_insert_with(|| Record::new(ProviderKind::Antigravity, &path));
                 rec.advance(whole, can_spawn);
@@ -768,73 +806,131 @@ impl Tree {
                         (cid, word(desc, "typeName").to_owned(), word(desc, "role").to_owned(), word(j, "state") == "SUBAGENT_STATE_KILLED")
                     };
                     if cid.is_empty() || out.len() >= MOST_AGENTS || !seen.insert(cid.clone()) { continue; }
-                    let Some(child_path) = agy::transcript(&store, &cid) else { continue };
+                    let child_path = agy_transcript_path(&store, &cid).filter(|p| p.is_file());
                     let member = swarm.get(&cid);
+                    let member_model = member.and_then(|m| m.model.clone());
                     let (fb_role, fb_title) = made_map.get(cid.as_str()).copied().unwrap_or(("", ""));
                     let (role, title) = agy_title_role(member, &type_name, &desc_role, fb_role, fb_title);
                     meta_of.insert(cid.clone(), (sub_killed, created_secs(&sub_path)));
-                    open.push_back((cid.clone(), child_path.clone(), depth + 1));
+                    if let Some(cp) = &child_path {
+                        open.push_back((cid.clone(), cp.clone(), depth + 1));
+                    } else if depth + 1 < MOST_DEPTH {
+                        let _ = load_node_swarm(&cid, &cid, depth + 1, &mut swarm, &mut swarm_owner, &mut scanned_swarms);
+                    }
                     out.push(Found {
-                        id: cid, parent: some(&id), role, title, model: member.and_then(|m| m.model.clone()),
-                        path: Some(child_path), ..Found::default()
+                        id: cid, parent: some(&id), role, title, model: member_model,
+                        path: child_path, ..Found::default()
                     });
                 }
             }
             for (child, fb_role, fb_title) in &made {
                 if out.len() >= MOST_AGENTS || !seen.insert(child.clone()) { continue; }
-                let Some(child_path) = agy::transcript(&store, child) else { continue };
+                let child_path = agy_transcript_path(&store, child).filter(|p| p.is_file());
                 let member = swarm.get(child);
+                let member_model = member.and_then(|m| m.model.clone());
                 let (role, title) = agy_title_role(member, "", "", fb_role, fb_title);
-                open.push_back((child.clone(), child_path.clone(), depth + 1));
+                if let Some(cp) = &child_path {
+                    open.push_back((child.clone(), cp.clone(), depth + 1));
+                } else if depth + 1 < MOST_DEPTH {
+                    let _ = load_node_swarm(child, child, depth + 1, &mut swarm, &mut swarm_owner, &mut scanned_swarms);
+                }
                 out.push(Found {
-                    id: child.clone(), parent: some(&id), role, title, model: member.and_then(|m| m.model.clone()),
-                    path: Some(child_path), ..Found::default()
+                    id: child.clone(), parent: some(&id), role, title, model: member_model,
+                    path: child_path, ..Found::default()
                 });
             }
-            let parent_key = if id.is_empty() { root_conv.as_str() } else { id.as_str() };
-            if let Some(kids) = db_children.get(parent_key) {
+            if let Some(kids) = db_children.get(node_conv) {
                 for kid in kids {
                     db_info.insert(kid.id.clone(), (kid.busy, kid.waiting, kid.killed));
                     if out.len() >= MOST_AGENTS || !seen.insert(kid.id.clone()) { continue; }
-                    let child_path = agy::transcript(&store, &kid.id);
+                    let child_path = agy_transcript_path(&store, &kid.id).filter(|p| p.is_file());
                     let member = swarm.get(&kid.id);
+                    let member_model = member.and_then(|m| m.model.clone());
                     let (fb_role, fb_title) = made_map.get(kid.id.as_str()).copied().unwrap_or(("", ""));
                     let db_title = kid.title.as_deref().unwrap_or("");
                     let (role, title) = agy_title_role(member, "", db_title, fb_role, fb_title);
                     if let Some(cp) = &child_path {
-                        if cp.is_file() { open.push_back((kid.id.clone(), cp.clone(), depth + 1)); }
+                        open.push_back((kid.id.clone(), cp.clone(), depth + 1));
+                    } else if depth + 1 < MOST_DEPTH {
+                        let _ = load_node_swarm(&kid.id, &kid.id, depth + 1, &mut swarm, &mut swarm_owner, &mut scanned_swarms);
                     }
                     out.push(Found {
                         id: kid.id.clone(), parent: some(&id), role: if role.is_empty() { "subagent".to_owned() } else { role },
-                        title, model: member.and_then(|m| m.model.clone()),
-                        path: child_path.filter(|p| p.is_file()), ..Found::default()
+                        title, model: member_model,
+                        path: child_path, ..Found::default()
                     });
                 }
             }
         }
-        let mut extra_swarm: Vec<(&String, &SwarmMember)> = swarm.iter().filter(|(cid, _)| !seen.contains(cid.as_str())).collect();
-        extra_swarm.sort_by(|a, b| a.1.name.cmp(&b.1.name).then_with(|| a.0.cmp(b.0)));
-        for (cid, m) in extra_swarm {
+        // Attach any swarm members not already discovered via subagents/, invoke_subagent, or SQLite edges,
+        // and recurse into any nested swarm/ directory they own (cycle-guarded).
+        let mut extra_queue: VecDeque<(String, crate::agy_swarm::SwarmMemberInfo)> = {
+            let mut extra: Vec<(String, crate::agy_swarm::SwarmMemberInfo)> = swarm.iter()
+                .filter(|(cid, _)| !seen.contains(cid.as_str()))
+                .map(|(cid, m)| (cid.clone(), m.clone()))
+                .collect();
+            extra.sort_by(|a, b| a.1.name.cmp(&b.1.name).then_with(|| a.0.cmp(&b.0)));
+            extra.into_iter().collect()
+        };
+        while let Some((cid, m)) = extra_queue.pop_front() {
             if out.len() >= MOST_AGENTS || !seen.insert(cid.clone()) { continue; }
-            let Some(child_path) = agy::transcript(&store, cid) else { continue };
-            let rec = self.records.entry(cid.clone()).or_insert_with(|| Record::new(ProviderKind::Antigravity, &child_path));
-            rec.advance(whole, false);
+            let child_path = agy_transcript_path(&store, &cid).filter(|p| p.is_file());
+            let (owner, owner_depth) = swarm_owner.get(&cid).cloned().unwrap_or_default();
+            if let Some(cp) = &child_path {
+                let rec = self.records.entry(cid.clone()).or_insert_with(|| Record::new(ProviderKind::Antigravity, cp));
+                rec.advance(whole, false);
+            }
+            if owner_depth + 1 < MOST_DEPTH {
+                let mut nested = load_node_swarm(&cid, &cid, owner_depth + 1, &mut swarm, &mut swarm_owner, &mut scanned_swarms);
+                nested.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.conversation_id.cmp(&b.conversation_id)));
+                for nm in nested {
+                    if !seen.contains(&nm.conversation_id) {
+                        extra_queue.push_back((nm.conversation_id.clone(), nm));
+                    }
+                }
+            }
             out.push(Found {
-                id: cid.clone(), parent: None, role: "swarm".to_owned(), title: m.name.clone(),
-                model: m.model.clone(), path: Some(child_path), ..Found::default()
+                id: cid, parent: some(&owner), role: "swarm".to_owned(), title: m.name,
+                model: m.model, path: child_path, ..Found::default()
             });
         }
         for f in &mut out {
             let rec = self.records.get(&f.id);
             let (sub_killed, sub_created) = meta_of.get(&f.id).copied().unwrap_or((false, None));
-            let (db_busy, db_waiting, db_killed) = db_info.get(&f.id).copied().unwrap_or((false, false, false));
-            let (mut state, mut firm) = agy_state(rec, swarm.get(&f.id), sub_killed || db_killed);
-            if !db_killed && (db_busy || db_waiting) && self.source.live && matches!(state, None | Some(State::Running)) {
-                state = Some(State::Running);
-                firm = true;
+            let (db_busy, db_waiting, db_killed) = db_info.get(&f.id).copied()
+                .or_else(|| db_status.get(&f.id).map(|k| (k.busy, k.waiting, k.killed)))
+                .unwrap_or((false, false, false));
+            if let Some(info) = swarm.get(&f.id) {
+                let (mut state, mut firm, mut phase) = agy_swarm_member_state(info, rec, sub_killed, db_killed);
+                if !db_killed
+                    && !sub_killed
+                    && !info.killed
+                    && !matches!(phase.as_str(), "killed" | "stopped" | "error" | "quota" | "stuck")
+                    && phase == "waiting"
+                    && (db_busy || db_waiting)
+                    && self.source.live
+                {
+                    state = State::Running;
+                    firm = true;
+                    phase = "working".to_owned();
+                }
+                f.state = Some(state);
+                f.firm = firm;
+                f.swarm_phase = Some(phase);
+                f.swarm_role = Some(info.role.clone());
+                f.swarm_task = info.task.clone();
+                f.wake_mode = info.wake_mode.clone();
+                f.doing = info.doing.clone().or_else(|| info.attention.clone());
+                if f.model.is_none() { f.model = info.model.clone(); }
+            } else {
+                let (mut state, mut firm) = agy_non_swarm_state(rec, sub_killed || db_killed);
+                if !db_killed && !sub_killed && (db_busy || db_waiting) && self.source.live {
+                    state = Some(State::Running);
+                    firm = true;
+                }
+                f.state = state;
+                f.firm = firm;
             }
-            f.state = state;
-            f.firm = firm;
             if rec.and_then(|r| r.started).is_none() { f.started = sub_created; }
         }
         out
@@ -891,6 +987,7 @@ impl Tree {
                 id: run.id.clone(), parent: some(owner), group: false, provider: run.asked.provider, role: String::new(), title: run.title.clone(),
                 model: some(&run.asked.model), effort: some(&run.asked.effort), state: state.word(), doing: String::new(), steps: None,
                 started: run.started, updated: run.ended.or(run.started), ended: run.ended.filter(|_| done), record: true, cli: true, depth: None, task: None,
+                swarm_phase: None, swarm_role: None, swarm_task: None, wake_mode: None,
             })
         });
         found.iter().map(|f| {
@@ -899,13 +996,19 @@ impl Tree {
                 else { match states[&f.id] { State::Running if !working.contains(f.id.as_str()) => State::Quiet, s => s } };
             let done = !matches!(state, State::Running | State::Quiet);
             let title = [f.title.as_str(), rec.map(|r| r.prompt.as_str()).unwrap_or_default(), &f.role].into_iter().find(|t| !t.is_empty()).unwrap_or("Agent");
+            let doing = f.doing.as_deref().filter(|s| !s.is_empty())
+                .or_else(|| rec.map(|r| r.doing.as_str()).filter(|s| !s.is_empty()))
+                .or_else(|| f.swarm_task.as_deref().filter(|s| !s.is_empty()))
+                .unwrap_or_default()
+                .to_owned();
             (f.id.clone(), AgentView {
                 id: f.id.clone(), parent: f.parent.as_ref().filter(|p| known.contains(p.as_str())).cloned(),
                 group: f.group, provider: prov, role: f.role.clone(), title: first_line(title, 160),
                 model: rec.and_then(|r| r.model.clone()).or_else(|| f.model.clone()), effort: f.effort.clone().or_else(|| rec.and_then(|r| r.effort.clone())),
-                state: state.word(), doing: rec.map(|r| r.doing.clone()).unwrap_or_default(), steps: f.steps.or_else(|| rec.and_then(|r| r.steps)),
+                state: state.word(), doing, steps: f.steps.or_else(|| rec.and_then(|r| r.steps)),
                 started: f.started.or_else(|| rec.and_then(|r| r.started)), updated: rec.and_then(|r| r.updated),
                 ended: if done { f.ended.or_else(|| rec.and_then(|r| r.updated)) } else { None }, record: f.path.is_some(), cli: false, depth: None, task: None,
+                swarm_phase: f.swarm_phase.clone(), swarm_role: f.swarm_role.clone(), swarm_task: f.swarm_task.clone(), wake_mode: f.wake_mode.clone(),
             })
         }).chain(clis).collect()
     }
@@ -1007,7 +1110,9 @@ impl Sources {
         self.kept.retain(|id, _| present.contains(id));
         let mut all = Vec::new();
         for t in board.tasks.iter().filter(|t| !t.provider.is_empty() && t.attempt > 0) {
-            let live = matches!(t.state.as_str(), "starting" | "running" | "interrupted");
+            let live = matches!(t.state.as_str(), "starting" | "running" | "interrupted")
+                || t.group == "running"
+                || t.swarm.as_ref().is_some_and(crate::agy_swarm::is_active);
             if !self.kept.get(&t.id).is_some_and(|(s, a, u, f)| *s == t.session && *a == t.attempt && (f.is_some() || (!live && *u == t.updated))) {
                 self.kept.insert(t.id, (t.session.clone(), t.attempt, t.updated, record(db, t.id)));
             }
@@ -1218,10 +1323,14 @@ pub fn list(db: &Board, id: u32, live: bool) -> Vec<Value> {
 enum ToldRow { Task { task: u32, depth: usize, title: String, state: String, provider: String, model: String, doing: String }, Agent(AgentView) }
 
 pub fn told(db: &mut Board, id: u32, agent: Option<&str>, as_json: bool) -> Result<String> {
-    let live = |s: &str| matches!(s, "starting" | "running" | "interrupted");
+    let is_task_live = |t: &crate::board::Task| {
+        matches!(t.state.as_str(), "starting" | "running" | "interrupted")
+            || t.group == "running"
+            || t.swarm.as_ref().is_some_and(crate::agy_swarm::is_active)
+    };
     if let Some(agent) = agent {
-        let is_live = live(&db.task(id)?.state);
-        let entries = log(db, id, is_live, agent)?;
+        let task = db.task(id)?;
+        let entries = log(db, id, is_task_live(&task), agent)?;
         if as_json { return Ok(serde_json::to_string(&entries)? + "\n"); }
         let mut out = String::new();
         for e in entries {
@@ -1241,7 +1350,7 @@ pub fn told(db: &mut Board, id: u32, agent: Option<&str>, as_json: bool) -> Resu
         let Some(&idx) = by_id.get(&tid).filter(|_| seen.insert(tid)) else { continue };
         let t = &board.tasks[idx];
         rows.push(ToldRow::Task { task: t.id, depth, title: t.title.clone(), state: t.state.clone(), provider: t.provider.clone(), model: t.model.clone(), doing: t.line.clone() });
-        for mut a in list_views(db, tid, live(&t.state), &mut rollouts) { a.task = Some(tid); a.depth = Some(depth + 1 + a.depth.unwrap_or(0)); rows.push(ToldRow::Agent(a)); }
+        for mut a in list_views(db, tid, is_task_live(t), &mut rollouts) { a.task = Some(tid); a.depth = Some(depth + 1 + a.depth.unwrap_or(0)); rows.push(ToldRow::Agent(a)); }
         for &kid in kids.get(&tid).into_iter().flatten().rev() { open.push((kid, depth + 1)); }
     }
     anyhow::ensure!(!rows.is_empty(), "Unknown task #{id}");

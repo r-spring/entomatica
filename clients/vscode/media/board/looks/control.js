@@ -167,13 +167,13 @@
 
   function renderFleetStrip(slots) {
     const reading = usageOn(), now = Date.now(), minBucket = reading ? Math.floor(now / 60_000) : 0;
-    const deps = [reading, state.tasks, state.live, state.occupied, state.limit, state.usage, state.limits, state.look, modelsRev, boardUi.accounts, boardUi.accountsProvider, minBucket];
+    const agRunRev = typeof BoardAgents === "object" ? BoardAgents.runningRev || 0 : 0;
+    const deps = [reading, state.tasks, state.live, agRunRev, state.occupied, state.limit, state.usage, state.limits, state.look, modelsRev, boardUi.accounts, boardUi.accountsProvider, minBucket];
     if (sameRefs(deps, slots.fleetDeps)) return;
     slots.fleetDeps = deps;
     const liveByProv = Object.create(null);
-    for (const id of renderLiveSet) {
-      const t = renderTasksById.get(id);
-      if (t) { const pk = providerKey(t); (liveByProv[pk] || (liveByProv[pk] = [])).push(t); }
+    for (const t of state.tasks || []) {
+      if (isEffectivelyRunning(t)) { const pk = providerKey(t); (liveByProv[pk] || (liveByProv[pk] = [])).push(t); }
     }
     const rows = AGENT_PROVIDERS.map(([key, name]) => {
       const entry = reading ? stripEntry(key, now) : null, live = liveByProv[key] || [];
@@ -228,7 +228,7 @@
     const line = statusLine(t), { main, stop } = cardActions(t, false), drawn = podKids(t.id, kids);
     const all = isPod ? [t, ...kids] : null, doneN = all ? all.filter((x) => columnOf(x) === "done").length : 0;
     const podBar = isPod ? dv("cd-pod-bar", null,
-      dv("cd-pod-track", { title: `${doneN} of ${all.length} done · ${all.filter((x) => renderLiveSet.has(x.id)).length} running` },
+      dv("cd-pod-track", { title: `${doneN} of ${all.length} done · ${all.filter((x) => isEffectivelyRunning(x)).length} running` },
         all.map((x) => el("span", { cls: `cd-pod-seg ${stCls(columnOf(x))}`, data: { provider: providerKey(x) }, style: { flex: "1 1 0" } })))) : null;
     const kidsBox = drawn.length ? dv("cd-pod-kids", null, drawn.map((k) => {
       const kst = columnOf(k), kkey = providerKey(k), kperm = permPosture(k.permission), kacts = cardActions(k, false);
@@ -253,7 +253,8 @@
     ["queued", "Queued", "queued", "Queue empty. Drag any queued card onto a provider dock above to route it."],
   ];
   const podColumn = (pod) => { const c = [pod.root, ...pod.kids].map(columnOf); return c.includes("needs-input") || c.includes("running") ? "active" : c.includes("review") ? "review" : c.includes("queued") ? "queued" : "done"; };
-  const podSig = (p) => `${summarySig(p.root)}|${p.kids.length ? (podPick(p.root.id) ?? "a") : "s"}|${renderLiveSet.has(p.root.id) ? 1 : 0}|${BoardAgents.has(p.root.id) ? 1 : 0}|${p.kids.map((k) => `${k.id}:${summarySig(k)}:${renderLiveSet.has(k.id) ? 1 : 0}:${BoardAgents.has(k.id) ? 1 : 0}`).join(",")}`;
+  const podRwSig = (t) => { const w = runningWhyOf(t); return w ? `${w.kind}:${w.count || 0}` : ""; };
+  const podSig = (p) => `${summarySig(p.root)}|${podRwSig(p.root)}|${p.kids.length ? (podPick(p.root.id) ?? "a") : "s"}|${isEffectivelyRunning(p.root) ? 1 : 0}|${BoardAgents.runningCount(p.root.id)}|${BoardAgents.has(p.root.id) ? 1 : 0}|${p.kids.map((k) => `${k.id}:${summarySig(k)}:${podRwSig(k)}:${isEffectivelyRunning(k) ? 1 : 0}:${BoardAgents.runningCount(k.id)}:${BoardAgents.has(k.id) ? 1 : 0}`).join(",")}`;
 
   function renderBody(slots, model, decidedIds = null) {
     let b = slots.bodyState;

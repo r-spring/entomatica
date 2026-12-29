@@ -10,9 +10,226 @@
     completed: { word: "Done", icon: "done", cls: "s-done" }, failed: { word: "Failed", icon: "alert", cls: "s-needs" },
     interrupted: { word: "Stopped", icon: "stop", cls: "s-queued", tip: "It was interrupted, or its session ended first." },
   };
+  const SWARM_PHASE = {
+    working: { word: "Working", icon: "spin", cls: "s-running", rank: 1, tip: "Actively working on its assigned slice." },
+    error: { word: "Error", icon: "alert", cls: "s-needs", rank: 0, tip: "Reported an error in its latest step." },
+    quota: { word: "Quota", icon: "alert", cls: "s-needs", rank: 0, tip: "Blocked or stopped at a quota or rate limit." },
+    stuck: { word: "Stuck", icon: "clock", cls: "s-needs", rank: 0, tip: "No transcript progress for over 10 minutes while marked working." },
+    waiting: { word: "Waiting", icon: "clock", cls: "s-queued", rank: 2, tip: "Idle on the board, waiting for a mention or next message." },
+    stopped: { word: "Stopped", icon: "stop", cls: "s-queued", rank: 3, tip: "Stopped before finishing." },
+    done: { word: "Done", icon: "done", cls: "s-done", rank: 3, tip: "Posted [done] for its assignment." },
+    killed: { word: "Killed", icon: "x", cls: "s-done", rank: 4, tip: "Terminated by the coordinator." },
+  };
+  const SWARM_STATE = {
+    active: { word: "Active", icon: "spin", cls: "s-running" },
+    needs_user: { word: "Needs you", icon: "alert", cls: "s-needs" },
+    waiting: { word: "Waiting", icon: "clock", cls: "s-queued" },
+    done: { word: "Done", icon: "done", cls: "s-done" },
+  };
   const PLAIN = new Set(["general-purpose", "agent", "self", "subagent", "workflow-subagent"]);
+  const SWARM_AUX_ROLES = new Set(["monitor", "narrator"]);
+  const SWARM_ATTN_PHASES = new Set(["error", "quota", "stuck"]);
+  const SWARM_TAG_CLS = new Set(["done", "stall", "brief"]);
   const LABEL = { prompt: "Told", text: "Said", thinking: "Thought", note: "", result: "Got back", ran: "Ran" };
-  const SHORT = 40, STRIP = 6, stateOf = (a) => STATE[a.state] || STATE.interrupted;
+  const SHORT = 40, STRIP = 6;
+  const isSwarmAuxRole = (role) => SWARM_AUX_ROLES.has(String(role || "").toLowerCase());
+  const isSwarmAttn = (phase) => SWARM_ATTN_PHASES.has(String(phase || "").toLowerCase());
+  const isSwarmAgent = (a) => Boolean(a && (a.swarm_phase || a.swarm_role));
+  const swarmPhaseOf = (phase) => SWARM_PHASE[String(phase || "").toLowerCase()] || SWARM_PHASE.waiting;
+  const swarmStateOf = (st) => SWARM_STATE[String(st || "").toLowerCase()] || SWARM_STATE.waiting;
+  const stateOf = (a) => (a?.swarm_phase && SWARM_PHASE[a.swarm_phase]) ? SWARM_PHASE[a.swarm_phase] : (STATE[a.state] || STATE.interrupted);
+  const clipLine = (s, max = 140) => {
+    const clean = String(s || "").replace(/\s+/g, " ").trim();
+    return clean.length > max ? clean.slice(0, max - 1).trimEnd() + "…" : clean;
+  };
+  const memberRoleLabel = (m) => {
+    const r = String(m?.role || m?.swarm_role || "").toLowerCase();
+    return isSwarmAuxRole(r) ? r : "";
+  };
+  const memberTip = (m) => {
+    const ph = swarmPhaseOf(m.phase), role = memberRoleLabel(m);
+    const wake = m.phase === "waiting" && m.wake_mode ? `Waiting (${m.wake_mode === "anything" ? "any post" : m.wake_mode})` : ph.tip;
+    return [m.name, role, ph.word + (wake ? `. ${wake}` : ""), m.model, m.task ? `Task: ${m.task}` : "", m.doing ? `Doing: ${m.doing}` : "", m.last_post_seq > 0 ? `Last post: #${m.last_post_seq}` : ""].filter(Boolean).join("\n");
+  };
+  function swarmCountsFrom(summary, detail, agentsMap) {
+    const base = detail?.counts || summary;
+    const out = {
+      workers: Number(base?.workers) || 0, working: Number(base?.working) || 0, waiting: Number(base?.waiting) || 0,
+      done: Number(base?.done) || 0, killed: Number(base?.killed) || 0, attention: Number(base?.attention) || 0,
+      posts: Number(detail?.posts_total ?? summary?.posts) || 0, headSeq: Number(detail?.head_seq ?? summary?.headSeq ?? summary?.head_seq) || 0,
+      error: 0, quota: 0, stuck: 0,
+    };
+    const members = Array.isArray(detail?.members) ? detail.members.filter((m) => m && m.role !== "coordinator") : null;
+    if (members && members.length) {
+      for (const m of members) {
+        const ph = String(m.phase || "").toLowerCase();
+        if (ph === "error" || ph === "quota" || ph === "stuck") out[ph] += 1;
+      }
+      if (!base) {
+        for (const m of members) {
+          if (isSwarmAuxRole(m.role)) continue;
+          const ph = String(m.phase || "").toLowerCase();
+          out.workers += 1;
+          if (isSwarmAttn(ph)) continue;
+          if (ph === "working") out.working += 1;
+          else if (ph === "waiting") out.waiting += 1;
+          else if (m.killed || ph === "killed" || ph === "stopped") out.killed += 1;
+          else if (m.done || ph === "done") out.done += 1;
+        }
+        out.attention = out.error + out.quota + out.stuck;
+      }
+    } else if (!base && agentsMap && agentsMap.size) {
+      for (const a of agentsMap.values()) {
+        if (!isSwarmAgent(a) || a.swarm_role === "coordinator") continue;
+        const ph = String(a.swarm_phase || "").toLowerCase();
+        if (ph === "error" || ph === "quota" || ph === "stuck") out[ph] += 1;
+        if (isSwarmAuxRole(a.swarm_role)) continue;
+        out.workers += 1;
+        if (isSwarmAttn(ph)) continue;
+        if (ph === "working" || a.state === "running") out.working += 1;
+        else if (ph === "waiting") out.waiting += 1;
+        else if (ph === "killed" || ph === "stopped") out.killed += 1;
+        else if (ph === "done" || a.state === "completed") out.done += 1;
+      }
+      out.attention = out.error + out.quota + out.stuck;
+    }
+    return out;
+  }
+  function swarmHeadText(summary, detail, agentsMap) {
+    const st = detail?.state || summary?.state || "waiting";
+    const remote = detail?.remote === true || summary?.remote === true;
+    if (remote) return ["Swarm", "remote", st === "needs_user" ? "needs you" : st === "active" ? "active" : ""].filter(Boolean).join(" · ");
+    const c = swarmCountsFrom(summary, detail, agentsMap);
+    if (st === "needs_user" && c.working === 0 && c.attention === 0) return "Swarm · needs you";
+    if (st === "done" && c.working === 0 && c.attention === 0) {
+      return ["Swarm", c.workers > 0 ? `${c.workers} ${c.workers === 1 ? "worker" : "workers"}` : "", "done"].filter(Boolean).join(" · ");
+    }
+    const parts = ["Swarm"];
+    const attnSum = c.error + c.quota + c.stuck;
+    if (attnSum > 0) {
+      if (c.error > 0) parts.push(`${c.error} error`);
+      if (c.quota > 0) parts.push(`${c.quota} quota`);
+      if (c.stuck > 0) parts.push(`${c.stuck} stuck`);
+    } else if (c.attention > 0) parts.push(`${c.attention} attention`);
+    if (c.working > 0) parts.push(`${c.working} working`);
+    if (c.waiting > 0) parts.push(`${c.waiting} waiting`);
+    if (parts.length === 1) {
+      if (c.done > 0) parts.push(`${c.done} done`);
+      else if (c.workers > 0) parts.push(`${c.workers} ${c.workers === 1 ? "worker" : "workers"}`);
+      else if (c.killed > 0) parts.push(`${c.killed} killed`);
+      else parts.push("idle");
+    }
+    if (st === "needs_user") parts.push("needs you");
+    return parts.join(" · ");
+  }
+  function swarmLatestOf(summary, detail) {
+    if (detail && Array.isArray(detail.posts) && detail.posts.length) {
+      const sorted = sortSwarmPosts(detail.posts);
+      const top = sorted[0];
+      if (top) return { seq: top.seq, agent: top.agent, text: top.text, tag: top.tag || "", time: top.time || "" };
+    }
+    return summary?.latest || null;
+  }
+  function swarmGoalOf(summary, detail) {
+    const title = String(detail?.title || summary?.title || "").trim();
+    const goal = String(detail?.goal_line || detail?.goal_title || summary?.goal || "").trim();
+    return { title, goal };
+  }
+  function swarmHeadTooltip(summary, detail, agentsMap) {
+    const { title, goal } = swarmGoalOf(summary, detail), c = swarmCountsFrom(summary, detail, agentsMap);
+    const st = swarmStateOf(detail?.state || summary?.state).word;
+    const counts = [`${c.workers} ${c.workers === 1 ? "worker" : "workers"}`, c.working && `${c.working} working`, c.waiting && `${c.waiting} waiting`, c.attention && `${c.attention} attention`, c.done && `${c.done} done`, c.killed && `${c.killed} killed`, c.posts && `${c.posts} ${c.posts === 1 ? "post" : "posts"}`].filter(Boolean).join(" · ");
+    const latest = swarmLatestOf(summary, detail);
+    const latestLine = latest && latest.text ? `Latest${latest.seq ? ` #${latest.seq}` : ""}${latest.agent ? ` ${latest.agent}` : ""}${latest.tag ? ` [${latest.tag}]` : ""}: ${clipLine(latest.text, 120)}` : "";
+    return [title ? `Swarm: ${title}` : "Swarm", goal, `${st} · ${counts}`, latestLine, "Click to expand or collapse"].filter(Boolean).join("\n");
+  }
+  function sortSwarmPosts(posts) {
+    return (Array.isArray(posts) ? posts : [])
+      .filter((p) => p && typeof p === "object" && typeof p.text === "string")
+      .map((p, idx) => ({ p, idx, seq: Number.isFinite(p.seq) ? p.seq : -1 }))
+      .sort((a, b) => b.seq - a.seq || b.idx - a.idx)
+      .map(({ p }) => ({
+        seq: Number.isFinite(p.seq) ? p.seq : 0,
+        agent: String(p.agent || "").trim(),
+        channel: String(p.channel || "").trim(),
+        kind: String(p.kind || "").trim(),
+        tag: String(p.tag || "").trim(),
+        text: p.text,
+        time: String(p.time || "").trim(),
+        at: Number.isFinite(p.at) ? p.at : 0,
+      }));
+  }
+  function normalizeSwarmMembers(detail, agentsMap) {
+    const out = [], seen = new Set();
+    const mapAgent = (cid) => {
+      if (!cid || !agentsMap) return null;
+      const direct = agentsMap.get(cid);
+      if (direct) return direct;
+      for (const a of agentsMap.values()) if (a.id === cid) return a;
+      return null;
+    };
+    if (Array.isArray(detail?.members) && detail.members.length) {
+      for (const m of detail.members) {
+        if (!m || typeof m !== "object" || m.role === "coordinator") continue;
+        const name = String(m.name || "").trim() || String(m.conversation_id || "").slice(0, 8) || "worker";
+        const cid = String(m.conversation_id || "").trim();
+        const ag = mapAgent(cid);
+        const rawPhase = String(m.phase || ag?.swarm_phase || (m.killed ? "killed" : m.done ? "done" : "waiting")).toLowerCase();
+        const phase = SWARM_PHASE[rawPhase] ? rawPhase : "waiting";
+        seen.add(cid || name);
+        out.push({
+          key: cid || `m:${name}`, name, conversation_id: cid, agentId: ag?.id || "", hasRecord: Boolean(ag?.record),
+          role: String(m.role || ag?.swarm_role || "worker").toLowerCase(),
+          phase, attention: String(m.attention || "").trim(),
+          model: String(m.model || ag?.model || "").trim(),
+          wake_mode: String(m.wake_mode || ag?.wake_mode || "").trim(),
+          task: String(m.task || ag?.swarm_task || "").trim(),
+          doing: String(m.doing || ag?.doing || "").trim(),
+          last_post_seq: Number.isInteger(m.last_post_seq) && m.last_post_seq > 0 ? m.last_post_seq : 0,
+          done: m.done === true || phase === "done",
+          killed: m.killed === true || phase === "killed",
+        });
+      }
+    } else if (agentsMap && agentsMap.size) {
+      for (const a of agentsMap.values()) {
+        if (!isSwarmAgent(a) || a.swarm_role === "coordinator" || seen.has(a.id)) continue;
+        seen.add(a.id);
+        const rawPhase = String(a.swarm_phase || (a.state === "running" ? "working" : a.state === "failed" ? "error" : a.state === "completed" ? "done" : a.state === "interrupted" ? "stopped" : "waiting")).toLowerCase();
+        const phase = SWARM_PHASE[rawPhase] ? rawPhase : "waiting";
+        out.push({
+          key: a.id, name: String(a.title || a.role || a.id).trim(), conversation_id: a.id, agentId: a.id, hasRecord: Boolean(a.record),
+          role: String(a.swarm_role || "worker").toLowerCase(),
+          phase, attention: isSwarmAttn(phase) ? phase : "",
+          model: String(a.model || "").trim(),
+          wake_mode: String(a.wake_mode || "").trim(),
+          task: String(a.swarm_task || "").trim(),
+          doing: String(a.doing || "").trim(),
+          last_post_seq: 0,
+          done: phase === "done",
+          killed: phase === "killed",
+        });
+      }
+    }
+    const rankOf = (m) => swarmPhaseOf(m.phase).rank;
+    out.sort((a, b) => rankOf(a) - rankOf(b) || (isSwarmAuxRole(a.role) ? 1 : 0) - (isSwarmAuxRole(b.role) ? 1 : 0) || a.name.localeCompare(b.name));
+    return out;
+  }
+  function swarmStripMembers(members, { all = false } = {}) {
+    if (all) return members;
+    const active = members.filter((m) => isSwarmAttn(m.phase) || (!isSwarmAuxRole(m.role) && (m.phase === "working" || m.phase === "waiting")));
+    if (active.length) {
+      let urgent = 0;
+      while (urgent < active.length && (isSwarmAttn(active[urgent].phase) || active[urgent].phase === "working")) urgent += 1;
+      return active.slice(0, Math.max(STRIP, urgent));
+    }
+    const nonAuxLive = members.filter((m) => !isSwarmAuxRole(m.role) && !m.killed);
+    return nonAuxLive.length ? nonAuxLive.slice(0, STRIP) : members.slice(0, STRIP);
+  }
+  const swarmPreviewText = (summary, detail) => {
+    const { goal } = swarmGoalOf(summary, detail), latest = swarmLatestOf(summary, detail);
+    if (latest && latest.text) return `#${latest.seq || "?"} ${latest.agent || "board"}${latest.tag ? ` [${latest.tag}]` : ""}: ${clipLine(latest.text, 140)}`;
+    return goal ? clipLine(goal, 140) : "";
+  };
   const byStart = (a, b) => (a.started || Infinity) - (b.started || Infinity) || (a.id < b.id ? -1 : 1);
   // Priority: needs-input (0) > running (1) > quiet / failed / review / queued (2) > ended (3).
   const TASK_RANK = { "needs-input": 0, running: 1, review: 2, queued: 2, done: 3 };
@@ -107,13 +324,40 @@
     return [`${n.running} running`, `${n.ended} ended`, n.unknown && `${n.unknown} not known`].filter(Boolean).join(" · ");
   }
 
-  const pure = { mergeProcs, procRows, procWords, forest, flatten, stripRows, tally, tallyWords, tookOf, duration, pair, merge, inOrder, size };
+  const pure = {
+    mergeProcs, procRows, procWords, forest, flatten, stripRows, tally, tallyWords, tookOf, duration, pair, merge, inOrder, size,
+    SWARM_PHASE, SWARM_STATE, isSwarmAuxRole, isSwarmAttn, isSwarmAgent, swarmCountsFrom, swarmHeadText, swarmHeadTooltip,
+    swarmLatestOf, swarmGoalOf, swarmPreviewText, sortSwarmPosts, normalizeSwarmMembers, swarmStripMembers, clipLine,
+  };
   if (typeof module === "object" && module.exports) { module.exports = pure; return; }
 
   const LOG_CAP = 500;
-  const agentsOf = new Map(), agentRevs = new Map(), folds = new Map(), openCalls = new Set();
-  let view = null, asked = "", log = null, queued = false, deferred = false, globalRev = 0, clearRev = 0, entrySeq = 0, anyShown = false, hasRunning = false;
+  const agentsOf = new Map(), agentRevs = new Map(), swarmsOf = new Map(), swarmRevs = new Map(), swarmSigs = new Map();
+  const swarmShowAll = new Set(), openSwarmBoards = new Set(), openSwarmPosts = new Set();
+  const folds = new Map(), openCalls = new Set();
+  let view = null, asked = "", log = null, queued = false, deferred = false, globalRev = 0, runningRev = 0, clearRev = 0, entrySeq = 0, anyShown = false, anyRunning = false;
   const has = (id) => !!agentsOf.get(String(id))?.size;
+  const runningCount = (id) => {
+    const m = agentsOf.get(String(id));
+    if (!m) return 0;
+    let n = 0;
+    for (const a of m.values()) if (a && !a.group && a.state === "running") n += 1;
+    return n;
+  };
+  const hasRunning = (id) => runningCount(id) > 0;
+  const hasSwarmAgents = (id) => { const m = agentsOf.get(String(id)); if (!m) return false; for (const a of m.values()) if (isSwarmAgent(a)) return true; return false; };
+  const hasNonSwarm = (id) => { const m = agentsOf.get(String(id)); if (!m) return false; for (const a of m.values()) if (!isSwarmAgent(a)) return true; return false; };
+  const hasSwarm = (id) => { const sid = String(id); return swarmsOf.has(sid) || hasSwarmAgents(sid) || Boolean(typeof renderTasksById !== "undefined" && renderTasksById.get(sid)?.swarm); };
+  const swarmSig = (id, taskSwarm) => {
+    const sid = String(id), rev = swarmRevs.get(sid) || 0, ag = hasSwarmAgents(sid) ? 1 : 0;
+    const tsw = taskSwarm ? `${taskSwarm.state}:${taskSwarm.workers}:${taskSwarm.working}:${taskSwarm.waiting}:${taskSwarm.attention}:${taskSwarm.headSeq}:${taskSwarm.posts}` : "";
+    return rev || ag || tsw ? `${rev}|${ag}|${tsw}` : "";
+  };
+  const anyTaskHasSwarm = () => {
+    if (typeof state === "undefined" || !Array.isArray(state.tasks)) return false;
+    for (const t of state.tasks) if (t && t.swarm) return true;
+    return false;
+  };
   const bumpTask = (id) => {
     globalRev += 1;
     let cur = id; const seen = new Set();
@@ -124,8 +368,8 @@
     }
   };
   const recomputeRunning = () => {
-    hasRunning = false;
-    for (const m of agentsOf.values()) for (const a of m.values()) if (a.state === "running" && a.started) { hasRunning = true; return; }
+    anyRunning = false;
+    for (const m of agentsOf.values()) for (const a of m.values()) if (a.state === "running" && a.started) { anyRunning = true; return; }
   };
   const later = () => {
     if (typeof selectHold === "object" && selectHold.holding?.()) { deferred = true; return; }
@@ -157,15 +401,33 @@
 
   function receive(m) {
     if (m.type === "processes") { takeProcs(m); return; }
-    if (m.type === "agentsClear") { procsOf.clear(); agentsOf.clear(); agentRevs.clear(); globalRev += 1; clearRev += 1; hasRunning = false; later(); return; }
+    if (m.type === "agentsClear") {
+      const hadRun = [...agentsOf.keys()].some((k) => hasRunning(k));
+      procsOf.clear(); agentsOf.clear(); agentRevs.clear(); swarmsOf.clear(); swarmRevs.clear(); swarmSigs.clear(); globalRev += 1; clearRev += 1; anyRunning = false;
+      if (hadRun) { runningRev += 1; queueRender(); }
+      later(); return;
+    }
     const id = String(m.id);
+    if (m.type === "swarm") {
+      const next = m.swarm && typeof m.swarm === "object" && !Array.isArray(m.swarm) ? m.swarm : null;
+      const sig = next ? (typeof rawHash === "function" ? rawHash(next) : JSON.stringify(next)) : "";
+      if (swarmSigs.get(id) === sig && swarmsOf.has(id) === Boolean(next)) return;
+      if (next) { swarmsOf.set(id, next); swarmSigs.set(id, sig); anyShown = true; }
+      else { swarmsOf.delete(id); swarmSigs.delete(id); }
+      swarmRevs.set(id, (swarmRevs.get(id) || 0) + 1);
+      bumpTask(id);
+      later();
+      return;
+    }
     if (m.type === "agents") {
-      const had = has(id), kept = m.reset ? new Map() : agentsOf.get(id) || new Map();
+      const had = has(id), wasRun = runningCount(id), kept = m.reset ? new Map() : agentsOf.get(id) || new Map();
       for (const a of Array.isArray(m.agents) ? m.agents : []) if (a && typeof a.id === "string") kept.set(a.id, a);
       for (const gone of Array.isArray(m.gone) ? m.gone : []) kept.delete(gone);
       if (kept.size) { agentsOf.set(id, kept); anyShown = true; } else agentsOf.delete(id);
+      const nowRun = runningCount(id);
+      if (wasRun !== nowRun) runningRev += 1;
       bumpTask(id); recomputeRunning();
-      if (had !== has(id)) queueRender();
+      if (had !== has(id) || wasRun !== nowRun) queueRender();
       later(); return;
     }
     if (!log || log.key !== `${id}:${m.agent}`) return;
@@ -180,15 +442,21 @@
     appendEntries(log, fresh); log.rev += 1; later();
   }
   function prune(ids) {
-    for (const k of [...agentsOf.keys()]) if (!ids.has(k)) agentsOf.delete(k);
+    let droppedRun = false;
+    for (const k of [...agentsOf.keys()]) if (!ids.has(k)) { if (hasRunning(k)) droppedRun = true; agentsOf.delete(k); }
     for (const k of [...agentRevs.keys()]) if (!ids.has(k)) agentRevs.delete(k);
+    for (const k of [...swarmsOf.keys()]) if (!ids.has(k)) { swarmsOf.delete(k); swarmRevs.delete(k); swarmSigs.delete(k); }
+    for (const k of [...swarmShowAll]) if (!ids.has(k)) swarmShowAll.delete(k);
+    for (const k of [...openSwarmBoards]) if (!ids.has(k)) openSwarmBoards.delete(k);
+    for (const k of [...openSwarmPosts]) { const i = k.indexOf(":"); if (i >= 0 && !ids.has(k.slice(0, i))) openSwarmPosts.delete(k); }
     for (const k of [...folds.keys()]) {
       const tid = k.startsWith("#") ? k.slice(1) : k.split(":")[0];
       if (!ids.has(tid)) folds.delete(k);
     }
+    if (droppedRun) runningRev += 1;
     recomputeRunning();
   }
-  const reset = () => { procsOf.clear(); procsAsked = ""; procsAll.clear(); procTicks = false; agentsOf.clear(); agentRevs.clear(); folds.clear(); openCalls.clear(); view = null; log = null; asked = ""; globalRev += 1; clearRev += 1; deferred = false; anyShown = false; hasRunning = false; };
+  const reset = () => { procsOf.clear(); procsAsked = ""; procsAll.clear(); procTicks = false; agentsOf.clear(); agentRevs.clear(); swarmsOf.clear(); swarmRevs.clear(); swarmSigs.clear(); swarmShowAll.clear(); openSwarmBoards.clear(); openSwarmPosts.clear(); folds.clear(); openCalls.clear(); view = null; log = null; asked = ""; globalRev += 1; runningRev += 1; clearRev += 1; deferred = false; anyShown = false; anyRunning = false; };
 
   const stateIcon = (s) => el("span", { cls: `sti ${s.cls}`, title: s.tip ? `${s.word}. ${s.tip}` : s.word }, icon(s.icon));
   const lineMarks = (r) => (r.lines.length || !r.root ? el("span", { cls: "ag-g", attr: { "aria-hidden": "true" } }, r.lines.map((on) => el("i", { cls: on ? "v" : "" })), el("i", { cls: r.last ? "b last" : "b" })) : null);
@@ -209,7 +477,7 @@
           statusIcon(columnOf(t)), el("span", { cls: "ag-main" }, el("span", { cls: "ag-t" }, el("b", { text: `#${t.id}` }), ` ${t.title}`), full && t.doing ? el("span", { cls: "ag-doing", text: t.doing.text }) : null),
           full ? el("span", { cls: "ag-facts", text: [providerLabel(t), agentModel(t)].filter(Boolean).join(" · ") }) : null, el("span", { cls: "ag-took", text: word })), full ? cardStopButton(t) : null);
     }
-    const s = stateOf(a), work = a.state === "running", facts = [PLAIN.has(a.role) ? "" : a.role, a.cli && full ? "command" : "", full || a.cli ? modelOf(a) || cliName(a) : "", full && a.steps != null && !a.group ? plural(a.steps, "step") : "", row.open || !n.kids.length ? "" : `${size(n.kids)} under it`].filter(Boolean).join(" · ");
+    const s = stateOf(a), work = a.state === "running" || a.swarm_phase === "working", facts = [memberRoleLabel(a) || (PLAIN.has(a.role) ? "" : a.role), a.cli && full ? "command" : "", full || a.cli ? modelOf(a) || cliName(a) : "", full && a.steps != null && !a.group ? plural(a.steps, "step") : "", row.open || !n.kids.length ? "" : `${size(n.kids)} under it`].filter(Boolean).join(" · ");
     return el("li", { cls: `ag-row ${s.cls}${a.group ? " ag-group" : ""}`, data: { provider: a.provider } }, lineMarks(row), fold,
       el("button", { type: "button", cls: "ag-open", title: [a.title, s.word, a.cli ? "A provider’s program that the session ran as a command" : a.role, modelOf(a), a.doing].filter(Boolean).join("\n"), data: { focusKey: `ag:${n.key}` }, onclick: (e) => { e.stopPropagation(); show(n.task, a.id); } },
         stateIcon(s), a.cli ? el("span", { cls: "sti", attr: { "aria-hidden": "true" } }, icon("term")) : null, el("span", { cls: "ag-main" }, el("span", { cls: "ag-t", text: a.title }), work && a.doing ? el("span", { cls: "ag-doing", text: a.doing }) : null),
@@ -224,10 +492,150 @@
   const strip = (t, nest = "lane") => el("div", { cls: "ag-strip", hidden: true, data: { agents: t.id, nest } });
   const chosen = (id) => boardUi.subtasks[id];
   const headOf = (id) => el("button", { type: "button", cls: "ag-head", data: { focusKey: `ags:${id}` }, onclick: (e) => { e.stopPropagation(); setSubtasksOpen(id, e.currentTarget.getAttribute("aria-expanded") !== "true"); } });
-  function drawHead(head, label, open) {
-    const key = `${label}|${open}`; if (head._key === key) return;
+  function drawHead(head, label, open, title = "") {
+    const key = `${label}|${open}|${title}`; if (head._key === key) return;
     head._key = key; head.replaceChildren(icon(open ? "down" : "right"), icon("branch"), el("span", { text: label }));
-    head.title = open ? "Collapse its subtasks" : "Expand its subtasks"; setAttr(head, "aria-expanded", String(open));
+    head.title = title || (open ? "Collapse its subtasks" : "Expand its subtasks"); setAttr(head, "aria-expanded", String(open));
+  }
+  const swPhasePill = (m) => {
+    const ph = swarmPhaseOf(m.phase);
+    const tip = m.phase === "waiting" && m.wake_mode ? `Waiting on the board (${m.wake_mode === "anything" ? "any post" : m.wake_mode})` : ph.tip;
+    return el("span", { cls: `sw-phase ${ph.cls}`, text: ph.word, title: tip });
+  };
+  function swMemberEl(id, m, { full = false } = {}) {
+    const ph = swarmPhaseOf(m.phase), role = memberRoleLabel(m);
+    const shortModel = m.model ? (modelName({ provider: "antigravity", model: m.model }) || m.model) : "";
+    const detailLine = full && m.task && m.doing && m.task !== m.doing ? `${m.task}` : "";
+    const subLine = m.doing || m.task || "";
+    const clickable = Boolean(m.agentId && m.hasRecord) || (!full && Boolean(renderTasksById.get(id)));
+    const onOpen = (e) => {
+      e.stopPropagation();
+      if (m.agentId && m.hasRecord) show(id, m.agentId);
+      else if (!full) openCard(id);
+    };
+    const inner = [
+      el("span", { cls: `sti ${ph.cls}`, title: ph.tip }, icon(ph.icon)),
+      el("span", { cls: "ag-main" },
+        el("span", { cls: "sw-row-top" },
+          el("b", { cls: "sw-name", text: m.name }),
+          role ? el("span", { cls: "sw-role", text: role }) : null,
+          swPhasePill(m),
+          full && shortModel ? el("span", { cls: "ag-facts sw-model", text: shortModel }) : null,
+          full && m.last_post_seq > 0 ? el("span", { cls: "ag-took sw-seq", text: `#${m.last_post_seq}`, title: `Latest board post #${m.last_post_seq}` }) : null),
+        detailLine ? el("span", { cls: "sw-task", text: detailLine, title: m.task }) : null,
+        subLine ? el("span", { cls: "ag-doing", text: full ? (detailLine ? m.doing : subLine) : subLine, title: subLine }) : null),
+    ];
+    return el("li", { cls: `ag-row sw-row ${ph.cls}${isSwarmAuxRole(m.role) ? " sw-aux" : ""}`, data: { provider: "antigravity", phase: m.phase } },
+      clickable
+        ? el("button", { type: "button", cls: "ag-open", title: memberTip(m), data: { focusKey: `swm:${id}:${m.key}` }, onclick: onOpen }, inner)
+        : el("div", { cls: "ag-open", title: memberTip(m) }, inner));
+  }
+  const swMemberSig = (m, full) => JSON.stringify([full ? 1 : 0, m.name, m.role, m.phase, m.model, m.wake_mode, m.task, m.doing, m.last_post_seq, m.agentId, m.hasRecord]);
+  function paintSwarmStrip(node, own) {
+    const id = node.dataset.agents, summary = own?.swarm || null, detail = swarmsOf.get(id) || null, agentsMap = agentsOf.get(id) || null;
+    const rev = `sw|${clearRev}|${modelsRev}|${chosen(id) ?? "d"}|${swarmShowAll.has(id) ? 1 : 0}|${swarmSig(id, summary)}|${agentRevs.get(id) || 0}`;
+    if (node._agRev === rev && (node.hidden || (node._sw && node.contains(node._sw.head)))) return;
+    node._agRev = rev;
+    node.hidden = false;
+    node.classList.add("sw-strip");
+    if (!node._sw || !node.contains(node._sw.head)) {
+      const head = headOf(id), preview = el("p", { cls: "sw-preview", hidden: true }), list = el("ul", { cls: "ag-rows sw-rows", ariaLabel: "Swarm workers" });
+      const all = el("button", { type: "button", cls: "link ag-all", data: { focusKey: `swa:${id}` }, onclick: (e) => { e.stopPropagation(); if (!swarmShowAll.delete(id)) swarmShowAll.add(id); paintStrip(node); } });
+      node.replaceChildren(head, preview, list, all);
+      node._ag = null;
+      node._sw = { head, preview, list, all };
+    }
+    const { head, preview, list, all } = node._sw;
+    const pick = chosen(id);
+    // Low-noise default: swarms stay collapsed on summary cards until explicitly expanded.
+    const open = pick === 1;
+    drawHead(head, swarmHeadText(summary, detail, agentsMap), open, swarmHeadTooltip(summary, detail, agentsMap));
+    if (!open) {
+      preview.hidden = true; list.hidden = true; all.hidden = true;
+      return;
+    }
+    const prevText = swarmPreviewText(summary, detail);
+    preview.hidden = !prevText;
+    if (prevText) { setText(preview, prevText); preview.title = prevText; }
+    const members = normalizeSwarmMembers(detail, agentsMap);
+    const showAll = swarmShowAll.has(id);
+    const shown = swarmStripMembers(members, { all: showAll });
+    const defaultLen = swarmStripMembers(members, { all: false }).length;
+    list.hidden = !shown.length;
+    if (shown.length) reconcileKeyed(list, shown, (m) => m.key, (m) => swMemberSig(m, false), (m) => swMemberEl(id, m, { full: false }));
+    else list.replaceChildren();
+    if (!showAll && members.length > shown.length) {
+      all.hidden = false; setText(all, `Show all ${members.length}`); all.title = "Show ended workers and monitor/narrator roles";
+    } else if (showAll && members.length > defaultLen) {
+      all.hidden = false; setText(all, "Hide ended & roles"); all.title = "Show only active and waiting workers";
+    } else if (!members.length) {
+      all.hidden = false; setText(all, "Open card for roster & board"); all.title = "Open this card to view the swarm roster and board messages";
+      all.onclick = (e) => { e.stopPropagation(); openCard(id); };
+    } else {
+      all.hidden = true;
+    }
+    if (members.length) all.onclick = (e) => { e.stopPropagation(); if (!swarmShowAll.delete(id)) swarmShowAll.add(id); paintStrip(node); };
+  }
+  function swPostEl(id, p) {
+    const key = `${id}:${p.seq}`, tagCls = SWARM_TAG_CLS.has(p.tag.toLowerCase()) ? ` tag-${p.tag.toLowerCase()}` : "";
+    const meta = el("span", { cls: "sw-post-meta" },
+      el("span", { cls: "sw-seq", text: `#${p.seq}` }),
+      el("b", { cls: "sw-author", text: p.agent || "system" }),
+      p.channel && p.channel !== "main" ? el("span", { cls: "sw-chan", text: p.channel }) : null,
+      p.tag ? el("span", { cls: `sw-tag${tagCls}`, text: p.tag }) : null,
+      p.time ? el("time", { cls: "sw-time", text: p.time.slice(-8), title: p.time }) : null);
+    const det = el("details", { cls: "sw-post-det" },
+      el("summary", { cls: "sw-post-sum" }, meta, el("span", { cls: "sw-text-clip", text: clipLine(p.text, 160) })),
+      el("div", { cls: "sw-text-full", text: p.text }));
+    withToggle(det, openSwarmPosts, key);
+    return el("li", { cls: "sw-post" }, det);
+  }
+  function paintSwarmPanel(node) {
+    const id = node.dataset.swarmPanel, own = renderTasksById.get(id), summary = own?.swarm || null, detail = swarmsOf.get(id) || null, agentsMap = agentsOf.get(id) || null;
+    const rev = `${clearRev}|${modelsRev}|${swarmSig(id, summary)}|${agentRevs.get(id) || 0}|${openSwarmBoards.has(id) ? 1 : 0}`;
+    if (node._swRev === rev && node._sw) return;
+    node._swRev = rev;
+    if (!summary && !detail && !hasSwarmAgents(id)) { node.hidden = true; node.replaceChildren(); node._sw = null; return; }
+    node.hidden = false;
+    if (!node._sw) {
+      const head = el("div", { cls: "sw-head" }), roster = el("ul", { cls: "ag-rows ag-tree sw-roster", ariaLabel: "Swarm roster" });
+      const boardSum = el("summary", { cls: "sw-board-sum", title: "Expand or collapse recent swarm board posts" });
+      const postList = el("ol", { cls: "sw-posts", ariaLabel: "Swarm board messages, newest first" });
+      const boardDet = el("details", { cls: "sw-board" }, boardSum, postList);
+      withToggle(boardDet, openSwarmBoards, id);
+      node.replaceChildren(head, roster, boardDet);
+      node._sw = { head, roster, boardDet, boardSum, postList };
+    }
+    const { head, roster, boardDet, boardSum, postList } = node._sw;
+    const st = swarmStateOf(detail?.state || summary?.state);
+    const { title, goal } = swarmGoalOf(summary, detail);
+    const c = swarmCountsFrom(summary, detail, agentsMap);
+    const countsText = [
+      c.workers > 0 ? `${c.workers} ${c.workers === 1 ? "worker" : "workers"}` : "",
+      c.working > 0 ? `${c.working} working` : "",
+      c.waiting > 0 ? `${c.waiting} waiting` : "",
+      c.attention > 0 ? `${c.attention} attention` : "",
+      c.done > 0 ? `${c.done} done` : "",
+      c.killed > 0 ? `${c.killed} killed` : "",
+    ].filter(Boolean).join(" · ");
+    const remote = detail?.remote === true || summary?.remote === true;
+    head.replaceChildren(
+      el("div", { cls: "sw-head-top" },
+        el("span", { cls: `pill ${st.cls}` }, icon(st.icon), st.word),
+        title ? el("strong", { cls: "sw-title", text: title }) : null,
+        remote ? el("span", { cls: "chip", text: detail?.backend ? `remote · ${detail.backend}` : "remote" }) : null,
+        countsText ? el("span", { cls: "sw-counts muted", text: countsText }) : null),
+      goal ? el("p", { cls: "sw-goal muted", text: goal }) : null);
+    const members = normalizeSwarmMembers(detail, agentsMap);
+    roster.hidden = !members.length;
+    if (members.length) reconcileKeyed(roster, members, (m) => m.key, (m) => swMemberSig(m, true), (m) => swMemberEl(id, m, { full: true }));
+    else roster.replaceChildren();
+    const posts = sortSwarmPosts(detail?.posts);
+    const totalPosts = c.posts || posts.length;
+    boardDet.hidden = !posts.length && !totalPosts;
+    setText(boardSum, `Board · ${totalPosts} ${totalPosts === 1 ? "post" : "posts"}`);
+    if (posts.length) reconcileKeyed(postList, posts, (p) => `${id}:${p.seq}`, (p) => JSON.stringify([p.seq, p.agent, p.channel, p.tag, p.text, p.time, openSwarmPosts.has(`${id}:${p.seq}`) ? 1 : 0]), (p) => swPostEl(id, p));
+    else postList.replaceChildren(el("li", { cls: "sw-post-empty muted", text: detail ? "No board messages yet." : "Board messages load with swarm details." }));
   }
   function subtreeSig(id, seen = new Set()) {
     if (!id || seen.has(id)) return "";
@@ -238,7 +646,11 @@
     return out;
   }
   function paintStrip(node) {
-    const id = node.dataset.agents, subSig = has(id) || renderKidsByParent.has(id) ? subtreeSig(id) : "";
+    const id = node.dataset.agents, own = renderTasksById.get(id);
+    if (own?.swarm || swarmsOf.has(id) || hasSwarmAgents(id)) { paintSwarmStrip(node, own); return; }
+    node.classList.remove("sw-strip");
+    node._sw = null;
+    const subSig = has(id) || renderKidsByParent.has(id) ? subtreeSig(id) : "";
     const rev = `${clearRev}|${modelsRev}|${chosen(id)}|${state.command || ""}|${subSig}`;
     if (node._agRev === rev && (node.hidden || (node._ag && node.contains(node._ag.head)))) return;
     node._agRev = rev;
@@ -249,7 +661,7 @@
       const head = headOf(id), list = el("ul", { cls: "ag-rows", ariaLabel: "Subtasks" }), all = el("button", { type: "button", cls: "link ag-all", title: "Show every subtask, finished ones too", data: { focusKey: `aga:${id}` }, onclick: (e) => { e.stopPropagation(); setSubtasksOpen(id, chosen(id) === 1 ? null : true); } });
       node.replaceChildren(head, list, all); node._ag = { head, list, all };
     }
-    const { head, list, all } = node._ag, own = renderTasksById.get(id), here = own && columnOf(own), n = tally(nodes, columnOf);
+    const { head, list, all } = node._ag, here = own && columnOf(own), n = tally(nodes, columnOf);
     const nested = (k) => !!k.sub && (node.dataset.nest === "card" || columnOf(k.sub) === here), listed = nodes.filter((k) => !nested(k)), total = size(listed);
     const nestedDone = nodes.filter((k) => nested(k) && columnOf(k.sub) === "done").length;
     const nestedActive = nodes.length - listed.length - nestedDone;
@@ -269,16 +681,28 @@
     }
   }
   const section = (t) => {
-    if (!has(t.id) && !renderKidsByParent.has(t.id)) return null;
-    return el("div", { cls: "ag-strip ag-whole" }, headOf(t.id), el("ul", { cls: "ag-rows ag-tree", ariaLabel: "Subtasks", data: { agentsTree: t.id } }));
+    const sw = Boolean(t.swarm || hasSwarm(t.id));
+    const other = hasNonSwarm(t.id) || renderKidsByParent.has(t.id);
+    if (!sw && !other) return null;
+    if (!sw) return el("div", { cls: "ag-strip ag-whole" }, headOf(t.id), el("ul", { cls: "ag-rows ag-tree", ariaLabel: "Subtasks", data: { agentsTree: t.id } }));
+    const parts = [el("div", { cls: "sw-panel", data: { swarmPanel: t.id } })];
+    if (other) parts.push(el("div", { cls: "ag-strip ag-whole" }, headOf(t.id), el("ul", { cls: "ag-rows ag-tree", ariaLabel: "Subtasks", data: { agentsTree: t.id, excludeSwarm: "1" } })));
+    return parts.length === 1 ? parts[0] : parts;
   };
   const findNode = (nodes, key) => { for (const n of nodes) { const hit = n.key === key ? n : findNode(n.kids, key); if (hit) return hit; } return null; };
   function paintTree(list) {
-    const id = list.dataset.agentsTree, under = list.dataset.under || "";
-    const rev = `${clearRev}|${agentRevs.get(id) || 0}|${modelsRev}|${under ? "" : `${chosen(id)}|${state.command || ""}|${subtreeSig(id)}`}`;
+    const id = list.dataset.agentsTree, under = list.dataset.under || "", excludeSwarm = list.dataset.excludeSwarm === "1";
+    const rev = `${clearRev}|${agentRevs.get(id) || 0}|${modelsRev}|${excludeSwarm ? "xs" : ""}|${under ? "" : `${chosen(id)}|${state.command || ""}|${subtreeSig(id)}`}`;
     if (list._agRev === rev) return;
     list._agRev = rev;
-    let nodes = forest(agentsOf, id, under ? null : renderKidsByParent); if (under) nodes = findNode(nodes, `${id}:${under}`)?.kids || [];
+    let source = agentsOf;
+    if (excludeSwarm && agentsOf.has(id)) {
+      const filtered = new Map();
+      for (const [k, a] of agentsOf.get(id).entries()) if (!isSwarmAgent(a)) filtered.set(k, a);
+      source = new Map(agentsOf);
+      if (filtered.size) source.set(id, filtered); else source.delete(id);
+    }
+    let nodes = forest(source, id, under ? null : renderKidsByParent); if (under) nodes = findNode(nodes, `${id}:${under}`)?.kids || [];
     drawRows(list, flatten(nodes, { open: opener(size(nodes)) }).map((r) => ({ ...r, root: false })), true);
     const head = under ? null : list.parentNode?.querySelector(":scope > .ag-head");
     if (head) { const open = chosen(id) !== 0; drawHead(head, tallyWords(tally(nodes, columnOf)), open); list.hidden = !open; }
@@ -376,7 +800,7 @@
       keepFocus(() => head.replaceChildren(
         el("div", { cls: "ag-crumbs", attr: { role: "navigation" }, ariaLabel: "Who started it" }, crumbs(id, agent)),
         el("h2", { cls: "d-title", text: a?.title || "This agent is no longer there" }),
-        ...(a ? [el("div", { cls: "d-meta" }, el("span", { cls: `pill ${s.cls}`, title: s.tip || s.word }, icon(s.icon), s.word), a.group ? null : agentTag({ provider: a.provider, model: a.model || "", effort: a.effort || "" }, "short"), el("div", { cls: "chips" }, [a.cli ? "Command" : a.role, a.steps != null && !a.group ? plural(a.steps, "step") : ""].filter(Boolean).map((c) => chipEl(c))), tookEl(a)), a.state === "running" && a.doing ? el("p", { cls: "ln live" }, el("span", { text: a.doing })) : null] : []).filter(Boolean)));
+        ...(a ? [el("div", { cls: "d-meta" }, el("span", { cls: `pill ${s.cls}`, title: s.tip || s.word }, icon(s.icon), s.word), a.group ? null : agentTag({ provider: a.provider, model: a.model || "", effort: a.effort || "" }, "short"), el("div", { cls: "chips" }, [a.cli ? "Command" : (memberRoleLabel(a) || a.role), a.swarm_task ? clipLine(a.swarm_task, 48) : "", a.steps != null && !a.group ? plural(a.steps, "step") : ""].filter(Boolean).map((c) => chipEl(c))), tookEl(a)), (a.state === "running" || a.swarm_phase === "working") && a.doing ? el("p", { cls: "ln live" }, el("span", { text: a.doing })) : null] : []).filter(Boolean)));
     }
     node.querySelector(".ag-work").hidden = !!a && !a.record; paintLog(node.querySelector(".ag-log"), id, agent);
   }
@@ -417,15 +841,18 @@
     if (view && !viewed()) leave();
     const want = view ? `${view.id}:${view.agent}` : "";
     if (want !== asked) { asked = want; send("agentOpen", view ? { id: Number(view.id), agent: view.agent } : {}); }
-    if (agentsOf.size || renderKidsByParent.size || anyShown) {
+    if (agentsOf.size || swarmsOf.size || renderKidsByParent.size || anyTaskHasSwarm() || anyShown) {
       anyShown = true;
       for (const n of boardRoot.querySelectorAll("[data-agents]")) paintStrip(n);
-      if (!agentsOf.size && !renderKidsByParent.size) anyShown = false;
+      if (!agentsOf.size && !swarmsOf.size && !renderKidsByParent.size && !anyTaskHasSwarm()) anyShown = false;
     }
-    if (boardUi.sel) for (const n of boardRoot.querySelectorAll("[data-agents-tree]")) paintTree(n);
+    if (boardUi.sel) {
+      for (const n of boardRoot.querySelectorAll("[data-swarm-panel]")) paintSwarmPanel(n);
+      for (const n of boardRoot.querySelectorAll("[data-agents-tree]")) paintTree(n);
+    }
     paintProcs();
     if (view) for (const n of boardRoot.querySelectorAll(".ag-card")) paintCard(n);
   }
-  const tick = () => { if (document.hidden || !(hasRunning || procTicks)) return; const now = Date.now() / 1000; for (const n of boardRoot.querySelectorAll("[data-ag-since]")) setText(n, duration(now - Number(n.dataset.agSince))); };
-  root.BoardAgents = { ...pure, receive, reset, prune, flushDeferred, paint, tick, strip, procSection, watchProcs, section, card, sig, leave, show, has };
+  const tick = () => { if (document.hidden || !(anyRunning || procTicks)) return; const now = Date.now() / 1000; for (const n of boardRoot.querySelectorAll("[data-ag-since]")) setText(n, duration(now - Number(n.dataset.agSince))); };
+  root.BoardAgents = { ...pure, receive, reset, prune, flushDeferred, paint, tick, strip, procSection, watchProcs, section, card, sig, leave, show, has, hasRunning, runningCount, get runningRev() { return runningRev; }, hasSwarm, hasNonSwarm, swarmSig };
 })(typeof globalThis !== "undefined" ? globalThis : this);

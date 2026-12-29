@@ -38,6 +38,9 @@ const MAX_JSON_BYTES: usize = 4 << 20;
 const MAX_WAL_COPY_BYTES: u64 = 128 << 20;
 const AGY_WAIT_RECENT_SECS: u64 = 72 * 3600;
 const MAX_SUMMARY_CACHE_ENTRIES: usize = 16;
+const MAX_DISK_CACHE_ENTRIES: usize = 2048;
+const MAX_AGY_TREE_DEPTH: usize = 8;
+const MAX_AGY_TREE_NODES: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -183,14 +186,15 @@ fn discover_sessions_inner<F: Fn(u32) -> bool + Sync>(
     repo: &Path, config: &DiscoverConfig, board_sessions: &HashSet<String>, tombstones: &Tombstones, is_alive: F, verify_pid: bool,
 ) -> DiscoverReport {
     let matcher = RepoMatcher::new(repo);
+    let agy_workers = crate::agy_swarm::worker_index(&config.agy_stores);
     let (mut r_claude, mut r_grok, mut r_agy, mut r_proc, mut r_codex) = (
         DiscoverReport::default(), DiscoverReport::default(), DiscoverReport::default(), DiscoverReport::default(), DiscoverReport::default(),
     );
     let (b_claude, b_grok, b_agy, b_proc, b_codex) = std::thread::scope(|s| {
         let h_claude = s.spawn(|| scan_claude(&matcher, config, &is_alive, verify_pid, &mut r_claude));
         let h_grok = s.spawn(|| scan_grok_active_sessions(&matcher, config, &is_alive, verify_pid, &mut HashSet::new(), &mut r_grok));
-        let h_agy = s.spawn(|| scan_antigravity_stores(&matcher, config, &is_alive, &mut HashSet::new(), &mut r_agy));
-        let h_proc = s.spawn(|| scan_proc(&matcher, config, &mut HashSet::new(), &mut HashSet::new(), &mut r_proc));
+        let h_agy = s.spawn(|| scan_antigravity_stores(&matcher, config, &is_alive, &agy_workers, &mut HashSet::new(), &mut r_agy));
+        let h_proc = s.spawn(|| scan_proc(&matcher, config, &agy_workers, &mut HashSet::new(), &mut HashSet::new(), &mut r_proc));
         let h_codex = s.spawn(|| if config.proc_dir.is_none() { scan_codex_rollouts(&matcher, config, verify_pid, &mut r_codex) } else { Vec::new() });
         (
             h_claude.join().unwrap_or_default(), h_grok.join().unwrap_or_default(), h_agy.join().unwrap_or_default(),
@@ -408,7 +412,10 @@ fn is_codex_non_interactive(args: &[std::borrow::Cow<'_, str>]) -> bool {
     matches!(args.get(i).map(|s| s.as_ref()), Some("exec" | "review"))
 }
 
-fn scan_proc(repo: &RepoMatcher, cfg: &DiscoverConfig, grok_seen: &mut HashSet<String>, agy_seen: &mut HashSet<String>, report: &mut DiscoverReport) -> Vec<FoundSession> {
+fn scan_proc(
+    repo: &RepoMatcher, cfg: &DiscoverConfig, agy_workers: &HashMap<String, crate::agy_swarm::SwarmWorkerLink>,
+    grok_seen: &mut HashSet<String>, agy_seen: &mut HashSet<String>, report: &mut DiscoverReport,
+) -> Vec<FoundSession> {
     let Some(proc_dir) = cfg.proc_dir.as_deref() else { return Vec::new() };
     let Ok(entries) = fs::read_dir(proc_dir) else { return Vec::new() };
     let roots: Vec<PathBuf> = cfg.codex_homes.iter().map(|h| h.join("sessions")).collect();
@@ -460,8 +467,18 @@ fn scan_proc(repo: &RepoMatcher, cfg: &DiscoverConfig, grok_seen: &mut HashSet<S
                 out.push(s);
             } else if let Some((cid, store)) = parse_agy_conv_path(&target) {
                 if !agy_seen.insert(cid.clone()) { continue; }
+                let is_worker = agy_workers.contains_key(&cid)
+                    || (!cfg.agy_stores.contains(&store)
+                        && crate::agy_swarm::coordinator_of(std::slice::from_ref(&store), &cid).is_some());
+                if is_worker { continue; }
                 let tx = agy_transcript_file(&store, &cid);
-                let mut s = FoundSession::new(FoundProvider::Antigravity, cid, pid, cwd.clone(), tx.as_deref().and_then(agy_transcript_status).unwrap_or(FoundStatus::Running));
+                let swarm_sum = crate::agy_swarm::load_summary(&store, &cid);
+                let status = match &swarm_sum {
+                    Some(sum) if sum.state == "needs_user" => FoundStatus::NeedsInput,
+                    Some(sum) if crate::agy_swarm::is_active(sum) => FoundStatus::Running,
+                    _ => tx.as_deref().and_then(agy_transcript_status).unwrap_or(FoundStatus::Running),
+                };
+                let mut s = FoundSession::new(FoundProvider::Antigravity, cid, pid, cwd.clone(), status);
                 s.config_dir = Some(store); s.transcript = tx; s.proc_start = read_proc_start_ticks(&pdir, &pid_name);
                 out.push(s);
             }
@@ -696,12 +713,20 @@ fn grok_status(events_file: Option<&Path>, history_file: Option<&Path>) -> Found
 
 // ---- Antigravity discovery (F139 — read-only, mtime/size-cached WAL copy) -----------------------
 
-fn scan_antigravity_stores<F: Fn(u32) -> bool>(repo: &RepoMatcher, cfg: &DiscoverConfig, is_alive: &F, seen: &mut HashSet<String>, report: &mut DiscoverReport) -> Vec<FoundSession> {
+fn scan_antigravity_stores<F: Fn(u32) -> bool>(
+    repo: &RepoMatcher, cfg: &DiscoverConfig, is_alive: &F,
+    agy_workers: &HashMap<String, crate::agy_swarm::SwarmWorkerLink>,
+    seen: &mut HashSet<String>, report: &mut DiscoverReport,
+) -> Vec<FoundSession> {
     let (mut out, now) = (Vec::new(), now_u64());
     for store in &cfg.agy_stores {
         let Some(pid) = agy_daemon_pid(store, &cfg.own_pids, is_alive) else { continue };
         let db = store.join("conversation_summaries.db");
-        let items = if db.is_file() { agy_summaries_immutable(store, &db, repo, pid, now, report) } else { agy_last_conversations_fallback(store, repo, pid, now) };
+        let items = if db.is_file() {
+            agy_summaries_immutable(store, &db, repo, pid, now, agy_workers, report)
+        } else {
+            agy_last_conversations_fallback(store, repo, pid, now, agy_workers)
+        };
         for item in items { if seen.insert(item.session_id.clone()) { out.push(item); } }
     }
     out
@@ -844,9 +869,124 @@ pub(crate) struct AgyChildInfo {
     pub killed: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AgyDiskLink {
+    active: bool,
+    killed: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct AgyDiskStamp {
+    members: Option<(Option<u128>, u64)>,
+    subagents_dir: Option<Option<u128>>,
+    subagents_files: Vec<(String, Option<u128>, u64)>,
+}
+
+struct CachedAgyDisk {
+    stamp: AgyDiskStamp,
+    links: Arc<Vec<(String, AgyDiskLink)>>,
+}
+
 struct CachedAgySummaries { stamp: AgySummaryStamp, rows: Arc<Vec<AgySummaryRow>>, truncated: bool }
 
 static AGY_SUMMARY_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedAgySummaries>>> = OnceLock::new();
+static AGY_DISK_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedAgyDisk>>> = OnceLock::new();
+
+fn dir_mtime_nanos(path: &Path) -> Option<Option<u128>> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if is_symlink_or_reparse(path) || !meta.is_dir() { return None; }
+    Some(meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos()))
+}
+
+fn agy_disk_stamp(sys_dir: &Path) -> AgyDiskStamp {
+    let members_path = sys_dir.join("swarm").join("members.json");
+    let members = fs::symlink_metadata(&members_path).ok()
+        .filter(|m| !is_symlink_or_reparse(&members_path) && m.is_file())
+        .map(|m| meta_stamp(&m));
+    let sub_dir = sys_dir.join("subagents");
+    let subagents_dir = dir_mtime_nanos(&sub_dir);
+    let mut subagents_files = Vec::new();
+    if subagents_dir.is_some() {
+        for entry in fs::read_dir(&sub_dir).into_iter().flatten().flatten().take(MAX_SCAN_ENTRIES) {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") { continue; }
+            if let Ok(meta) = fs::symlink_metadata(&path) {
+                if meta.is_file() && !is_symlink_or_reparse(&path) {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let (mt, len) = meta_stamp(&meta);
+                    subagents_files.push((name, mt, len));
+                }
+            }
+        }
+        subagents_files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    }
+    AgyDiskStamp { members, subagents_dir, subagents_files }
+}
+
+fn merge_disk_link(map: &mut HashMap<String, AgyDiskLink>, child_id: String, link: AgyDiskLink) {
+    let slot = map.entry(child_id).or_insert(link);
+    if link.killed {
+        slot.killed = true;
+        slot.active = false;
+    } else if !slot.killed {
+        slot.active |= link.active;
+    }
+}
+
+fn agy_disk_children(store: &Path, parent_conv: &str) -> Arc<Vec<(String, AgyDiskLink)>> {
+    if !valid_session_id(parent_conv) { return Arc::new(Vec::new()); }
+    let sys_dir = store.join("brain").join(parent_conv).join(".system_generated");
+    let stamp = agy_disk_stamp(&sys_dir);
+    if stamp.members.is_none() && stamp.subagents_dir.is_none() {
+        return Arc::new(Vec::new());
+    }
+    let cache = AGY_DISK_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().ok().and_then(|g| g.get(&sys_dir).filter(|e| e.stamp == stamp).map(|e| Arc::clone(&e.links))) {
+        return hit;
+    }
+    let mut links: HashMap<String, AgyDiskLink> = HashMap::new();
+    if stamp.members.is_some() {
+        if let Some(members) = read_json(&sys_dir.join("swarm").join("members.json")).and_then(|v| v.get("members").and_then(Value::as_object).cloned()) {
+            for (_, v) in members {
+                if v.get("role").and_then(Value::as_str).is_some_and(|r| r.eq_ignore_ascii_case("coordinator")) { continue; }
+                let Some(cid) = v.get("conversation_id").and_then(Value::as_str).map(str::trim).filter(|s| valid_session_id(s) && *s != parent_conv) else { continue };
+                let phase = v.get("phase").and_then(Value::as_str).unwrap_or_default().trim();
+                let desired = v.get("desired_state").and_then(Value::as_str).unwrap_or_default().trim();
+                let wake_mode = v.get("wake_mode").and_then(Value::as_str).unwrap_or_default().trim();
+                let killed = v.get("killed") == Some(&Value::Bool(true))
+                    || phase.eq_ignore_ascii_case("KILLED")
+                    || desired.eq_ignore_ascii_case("KILLED")
+                    || phase.eq_ignore_ascii_case("STOPPED");
+                let parked = phase.eq_ignore_ascii_case("WAITING")
+                    || (phase.eq_ignore_ascii_case("RUNNING") && matches!(wake_mode, "mentions" | "anything"));
+                let active = !killed && !parked && phase.eq_ignore_ascii_case("RUNNING") && (wake_mode.is_empty() || wake_mode == "working");
+                merge_disk_link(&mut links, cid.to_owned(), AgyDiskLink { active, killed });
+            }
+        }
+    }
+    if stamp.subagents_dir.is_some() {
+        let sub_dir = sys_dir.join("subagents");
+        for (name, _, _) in &stamp.subagents_files {
+            let sub_path = sub_dir.join(name);
+            let Some(v) = read_json(&sub_path) else { continue };
+            let cid = v.get("conversationId").and_then(Value::as_str).map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| sub_path.file_stem().and_then(|s| s.to_str()))
+                .filter(|s| valid_session_id(s) && *s != parent_conv);
+            let Some(cid) = cid else { continue };
+            let killed = v.get("state").and_then(Value::as_str) == Some("SUBAGENT_STATE_KILLED");
+            merge_disk_link(&mut links, cid.to_owned(), AgyDiskLink { active: false, killed });
+        }
+    }
+    let mut out: Vec<(String, AgyDiskLink)> = links.into_iter().collect();
+    out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let arc = Arc::new(out);
+    if let Ok(mut g) = cache.lock() {
+        if g.len() >= MAX_DISK_CACHE_ENTRIES { g.clear(); }
+        g.insert(sys_dir, CachedAgyDisk { stamp, links: Arc::clone(&arc) });
+    }
+    arc
+}
 
 fn sqlite_change_counter(path: &Path) -> Option<u32> {
     let mut buf = [0u8; 28];
@@ -924,49 +1064,141 @@ fn load_agy_summaries(db: &Path, report: &mut DiscoverReport) -> Option<(Arc<Vec
     Some((rows, truncated))
 }
 
-/// Read-only cached map of parent conversation id -> child Antigravity conversations (from
-/// `conversation_summaries.db` and `conversation_parents`), used by `agents.rs` to surface all
-/// subagents, swarm workers, and workflow child agents.
-pub(crate) fn agy_children_for(store: &Path) -> HashMap<String, Vec<AgyChildInfo>> {
+/// Read-only cached `(children_by_parent, status_by_id)` from `conversation_summaries.db` and
+/// `conversation_parents`, used by `agents.rs` to surface subagents, swarm workers, and workflow
+/// child agents.
+pub(crate) fn agy_summary_index_for(store: &Path) -> (HashMap<String, Vec<AgyChildInfo>>, HashMap<String, AgyChildInfo>) {
     let db = store.join("conversation_summaries.db");
-    if !db.is_file() { return HashMap::new(); }
+    if !db.is_file() { return (HashMap::new(), HashMap::new()); }
     let mut ignored = DiscoverReport::default();
-    let Some((rows, _)) = load_agy_summaries(&db, &mut ignored) else { return HashMap::new() };
-    let mut out: HashMap<String, Vec<AgyChildInfo>> = HashMap::new();
+    let Some((rows, _)) = load_agy_summaries(&db, &mut ignored) else { return (HashMap::new(), HashMap::new()) };
+    let (mut by_parent, mut by_id): (HashMap<String, Vec<AgyChildInfo>>, HashMap<String, AgyChildInfo>) = (HashMap::new(), HashMap::new());
     for row in rows.iter() {
-        let Some(parent) = &row.parent else { continue };
-        out.entry(parent.clone()).or_default().push(AgyChildInfo {
+        let info = AgyChildInfo {
             id: row.id.clone(), title: row.title.clone(), busy: row.busy, waiting: row.waiting, killed: row.killed,
-        });
+        };
+        by_id.insert(row.id.clone(), info.clone());
+        if let Some(parent) = &row.parent {
+            by_parent.entry(parent.clone()).or_default().push(info);
+        }
     }
-    out
+    (by_parent, by_id)
 }
 
-fn agy_summaries_immutable(store: &Path, db: &Path, repo: &RepoMatcher, pid: u32, now: u64, report: &mut DiscoverReport) -> Vec<FoundSession> {
+/// Returns true if an Antigravity conversation has any live non-killed child/swarm worker on disk
+/// (`swarm/members.json`, `subagents/*.json`) or in `conversation_summaries.db`.
+/// Parked swarm workers (`phase == "WAITING"` or `wake_mode` in `mentions`/`anything`) count as
+/// active only when SQLite reports `!killed && (busy || waiting)`. Killed parents never revive.
+pub(crate) fn agy_has_active_work_in(stores: &[PathBuf], session: &str) -> bool {
+    if !valid_session_id(session) { return false; }
+    for store in stores {
+        let (by_parent, by_id) = agy_summary_index_for(store);
+        if by_id.get(session).is_some_and(|r| r.killed) { continue; }
+        if crate::agy_swarm::load_summary(store, session).is_some_and(|s| crate::agy_swarm::is_active(&s)) {
+            return true;
+        }
+        let mut seen = HashSet::from([session.to_owned()]);
+        let mut queue = std::collections::VecDeque::from([(session.to_owned(), 0usize)]);
+        while let Some((cur, depth)) = queue.pop_front() {
+            if depth >= MAX_AGY_TREE_DEPTH || seen.len() >= MAX_AGY_TREE_NODES { continue; }
+            let mut merged: HashMap<String, AgyDiskLink> = HashMap::new();
+            for (cid, link) in agy_disk_children(store, &cur).iter() {
+                merge_disk_link(&mut merged, cid.clone(), *link);
+            }
+            if let Some(kids) = by_parent.get(&cur) {
+                for kid in kids {
+                    if !kid.killed {
+                        merge_disk_link(&mut merged, kid.id.clone(), AgyDiskLink { active: false, killed: false });
+                    } else {
+                        merge_disk_link(&mut merged, kid.id.clone(), AgyDiskLink { active: false, killed: true });
+                    }
+                }
+            }
+            for (cid, link) in merged {
+                if cid == session { continue; }
+                let db_row = by_id.get(&cid);
+                if link.killed || db_row.is_some_and(|r| r.killed) { continue; }
+                if db_row.is_some_and(|r| r.busy || r.waiting) || link.active { return true; }
+                if seen.len() < MAX_AGY_TREE_NODES && seen.insert(cid.clone()) {
+                    queue.push_back((cid, depth + 1));
+                }
+            }
+        }
+    }
+    false
+}
+
+fn agy_summaries_immutable(
+    store: &Path, db: &Path, repo: &RepoMatcher, pid: u32, now: u64,
+    agy_workers: &HashMap<String, crate::agy_swarm::SwarmWorkerLink>, report: &mut DiscoverReport,
+) -> Vec<FoundSession> {
     let Some((rows, truncated)) = load_agy_summaries(db, report) else { return Vec::new() };
     if truncated {
         report.truncated = true;
         report.warnings.push(format!("Antigravity summaries scan truncated at {MAX_SCAN_ENTRIES} entries in {}", db.display()));
     }
-    let parent_of: HashMap<&str, &str> = rows.iter().filter_map(|r| Some((r.id.as_str(), r.parent.as_deref()?))).collect();
-    let (mut active_ancestors, mut waiting_ancestors) = (HashSet::<&str>::new(), HashSet::<&str>::new());
-    for row in rows.iter().filter(|r| !r.killed && r.parent.is_some() && (r.busy || r.waiting)) {
-        let mut seen = HashSet::from([row.id.as_str()]);
-        let mut cur = row.parent.as_deref();
+    let row_by_id: HashMap<&str, &AgySummaryRow> = rows.iter().map(|r| (r.id.as_str(), r)).collect();
+    let mut parent_of: HashMap<String, String> = rows.iter()
+        .filter_map(|r| Some((r.id.clone(), r.parent.clone()?)))
+        .collect();
+    for (worker_id, link) in agy_workers {
+        if link.store == store {
+            parent_of.entry(worker_id.clone()).or_insert_with(|| link.coordinator_id.clone());
+        }
+    }
+    let mut disk_links: HashMap<String, AgyDiskLink> = HashMap::new();
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut queue: std::collections::VecDeque<(String, usize)> = rows.iter()
+        .map(|r| { visited.insert(r.id.clone()); (r.id.clone(), 0usize) })
+        .collect();
+    while let Some((cur, depth)) = queue.pop_front() {
+        if depth >= MAX_AGY_TREE_DEPTH || visited.len() >= MAX_SCAN_ENTRIES * 2 { continue; }
+        for (cid, link) in agy_disk_children(store, &cur).iter() {
+            merge_disk_link(&mut disk_links, cid.clone(), *link);
+            // Keep parent_of edge even if parent/child is killed so workers never leak as top-level sessions.
+            parent_of.entry(cid.clone()).or_insert_with(|| cur.clone());
+            if link.killed || row_by_id.get(cid.as_str()).is_some_and(|r| r.killed) { continue; }
+            if visited.len() < MAX_SCAN_ENTRIES * 2 && visited.insert(cid.clone()) {
+                queue.push_back((cid.clone(), depth + 1));
+            }
+        }
+    }
+    let (mut active_ancestors, mut waiting_ancestors) = (HashSet::<String>::new(), HashSet::<String>::new());
+    let mut active_nodes: HashMap<String, (bool, bool)> = HashMap::new();
+    for row in rows.iter() {
+        if row.killed || disk_links.get(&row.id).is_some_and(|l| l.killed) { continue; }
+        if row.busy || row.waiting {
+            active_nodes.insert(row.id.clone(), (row.busy, row.waiting));
+        }
+    }
+    for (cid, link) in &disk_links {
+        if link.killed || !link.active || row_by_id.get(cid.as_str()).is_some_and(|r| r.killed) { continue; }
+        let entry = active_nodes.entry(cid.clone()).or_insert((false, false));
+        entry.0 = true;
+    }
+    for (cid, (busy, waiting)) in active_nodes {
+        let mut seen = HashSet::from([cid.clone()]);
+        let mut cur = parent_of.get(&cid).map(String::as_str);
         while let Some(p) = cur {
-            if !seen.insert(p) { break; }
-            if row.busy { active_ancestors.insert(p); }
-            if row.waiting { waiting_ancestors.insert(p); active_ancestors.insert(p); }
-            cur = parent_of.get(p).copied();
+            if !seen.insert(p.to_owned()) { break; }
+            if row_by_id.get(p).is_some_and(|r| r.killed) || disk_links.get(p).is_some_and(|l| l.killed) { break; }
+            if busy { active_ancestors.insert(p.to_owned()); }
+            if waiting { waiting_ancestors.insert(p.to_owned()); active_ancestors.insert(p.to_owned()); }
+            cur = parent_of.get(p).map(String::as_str);
         }
     }
     let mut out = Vec::new();
     for row in rows.iter() {
-        if row.killed || row.parent.is_some() || row.workspaces.is_empty() { continue; }
+        if row.killed || parent_of.contains_key(&row.id) || agy_workers.contains_key(&row.id) || row.workspaces.is_empty() { continue; }
         let Some(cwd) = row.workspaces.iter().find(|p| repo.matches(p)).cloned() else { continue };
         let tx = agy_transcript_file(store, &row.id);
-        let busy = row.busy || active_ancestors.contains(row.id.as_str());
-        let waiting = row.waiting || waiting_ancestors.contains(row.id.as_str())
+        let swarm_sum = crate::agy_swarm::load_summary(store, &row.id);
+        let busy = row.busy
+            || active_ancestors.contains(&row.id)
+            || swarm_sum.as_ref().is_some_and(crate::agy_swarm::is_active);
+        let waiting = row.waiting
+            || waiting_ancestors.contains(&row.id)
+            || swarm_sum.as_ref().is_some_and(|s| s.state == "needs_user")
             || (!busy && tx.as_deref().is_some_and(|t| is_recent_file(t, now, AGY_WAIT_RECENT_SECS) && agy_transcript_status(t) == Some(FoundStatus::NeedsInput)));
         if !busy && !waiting { continue; }
         let mut s = FoundSession::new(FoundProvider::Antigravity, row.id.clone(), pid, cwd, if waiting { FoundStatus::NeedsInput } else { FoundStatus::Running });
@@ -976,15 +1208,25 @@ fn agy_summaries_immutable(store: &Path, db: &Path, repo: &RepoMatcher, pid: u32
     out
 }
 
-fn agy_last_conversations_fallback(store: &Path, repo: &RepoMatcher, pid: u32, now: u64) -> Vec<FoundSession> {
+fn agy_last_conversations_fallback(
+    store: &Path, repo: &RepoMatcher, pid: u32, now: u64,
+    agy_workers: &HashMap<String, crate::agy_swarm::SwarmWorkerLink>,
+) -> Vec<FoundSession> {
     let Some(Value::Object(map)) = read_json(&store.join("cache").join("last_conversations.json")) else { return Vec::new() };
     map.into_iter().filter_map(|(folder, val)| {
         let id = val.as_str().filter(|s| valid_session_id(s))?;
+        if agy_workers.contains_key(id) { return None; }
         let cwd = PathBuf::from(&folder);
         if !repo.matches(&cwd) { return None; }
         let tx = agy_transcript_file(store, id)?;
-        if !is_recent_file(&tx, now, AGY_WAIT_RECENT_SECS) { return None; }
-        let status = agy_transcript_status(&tx).unwrap_or(FoundStatus::Review);
+        let swarm_sum = crate::agy_swarm::load_summary(store, id);
+        if swarm_sum.is_none() && !is_recent_file(&tx, now, AGY_WAIT_RECENT_SECS) { return None; }
+        let status = match &swarm_sum {
+            Some(sum) if sum.state == "needs_user" => FoundStatus::NeedsInput,
+            Some(sum) if crate::agy_swarm::is_active(sum) => FoundStatus::Running,
+            Some(_) => return None,
+            None => agy_transcript_status(&tx).unwrap_or(FoundStatus::Review),
+        };
         matches!(status, FoundStatus::Running | FoundStatus::NeedsInput).then(|| {
             let mut s = FoundSession::new(FoundProvider::Antigravity, id.to_owned(), pid, cwd, status);
             s.config_dir = Some(store.to_path_buf()); s.transcript = Some(tx); s

@@ -28,6 +28,7 @@ function execTmpRoot() {
 }
 const scratch = fs.mkdtempSync(path.join(execTmpRoot(), 'entomatica-reload-adopt-'));
 process.env.ENTOMATICA_HOME = path.join(scratch, 'home');
+process.env.ENTOMATICA_AGY_HOME = path.join(scratch, 'agy-empty');
 test.after(() => fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
 
 const binDir = path.join(scratch, 'bin');
@@ -284,6 +285,96 @@ test('matchesWorkspaceFolder and selectActiveAgyConversations filter workspace a
   ]);
   const picked = helpers.selectActiveAgyConversations(all, root, 'win32', new Set());
   assert.deepEqual(picked.map((x) => x.id).sort(), ['orphan-child', 'parent-1']);
+
+  // Known swarm workers and workspace children are suppressed even when open in an editor tab and even without parent metadata.
+  const withOpenWorker = new Map([
+    ...all,
+    ['swarm-worker-open', { running: true, waiting: false, killed: false, folders: ['c:/users/dev/repo'], title: 'Worker without DB parent' }],
+  ]);
+  const knownWorkers = helpers.collectSwarmWorkerIds(
+    new Map([[112, { members: [{ role: 'coordinator', conversation_id: 'parent-1' }, { role: 'worker', conversation_id: 'swarm-worker-open' }] }]]),
+    new Map([[112, new Map([['agent-w', { id: 'agent-w', swarm_role: 'worker', swarm_phase: 'working' }]])]]),
+    [{ id: 112, session: 'parent-1' }],
+  );
+  assert.equal(knownWorkers.has('parent-1'), false, 'coordinator must never be suppressed');
+  assert.equal(knownWorkers.has('swarm-worker-open'), true);
+  assert.equal(knownWorkers.has('agent-w'), true);
+  const pickedWithOpen = helpers.selectActiveAgyConversations(withOpenWorker, root, 'win32', new Set(['child-1', 'swarm-worker-open']), knownWorkers);
+  assert.deepEqual(pickedWithOpen.map((x) => x.id).sort(), ['orphan-child', 'parent-1']);
+});
+
+test('swarm frames cache/replay to sinks and folded_worker adopt responses are ignored cleanly', async (t) => {
+  assert.ok(helpers.ALL_SINK_TYPES.has('swarm'), 'ALL_SINK_TYPES must include swarm for replay');
+  const proj = fs.mkdtempSync(path.join(scratch, 'swarm-'));
+  const normProj = WINDOWS ? proj.replace(/\\/g, '/').toLowerCase() : proj.replace(/\\/g, '/');
+  const agyMap = new Map([
+    ['coord-1', { running: true, waiting: false, killed: false, folders: [normProj], title: 'Coordinator' }],
+    ['worker-folded', { running: true, waiting: false, killed: false, folders: [normProj], title: 'Worker reported folded' }],
+    ['worker-listed', { running: true, waiting: false, killed: false, folders: [normProj], title: 'Worker from swarm frame' }],
+  ]);
+  const h = makeHarness(t, {
+    root: proj,
+    gsData: new Map([['antigravityPanelAgreed', true]]),
+    tasks: [{ id: 10, title: 'Coordinator', provider: 'antigravity', place: 'panel', session: 'coord-1', state: 'running', group: 'running', attempt: 1 }],
+    agyConversations: agyMap,
+  });
+  const origExecFile = cp.execFile;
+  const adoptedIds = [];
+  cp.execFile = (bin, args, opts, cb) => {
+    const fn = typeof opts === 'function' ? opts : cb;
+    if (args.includes('adopt')) {
+      const sid = args[args.indexOf('--session') + 1];
+      adoptedIds.push(sid);
+      if (sid === 'worker-folded') {
+        process.nextTick(() => fn(null, JSON.stringify({ action: 'folded_worker', coordinator_session: 'coord-1', coordinator_task: 10 }), ''));
+        return;
+      }
+    }
+    return origExecFile(bin, args, opts, cb);
+  };
+  // Wait for startup feed and initial syncActiveTabs to settle before resetting state.
+  for (let i = 0; i < 60 && (!h.client.board || !h.client.trusted || h.client.syncingTabs); i += 1) {
+    await h.wait(25);
+  }
+  const posted = [];
+  h.client.sinks.add({ webview: { postMessage: (m) => posted.push(m) }, visible: () => true, watch: [], detail: [], procs: [], ready: true, held: [] });
+  const swarmDetail = {
+    title: 'Swarm alpha', state: 'active',
+    counts: { workers: 1, working: 1, waiting: 0, done: 0, killed: 0, attention: 0, total_members: 2 },
+    threads: [], members: [{ name: 'coordinator', conversation_id: 'coord-1', role: 'coordinator', phase: 'waiting' }, { name: 'w1', conversation_id: 'worker-listed', role: 'worker', phase: 'working' }],
+    posts: [], head_seq: 0, posts_total: 0,
+  };
+  // Reset to just the coordinator task after initial harness startup, then send swarm frame and verify guards.
+  h.board.tasks = h.board.tasks.filter((x) => x.id === 10);
+  h.client.board = h.board;
+  for (const [oid, o] of [...h.client.owners.entries()]) {
+    if (oid !== 10) { h.client.closeOwner?.(o); h.client.owners.delete(oid); }
+  }
+  h.client.indexBoard(h.board);
+  h.client.foldedWorkers.clear();
+  h.client.line(h.client.feed, { type: 'swarm', id: 10, swarm: swarmDetail });
+  assert.ok(posted.some((m) => m.type === 'swarm' && m.id === 10 && m.swarm.title === 'Swarm alpha'));
+  const replayed = [];
+  h.client.greet({ postMessage: (m) => replayed.push(m) });
+  assert.ok(replayed.some((m) => m.type === 'swarm' && m.id === 10 && m.swarm.title === 'Swarm alpha'), 'greet must replay cached swarm frames');
+
+  // Re-run syncActiveTabs: worker-listed is skipped before adopt; worker-folded returns folded_worker cleanly and is remembered.
+  adoptedIds.length = 0;
+  await h.client.syncActiveTabs(true);
+  assert.equal(adoptedIds.includes('worker-listed'), false, 'worker from cached swarm frame must not call adopt');
+  assert.equal(adoptedIds.includes('worker-folded'), true, 'unlisted worker calls adopt once and receives folded_worker');
+  assert.equal(h.client.foldedWorkers.has('worker-folded'), true, 'folded_worker response must be recorded');
+  assert.equal(h.board.tasks.some((x) => x.session === 'worker-folded' || x.session === 'worker-listed'), false);
+  const beforeSecond = adoptedIds.length;
+  await h.client.syncActiveTabs(true);
+  assert.equal(adoptedIds.length, beforeSecond, 'folded worker must not be re-adopted on next poll');
+
+  // detail.swarm also updates the host cache; null clears it.
+  h.client.detailing = '10';
+  h.client.line(h.client.feed, { type: 'detail', id: 10, swarm: { ...swarmDetail, title: 'Swarm beta' } });
+  assert.equal(h.client.swarms.get(10).title, 'Swarm beta');
+  h.client.line(h.client.feed, { type: 'swarm', id: 10, swarm: null });
+  assert.equal(h.client.swarms.has(10), false);
 });
 
 test('syncActiveTabs adopts untracked running Antigravity tabs and reactivates done tasks without archiving running tabs', async (t) => {
@@ -377,4 +468,114 @@ test('window reload detaches owners cleanly, keeps Antigravity tabs open, and au
   assert.ok(h2.calls.attached.some((a) => a.id === 1 && a.isAttach), 'reloaded window must automatically re-attach Antigravity panel task #1');
   assert.ok(h2.calls.terminals.some((term) => Array.isArray(term.shellArgs) && term.shellArgs.includes('attach') && term.shellArgs.includes('2')), 'reloaded window must re-open held terminal #2');
   assert.ok(h2.calls.terminals.some((term) => Array.isArray(term.shellArgs) && term.shellArgs.includes('start') && term.shellArgs.includes('3')), 'reloaded window must resume non-held terminal #3');
+});
+
+test('selectActiveAgyConversations, syncActiveTabs, and doneInPanel respect disk-only swarm links and active workers', async (t) => {
+  const root = 'C:/Users/dev/Repo';
+  const all = new Map([
+    ['coord-idle', { running: false, waiting: false, killed: false, folders: ['c:/users/dev/repo'], title: 'Coordinator' }],
+    ['sw-unlinked', { running: true, waiting: false, killed: false, folders: ['c:/users/dev/repo'], title: 'Swarm worker' }],
+  ]);
+  const disk = { extraLinks: new Map([['sw-unlinked', 'coord-idle']]), diskActive: new Set(['sw-unlinked']) };
+  const picked = helpers.selectActiveAgyConversations(all, root, 'win32', new Set(), disk);
+  assert.deepEqual(picked.map((x) => x.id), ['coord-idle'], 'disk-linked swarm worker stays nested under idle coordinator');
+
+  const agyStore = fs.mkdtempSync(path.join(scratch, 'agy-home-'));
+  const prevAgyHome = process.env.ENTOMATICA_AGY_HOME;
+  process.env.ENTOMATICA_AGY_HOME = agyStore;
+  t.after(() => {
+    if (prevAgyHome === undefined) delete process.env.ENTOMATICA_AGY_HOME;
+    else process.env.ENTOMATICA_AGY_HOME = prevAgyHome;
+  });
+
+  const membersDir = path.join(agyStore, 'brain', 'conv-coord', '.system_generated', 'swarm');
+  fs.mkdirSync(membersDir, { recursive: true });
+  fs.writeFileSync(path.join(membersDir, 'members.json'), JSON.stringify({
+    members: {
+      coordinator: { conversation_id: 'conv-coord', role: 'coordinator', phase: 'RUNNING', wake_mode: 'mentions', killed: false },
+      worker: { conversation_id: 'conv-worker', role: 'worker', phase: 'RUNNING', wake_mode: 'working', killed: false },
+    },
+  }));
+
+  const proj = fs.mkdtempSync(path.join(scratch, 'sync-swarm-'));
+  const normProj = WINDOWS ? proj.replace(/\\/g, '/').toLowerCase() : proj.replace(/\\/g, '/');
+  const agyMap = new Map([
+    ['conv-coord', { running: false, waiting: false, killed: false, folders: [normProj], title: 'Swarm coordinator' }],
+    ['conv-worker', { running: true, waiting: false, killed: false, folders: [normProj], title: 'Swarm worker' }],
+  ]);
+  const h = makeHarness(t, {
+    root: proj,
+    gsData: new Map([['antigravityPanelAgreed', true]]),
+    tasks: [{ id: 50, title: 'Swarm coordinator', provider: 'antigravity', place: 'panel', session: 'conv-coord', state: 'review', group: 'review', attempt: 1 }],
+    agyConversations: agyMap,
+  });
+  await h.wait(120);
+
+  assert.equal(h.calls.adopted.length, 0, 'disk-linked swarm worker must not be adopted as a duplicate top-level task');
+  const attached = h.calls.attached.find((a) => a.id === 50 && a.isAttach);
+  assert.ok(attached, 'idle coordinator with active disk swarm worker must re-attach');
+  assert.ok(attached.child.asked.some((m) => m.state === 'running'), 're-attached coordinator starts running, not idle');
+
+  h.client.doneInPanel(
+    { tasks: [{ id: 50, state: 'review', provider: 'antigravity', place: 'panel', session: 'conv-coord' }] },
+    { tasks: [{ id: 50, state: 'done', provider: 'antigravity', place: 'panel', session: 'conv-coord' }] },
+  );
+  await h.wait(40);
+  assert.deepEqual(h.calls.archived, [], 'must not archive coordinator while disk swarm worker is active');
+});
+
+test('syncActiveTabs suppresses disk-killed workers from top-level adopt and scans parents when agyMap is unavailable', async (t) => {
+  const agyStore = fs.mkdtempSync(path.join(scratch, 'agy-killed-'));
+  const prevAgyHome = process.env.ENTOMATICA_AGY_HOME;
+  process.env.ENTOMATICA_AGY_HOME = agyStore;
+  t.after(() => {
+    if (prevAgyHome === undefined) delete process.env.ENTOMATICA_AGY_HOME;
+    else process.env.ENTOMATICA_AGY_HOME = prevAgyHome;
+  });
+
+  const membersDir = path.join(agyStore, 'brain', 'conv-parent-x', '.system_generated', 'swarm');
+  fs.mkdirSync(membersDir, { recursive: true });
+  fs.writeFileSync(path.join(membersDir, 'members.json'), JSON.stringify({
+    members: {
+      coordinator: { conversation_id: 'conv-parent-x', role: 'coordinator', phase: 'RUNNING', wake_mode: 'mentions', killed: false },
+      dead: { conversation_id: 'conv-dead-worker', role: 'worker', phase: 'KILLED', killed: true },
+      live: { conversation_id: 'conv-disc-worker', role: 'worker', phase: 'RUNNING', wake_mode: 'working', killed: false },
+    },
+  }));
+
+  const proj = fs.mkdtempSync(path.join(scratch, 'sync-killed-'));
+  const normProj = WINDOWS ? proj.replace(/\\/g, '/').toLowerCase() : proj.replace(/\\/g, '/');
+  const h = makeHarness(t, {
+    root: proj,
+    gsData: new Map([['antigravityPanelAgreed', true]]),
+    tasks: [{ id: 60, title: 'Coord', provider: 'antigravity', place: 'panel', session: 'conv-parent-x', state: 'review', group: 'review', attempt: 1 }],
+    discoverSessions: [
+      { provider: 'antigravity', session_id: 'conv-dead-worker', status: 'running', title: 'Dead worker' },
+      { provider: 'antigravity', session_id: 'conv-disc-worker', status: 'running', title: 'Disk worker' },
+    ],
+  });
+  h.client.agyPanel.conversations = async () => { throw new Error('server unavailable'); };
+  await h.wait(120);
+  assert.equal(h.calls.adopted.length, 0, 'full brain scan when agyMap is unavailable must find parent members.json and skip adopting both dead and live workers');
+
+  const deadOnlyDir = path.join(agyStore, 'brain', 'conv-parent-deadonly', '.system_generated', 'swarm');
+  fs.mkdirSync(deadOnlyDir, { recursive: true });
+  fs.writeFileSync(path.join(deadOnlyDir, 'members.json'), JSON.stringify({
+    members: {
+      coordinator: { conversation_id: 'conv-parent-deadonly', role: 'coordinator', phase: 'RUNNING', wake_mode: 'mentions', killed: false },
+      dead: { conversation_id: 'conv-dead-only', role: 'worker', phase: 'KILLED', killed: true },
+    },
+  }));
+  const h2 = makeHarness(t, {
+    root: proj,
+    gsData: new Map([['antigravityPanelAgreed', true]]),
+    tasks: [{ id: 61, title: 'Coord 2', provider: 'antigravity', place: 'panel', session: 'conv-parent-deadonly', state: 'review', group: 'review', attempt: 1 }],
+    agyConversations: new Map([
+      ['conv-parent-deadonly', { running: false, waiting: false, killed: false, folders: [normProj], title: 'Coord 2' }],
+      ['conv-dead-only', { running: true, waiting: false, killed: false, folders: [normProj], title: 'Dead only' }],
+    ]),
+  });
+  await h2.wait(120);
+  assert.equal(h2.calls.adopted.length, 0, 'disk-killed worker with transient RPC running=true must not adopt top-level');
+  assert.equal(h2.calls.attached.filter((a) => a.id === 61).length, 0, 'disk-killed worker with transient RPC running=true must not wake/attach coordinator');
 });

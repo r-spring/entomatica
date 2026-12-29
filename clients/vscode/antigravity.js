@@ -57,7 +57,17 @@ const summaryRunning = (s) => s.killed !== true && (
   || (typeof s.backgroundTaskCount === 'number' && s.backgroundTaskCount > 0) || summaryWaiting(s)
 );
 
-function buildParentMap(summaries) {
+function addExtraLinks(parents, extraLinks) {
+  if (!extraLinks) return;
+  const entries = extraLinks instanceof Map ? extraLinks.entries() : isObj(extraLinks) ? Object.entries(extraLinks) : [];
+  for (const [child, parent] of entries) {
+    if (typeof child === 'string' && typeof parent === 'string' && child && parent && child !== parent && !parents.has(child)) {
+      parents.set(child, parent);
+    }
+  }
+}
+
+function buildParentMap(summaries, extraLinks) {
   const parents = new Map(), roots = new Map();
   for (const [id, s] of Object.entries(summaries)) {
     const m = isObj(s) && isObj(s.trajectoryMetadata) ? s.trajectoryMetadata : null;
@@ -65,6 +75,7 @@ function buildParentMap(summaries) {
     if (typeof m.parentConversationId === 'string' && m.parentConversationId && m.parentConversationId !== id) parents.set(id, m.parentConversationId);
     if (typeof m.rootConversationId === 'string' && m.rootConversationId && m.rootConversationId !== id) roots.set(id, m.rootConversationId);
   }
+  addExtraLinks(parents, extraLinks);
   return { parents, roots };
 }
 
@@ -76,11 +87,12 @@ function walkAncestors(id, parents, roots, visit) {
   return false;
 }
 
-function conversationsFrom(answer, platform = process.platform) {
+function conversationsFrom(answer, platform = process.platform, extraLinks, killedIds) {
   const out = new Map(), all = isObj(answer) && isObj(answer.trajectorySummaries) ? answer.trajectorySummaries : null;
   if (!all) return out;
   const time = (v) => { const t = typeof v === 'string' ? Date.parse(v) : NaN; return Number.isFinite(t) ? t : undefined; };
-  const { parents, roots } = buildParentMap(all), activeChildren = [], waitingChildren = [];
+  const isKilledId = (id, killed) => Boolean(killed || (killedIds instanceof Set && killedIds.has(id)));
+  const { parents, roots } = buildParentMap(all, extraLinks), activeChildren = [], waitingChildren = [];
   for (const [id, s] of Object.entries(all)) {
     if (!isObj(s)) continue;
     const meta = isObj(s.trajectoryMetadata) ? s.trajectoryMetadata : {};
@@ -88,7 +100,7 @@ function conversationsFrom(answer, platform = process.platform) {
     const term = typeof s.latestExecutorTerminationReason === 'string' ? s.latestExecutorTerminationReason : '';
     const cancelled = term.endsWith('_USER_CANCELED'), failed = term.endsWith('_ERROR');
     const waiting = summaryWaiting(s), running = summaryRunning(s), parent = parents.get(id), root = roots.get(id);
-    if (!cancelled && !failed && (parent || root)) { if (running) activeChildren.push(id); if (waiting) waitingChildren.push(id); }
+    if (!isKilledId(id, s.killed === true) && !cancelled && !failed && (parent || root)) { if (running) activeChildren.push(id); if (waiting) waitingChildren.push(id); }
     const title = [s.annotations?.title, s.summary].map((v) => (typeof v === 'string' ? v.replace(/\s+/g, ' ').trim() : '')).find(Boolean);
     out.set(id, {
       running, waiting, killed: s.killed === true, cancelled, failed,
@@ -98,7 +110,40 @@ function conversationsFrom(answer, platform = process.platform) {
       ...(parent ? { parent } : {}), ...(root ? { root } : {}), ...(title ? { title } : {}),
     });
   }
-  const prop = (ids, fn) => { for (const cid of ids) walkAncestors(cid, parents, roots, (aid) => { const e = out.get(aid); if (e) fn(e); return false; }); };
+  const prop = (ids, fn) => { for (const cid of ids) walkAncestors(cid, parents, roots, (aid) => { const e = out.get(aid); if (e && !isKilledId(aid, e.killed)) fn(e); return false; }); };
+  prop(activeChildren, (e) => { e.running = true; });
+  prop(waitingChildren, (e) => { e.waiting = true; e.running = true; });
+  return out;
+}
+
+function propagateParentLinks(convs, extraLinks, killedIds) {
+  if (!(convs instanceof Map) || (!extraLinks && !(killedIds instanceof Set && killedIds.size))) return convs;
+  const isKilledId = (id, c) => Boolean(c?.killed || (killedIds instanceof Set && killedIds.has(id)));
+  const parents = new Map(), roots = new Map();
+  for (const [id, c] of convs.entries()) {
+    if (!c) continue;
+    if (typeof c.parent === 'string' && c.parent && c.parent !== id) parents.set(id, c.parent);
+    if (typeof c.root === 'string' && c.root && c.root !== id) roots.set(id, c.root);
+  }
+  addExtraLinks(parents, extraLinks);
+  const out = new Map(convs);
+  const clone = (id) => {
+    const cur = out.get(id);
+    if (!cur) return undefined;
+    if (cur === convs.get(id)) { const copy = { ...cur }; out.set(id, copy); return copy; }
+    return cur;
+  };
+  const activeChildren = [], waitingChildren = [];
+  for (const [id, c] of convs.entries()) {
+    if (!c) continue;
+    const parent = parents.get(id), root = roots.get(id);
+    if (parent && !c.parent) clone(id).parent = parent;
+    if (!isKilledId(id, c) && !c.cancelled && !c.failed && (parent || root)) {
+      if (c.running) activeChildren.push(id);
+      if (c.waiting) waitingChildren.push(id);
+    }
+  }
+  const prop = (ids, fn) => { for (const cid of ids) walkAncestors(cid, parents, roots, (aid) => { const e = out.get(aid); if (e && !isKilledId(aid, e)) fn(clone(aid)); return false; }); };
   prop(activeChildren, (e) => { e.running = true; });
   prop(waitingChildren, (e) => { e.waiting = true; e.running = true; });
   return out;
@@ -356,7 +401,7 @@ function create(host) {
     try { return JSON.parse(r.body || '{}'); } catch { throw new Error(`Antigravity's server answered ${method} with text that is not JSON.`); }
   };
 
-  const list = async (passive = false) => conversationsFrom(await call('GetAllCascadeTrajectories', {}, false, passive), platform);
+  const list = async (passive = false, extraLinks) => conversationsFrom(await call('GetAllCascadeTrajectories', {}, false, passive), platform, extraLinks);
   let pendingConfigs = null, configCache = null, projectCacheApi = '';
   const projectCache = new Map();
   const configs = async () => {
@@ -472,7 +517,7 @@ function create(host) {
       if (stops.get(conversation) !== before) throw new Error('The conversation was stopped before its message was sent.');
       await call('SendUserCascadeMessage', { cascadeId: conversation, items: [{ text }], cascadeConfig: { plannerConfig: { planModel: chosen.plan, ...(chosen.execution ? { planExecuteConfig: { executionModel: chosen.execution } } : {}) } } });
     },
-    async stop(conversation) {
+    async stop(conversation, extraLinks) {
       const nextStop = (stops.get(conversation) || 0) + 1;
       stops.delete(conversation);
       stops.set(conversation, nextStop);
@@ -480,7 +525,7 @@ function create(host) {
       try {
         const summaries = (await call('GetAllCascadeTrajectories', {}))?.trajectorySummaries;
         if (isObj(summaries)) {
-          const { parents, roots } = buildParentMap(summaries);
+          const { parents, roots } = buildParentMap(summaries, extraLinks);
           const descendants = [];
           for (const [id, s] of Object.entries(summaries)) {
             if (id !== conversation && isObj(s) && summaryRunning(s) && walkAncestors(id, parents, roots, (aid) => aid === conversation)) {
@@ -494,7 +539,7 @@ function create(host) {
       } catch {}
       await call('CancelCascadeInvocation', { cascadeId: conversation });
     },
-    conversations: (passive = true) => list(passive),
+    conversations: (passive = true, extraLinks) => list(passive, extraLinks),
     archive: async (conversation) => { if (isInstalled()) await call('UpdateConversationAnnotations', { cascadeId: conversation, annotations: { archived: true }, mergeAnnotations: true }); },
     async tab(conversation, { folder, dark = true } = {}) {
       if (!conversation) throw new Error('The Antigravity panel needs a conversation to show.');
@@ -518,5 +563,5 @@ function create(host) {
 
 module.exports = {
   EXTENSION, VIEW_TYPE, STORAGE_KEY, NOT_INSTALLED, NO_SERVER, NO_TOKEN,
-  create, conversationsFrom, normalFolder, tabUrl, tabHtml, savedState, bridge, handleStorage, isOrchestrator,
+  create, buildParentMap, conversationsFrom, propagateParentLinks, normalFolder, tabUrl, tabHtml, savedState, bridge, handleStorage, isOrchestrator,
 };
