@@ -167,7 +167,7 @@ pub(crate) fn windows_cmdline(pid: u32) -> Option<String> {
         let base = buf.as_ptr() as usize;
         let ptr = us.buffer as usize;
         let byte_len = usize::from(us.length);
-        if ptr < base || ptr % align_of::<u16>() != 0 || ptr.checked_sub(base)?.checked_add(byte_len)? > byte_cap { return None; }
+        if ptr < base || !ptr.is_multiple_of(align_of::<u16>()) || ptr.checked_sub(base)?.checked_add(byte_len)? > byte_cap { return None; }
         let words = std::slice::from_raw_parts(us.buffer, byte_len / 2);
         Some(String::from_utf16_lossy(words))
     }

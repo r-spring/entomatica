@@ -48,7 +48,7 @@ fn cmdline_from_handle(h: HANDLE) -> Option<String> {
         let base = buf.as_ptr() as usize;
         let ptr = us.buffer as usize;
         let byte_len = usize::from(us.length);
-        if ptr < base || ptr % align_of::<u16>() != 0 || ptr.checked_sub(base)?.checked_add(byte_len)? > byte_cap { return None; }
+        if ptr < base || !ptr.is_multiple_of(align_of::<u16>()) || ptr.checked_sub(base)?.checked_add(byte_len)? > byte_cap { return None; }
         let words = std::slice::from_raw_parts(us.buffer, byte_len / 2);
         Some(String::from_utf16_lossy(words))
     }
@@ -208,7 +208,7 @@ pub(super) fn run(mut r: Recorder, ear: Ear) {
         }
         if compared.elapsed() >= COMPARE { compared = Instant::now(); r.sweep(); }
         // A panel's jobs end with their commands. One with nothing in it is let go.
-        if jobs.len() > 1 { jobs.retain(|j| active(j)); }
+        if jobs.len() > 1 { jobs.retain(active); }
     }
 }
 

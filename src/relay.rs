@@ -540,7 +540,10 @@ fn serve_endpoint<D: RelayDriver>(driver: &Arc<D>, to: &ToServer, ext: &ToExtens
         (socket.to_string_lossy().into_owned(), l, socket)
     };
     let bytes = serde_json::to_vec(&RelayAnnouncement { relay: std::process::id(), server: Some(server_pid), window, name, token: token.clone() })?;
-    if let Err(err) = crate::util::fsx::atomic_write_private(&file, &bytes) { #[cfg(unix)] let _ = fs::remove_file(&socket); return Err(err); }
+    #[cfg(unix)]
+    crate::util::fsx::atomic_write_private(&file, &bytes).inspect_err(|_| { let _ = fs::remove_file(&socket); })?;
+    #[cfg(not(unix))]
+    crate::util::fsx::atomic_write_private(&file, &bytes)?;
     let (drv, to, ext, kept) = (Arc::clone(driver), Arc::clone(to), Arc::clone(ext), token.clone());
     thread::spawn(move || {
         let active = Arc::new(AtomicUsize::new(0));

@@ -105,17 +105,26 @@ mod tests {
 
     #[test]
     fn home_dir_prefers_home_on_unix() {
+        let base = std::env::temp_dir();
+        let unix_home = base.join("unix-home");
+        let win_home = base.join("win-home");
         let got = home_dir_from(
-            Some(OsString::from("/tmp/unix-home")),
-            Some(OsString::from("/tmp/win-home")),
+            Some(OsString::from(&unix_home)),
+            Some(OsString::from(&win_home)),
             false,
         );
-        assert_eq!(got, Some(PathBuf::from("/tmp/unix-home")));
+        assert_eq!(got, Some(unix_home.clone()));
         let fallback = home_dir_from(
             Some(OsString::from("relative")),
-            Some(OsString::from("/tmp/win-home")),
+            Some(OsString::from(&win_home)),
             false,
         );
-        assert_eq!(fallback, Some(PathBuf::from("/tmp/win-home")));
+        assert_eq!(fallback, Some(win_home.clone()));
+        let win = home_dir_from(
+            Some(OsString::from(&unix_home)),
+            Some(OsString::from(&win_home)),
+            true,
+        );
+        assert_eq!(win, Some(win_home));
     }
 }

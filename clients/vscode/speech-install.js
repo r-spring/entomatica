@@ -57,7 +57,7 @@ async function readSystem({ platform = process.platform, arch = process.arch, en
     const winSmi = path.join(env.SystemRoot || env.SYSTEMROOT || 'C:\\Windows', 'System32', 'nvidia-smi.exe');
     if (exists(winSmi)) smi = winSmi;
   } else if (platform === 'linux') {
-    for (const dir of String(env.PATH || '/usr/bin:/bin').split(path.delimiter).filter(Boolean)) {
+    for (const dir of String(env.PATH || '/usr/bin:/bin').split(':').filter(Boolean)) {
       const cand = path.join(dir, 'nvidia-smi');
       if (exists(cand)) { smi = cand; break; }
     }
