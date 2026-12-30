@@ -1,7 +1,7 @@
 name: Add-on system v2
 on:
   push:
-    branches: ['entomatica/**']
+    branches: ['main', 'entomatica/**']
     paths: ['src/addons/**', 'src/addons.rs', 'tests/addons/**', '.github/workflows/addons.yml']
   pull_request:
     paths: ['src/addons/**', 'src/addons.rs', 'tests/addons/**', '.github/workflows/addons.yml']
@@ -24,7 +24,7 @@ jobs:
         with:
           persist-credentials: false
       - run: 'cargo test --locked --lib addons::'
-      - run: cargo clippy --locked --all-targets
+      - run: cargo clippy --workspace --locked --all-targets -- -D warnings
   proofs:
     runs-on: ubuntu-latest
     timeout-minutes: 25

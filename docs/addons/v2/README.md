@@ -1,6 +1,6 @@
 # Entomatica Native Add-on System v2
 
-Status: specification for review (no runtime code changes yet).
+Status: implemented and shipped (Entomatica v0.34+).
 Authority: `docs/addons/v2/` defines the replacement architecture for `docs/addons/` (protocol 1). Wire schemas live in [schemas.md](schemas.md); the code rewrite and phased delivery blueprint live in [migration.md](migration.md).
 
 Entomatica v2 treats first-party and user-trusted extensions—starting with **Ento-zon** (measurement validation, model selection, and plan optimization) and **Spatial Monitor** (real-time 3D activity and process monitor)—as **native companions** built specifically around Entomatica's Rust engine, while still keeping strict capability consent, zero idle overhead, and full user control.

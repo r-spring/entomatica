@@ -25,6 +25,15 @@ function buildHook(mode) {
     '  exit 1',
     'fi',
     'if ! command -v node >/dev/null 2>&1; then',
+    '  for dir in "$HOME/.volta/bin" "$HOME/.fnm/aliases/default/bin" "$HOME/.local/share/fnm/aliases/default/bin" /usr/local/bin /opt/homebrew/bin; do',
+    '    if [ -x "$dir/node" ]; then PATH="$dir:$PATH"; export PATH; break; fi',
+    '  done',
+    'fi',
+    'if ! command -v node >/dev/null 2>&1 && [ -d "$HOME/.nvm/versions/node" ]; then',
+    '  nvm_node="$(ls -1d "$HOME/.nvm/versions/node"/*/bin 2>/dev/null | sort -V | tail -n 1 || true)"',
+    '  if [ -n "$nvm_node" ] && [ -x "$nvm_node/node" ]; then PATH="$nvm_node:$PATH"; export PATH; fi',
+    'fi',
+    'if ! command -v node >/dev/null 2>&1; then',
     '  echo "privacy-check: node not found on PATH" >&2',
     '  exit 1',
     'fi',
@@ -83,7 +92,14 @@ function main() {
     // No core.hooksPath configured; Git runs hooksDir directly.
   }
   if (hooksPath) {
-    const resolvedHooksPath = path.resolve(process.cwd(), hooksPath);
+    const os = require('node:os');
+    const expanded = hooksPath === '~'
+      ? os.homedir()
+      : hooksPath.startsWith('~/')
+        ? path.join(os.homedir(), hooksPath.slice(2))
+        : hooksPath;
+    const repoRoot = git(['rev-parse', '--show-toplevel']);
+    const resolvedHooksPath = path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(repoRoot, expanded);
     const sameDir = process.platform === 'win32'
       ? resolvedHooksPath.toLowerCase() === hooksDir.toLowerCase()
       : resolvedHooksPath === hooksDir;

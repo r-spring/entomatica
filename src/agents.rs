@@ -975,8 +975,31 @@ fn record(db: &Board, id: u32) -> Option<(ProviderKind, PathBuf)> {
     Some((kind, path))
 }
 
+/// Shared transcript locator across all providers (Claude, Codex, Grok, Antigravity), used when
+/// `transcript.path` has not been written by CLI hooks (e.g. Antigravity, Codex Panel, Grok Panel).
+pub(crate) fn locate_transcript(db: &Board, id: u32) -> Option<(ProviderKind, PathBuf)> {
+    if let Some((kind, path)) = record(db, id) {
+        if path.is_file() {
+            return Some((kind, path));
+        }
+        if kind == ProviderKind::Grok {
+            if let Some(dir) = path.parent() {
+                for name in ["events.jsonl", "updates.jsonl", "usage.json"] {
+                    let candidate = dir.join(name);
+                    if candidate.is_file() {
+                        return Some((kind, candidate));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+type KeptSource = (String, u32, i64, Option<(ProviderKind, PathBuf)>);
+
 #[derive(Default)]
-pub struct Sources { kept: HashMap<u32, (String, u32, i64, Option<(ProviderKind, PathBuf)>)>, last: Vec<Source> }
+pub struct Sources { kept: HashMap<u32, KeptSource>, last: Vec<Source> }
 
 impl Sources {
     pub fn changed(&mut self, db: &Board, board: &Snapshot) -> Option<Vec<Source>> {
@@ -1104,7 +1127,10 @@ pub fn watch() -> (Sender<Ask>, Receiver<(&'static str, Value)>) {
 }
 
 fn read(asked: &Receiver<Ask>, tell: &Sender<(&'static str, Value)>) {
-    let (mut trees, mut rollouts, mut open, mut wanted): (Vec<Tree>, Rollouts, Vec<Open>, Vec<(u32, String)>) = Default::default();
+    let mut trees: Vec<Tree> = Vec::new();
+    let mut rollouts: Rollouts = Default::default();
+    let mut open: Vec<Open> = Vec::new();
+    let mut wanted: Vec<(u32, String)> = Vec::new();
     let (mut again, mut next) = (false, Instant::now());
     let mut ran: HashMap<(u32, String), Value> = HashMap::new();
     loop {

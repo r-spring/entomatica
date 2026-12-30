@@ -20,6 +20,7 @@ const PROGRAMS = {
   'win-nvidia': { name: 'Speech programs for NVIDIA cards', platform: 'win32', arch: 'x64', gpu: true, inner: 'Release', unpacked: 1268 * MB, url: RELEASE + 'whisper-bin-win-cuda-12.4.0-x64.zip', size: 735571214, sha256: '34f872ce724ca1ff0a4afca481853e5ee74250f8cb22153e499f953562846039' },
   'win-processor': { name: 'Speech programs', platform: 'win32', arch: 'x64', gpu: false, inner: 'Release', unpacked: 30 * MB, url: RELEASE + 'whisper-bin-x64.zip', size: 9168428, sha256: 'ecca07b277d943e9b9f4712856a144b857271a6b333104e511e1988e80db582b' },
   'linux-processor': { name: 'Speech programs', platform: 'linux', arch: 'x64', gpu: false, inner: 'whisper-bin-ubuntu-x64', unpacked: 40 * MB, url: RELEASE + 'whisper-bin-ubuntu-x64.tar.gz', size: 10413708, sha256: 'a6199027fe5b4239c84171d2bca4c0ff44ec86a515494d5a39b237b212d429bd' },
+  'linux-processor-arm64': { name: 'Speech programs', platform: 'linux', arch: 'arm64', gpu: false, inner: 'whisper-bin-ubuntu-arm64', unpacked: 20 * MB, url: RELEASE + 'whisper-bin-ubuntu-arm64.tar.gz', size: 4623550, sha256: 'da2e86ac058e1db0281167355428665b82c0d92e4506d186a3894bec55ceefef' },
 };
 const MODELS = {
   'parakeet-large': { name: 'Parakeet model', provider: 'parakeet', url: PARAKEET + 'ggml-parakeet-tdt-0.6b-v3-q8_0.bin', size: 668757119, sha256: '4d64e9e96c2792186d072fde0034df0ad670cf680a2f53069052ead827fd600e' },
@@ -39,6 +40,11 @@ const readObjAsync = async (file) => {
   } catch { return {}; }
 };
 const sizeOfAsync = (file) => fs.promises.stat(file).then((s) => (s.isFile() ? s.size : -1), () => -1);
+const isExecBinAsync = async (file, plat) => {
+  if ((await sizeOfAsync(file)) <= 0) return false;
+  if (plat === 'win32' || process.platform === 'win32') return true;
+  return fs.promises.access(file, fs.constants.X_OK).then(() => true, () => false);
+};
 const existsAsync = (file) => fs.promises.access(file).then(() => true, () => false);
 const runProgram = (file, args, { signal, timeout = 0, env } = {}) => new Promise((res, rej) => {
   cp.execFile(file, args, { windowsHide: true, encoding: 'utf8', signal, timeout, maxBuffer: MB, ...(env ? { env } : {}) }, (e, out) => (e ? rej(e) : res(String(out || ''))));
@@ -46,20 +52,33 @@ const runProgram = (file, args, { signal, timeout = 0, env } = {}) => new Promis
 
 async function readSystem({ platform = process.platform, arch = process.arch, env = process.env, memory = os.totalmem(), threads = os.cpus().length, run = runProgram, exists = fs.existsSync } = {}) {
   const system = { platform, arch, memory, threads, gpu: null, gpuNote: '' };
-  if (platform !== 'win32') return system;
-  const smi = path.join(env.SystemRoot || env.SYSTEMROOT || 'C:\\Windows', 'System32', 'nvidia-smi.exe');
-  if (!exists(smi)) return system;
+  let smi;
+  if (platform === 'win32') {
+    const winSmi = path.join(env.SystemRoot || env.SYSTEMROOT || 'C:\\Windows', 'System32', 'nvidia-smi.exe');
+    if (exists(winSmi)) smi = winSmi;
+  } else if (platform === 'linux') {
+    for (const dir of String(env.PATH || '/usr/bin:/bin').split(':').filter(Boolean)) {
+      const cand = path.join(dir, 'nvidia-smi');
+      if (exists(cand)) { smi = cand; break; }
+    }
+  }
+  if (!smi) return system;
   try {
-    const cards = (await run(smi, ['--query-gpu=name,memory.total,driver_version', '--format=csv,noheader,nounits'], { timeout: 8000 }))
+    const out = await run(smi, ['--query-gpu=name,memory.total,driver_version', '--format=csv,noheader,nounits'], { timeout: 8000 });
+    const cards = out
       .split(/\r?\n/).map((l) => l.split(',').map((p) => p.trim())).filter((p) => p.length === 3 && Number(p[1]) > 0)
       .map(([name, mib, driver]) => ({ name, memory: Number(mib) * MB, driver: parseInt(driver, 10) || 0 })).sort((a, b) => b.memory - a.memory);
-    if (cards.length) system.gpu = cards[0];
-    else system.gpuNote = 'An NVIDIA driver is here, but it named no card.';
+    if (cards.length) {
+      system.gpu = cards[0];
+      if (platform === 'linux' && !Object.values(PROGRAMS).some((p) => p.platform === platform && p.arch === arch && p.gpu)) {
+        system.gpuNote = 'Official Linux downloads run on the processor only; to use this NVIDIA card, build whisper.cpp/parakeet-cli locally and choose "My own model or program".';
+      }
+    } else system.gpuNote = 'An NVIDIA driver is here, but it named no card.';
   } catch { system.gpuNote = 'An NVIDIA driver is here, but it did not answer, so its card is not counted.'; }
   return system;
 }
 
-const describeSystem = (s) => [s.gpu ? `${s.gpu.name} (${gigabytes(s.gpu.memory)})` : s.platform === 'win32' ? 'no NVIDIA card found' : '', `${s.threads} processor threads`, `${gigabytes(s.memory)} memory`].filter(Boolean).join(', ');
+const describeSystem = (s) => [s.gpu ? `${s.gpu.name} (${gigabytes(s.gpu.memory)})` : s.platform === 'win32' || s.platform === 'linux' ? 'no NVIDIA card found' : '', `${s.threads} processor threads`, `${gigabytes(s.memory)} memory`].filter(Boolean).join(', ');
 
 async function freeSpace(folder) {
   if (typeof folder !== 'string' || !folder || isUncPath(folder)) return undefined;
@@ -110,8 +129,11 @@ async function installedIn(folder) {
   const progList = listed('programs'), modelList = listed('models');
   const [programs, models] = await Promise.all([
     Promise.all(Object.keys(PROGRAMS).filter((id) => progList.includes(`${id}-${TAG}`)).map(async (id) => {
-      const [a, b] = await Promise.all([sizeOfAsync(programFile(folder, id, 'parakeet')), sizeOfAsync(programFile(folder, id, 'local'))]);
-      return a > 0 && b > 0 ? id : null;
+      const [a, b] = await Promise.all([
+        isExecBinAsync(programFile(folder, id, 'parakeet'), PROGRAMS[id].platform),
+        isExecBinAsync(programFile(folder, id, 'local'), PROGRAMS[id].platform),
+      ]);
+      return a && b ? id : null;
     })),
     Promise.all(Object.keys(MODELS).filter((id) => modelList.includes(fileOf(MODELS[id]))).map(async (id) => (
       (await sizeOfAsync(modelFile(folder, id))) === MODELS[id].size ? id : null
@@ -212,10 +234,14 @@ async function unpack(id, archive, folder, { signal, run, env = process.env }) {
   const tar = resolveTar(platform, env);
   try {
     await fs.promises.mkdir(next, { recursive: true });
-    await run(tar, ['-xf', archive, '-C', next], { signal, env: speechEnv(tar, env, platform) });
+    const tarFlag = /\.(?:tar\.gz|tgz)$/i.test(archive) ? '-xzf' : '-xf';
+    await run(tar, [tarFlag, archive, '-C', next], { signal, env: speechEnv(null, env, platform) });
     for (const provider of ['parakeet', 'local']) {
       const inside = path.join(next, path.relative(to, programFile(folder, id, provider)));
       if ((await sizeOfAsync(inside)) <= 0) throw new Error(`${path.basename(inside)} is not in ${path.basename(archive)}`);
+      if (platform !== 'win32') {
+        try { await fs.promises.chmod(inside, 0o755); } catch { /* ignore */ }
+      }
     }
     await fs.promises.rm(to, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
     await moveFolder(next, to);
@@ -266,4 +292,4 @@ function settingsFor(setup, folder, { ownModel, system } = {}) {
   return { provider, parakeetPath: program, parakeetModelPath: model, parakeetUseGpu: gpu, parakeetThreads: gpu ? 4 : Math.max(1, Math.min(8, Math.floor(threads / 2))) };
 }
 
-module.exports = { TAG, PROGRAMS, MODELS, readSystem, describeSystem, freeSpace, setupsFor, defaultFolder, knownFolder, folderIn, installedIn, needs, download, install, settingsFor };
+module.exports = { TAG, PROGRAMS, MODELS, readSystem, describeSystem, freeSpace, setupsFor, defaultFolder, knownFolder, folderIn, installedIn, needs, download, install, settingsFor, resolveTar };

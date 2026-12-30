@@ -48,7 +48,7 @@ fn cmdline_from_handle(h: HANDLE) -> Option<String> {
         let base = buf.as_ptr() as usize;
         let ptr = us.buffer as usize;
         let byte_len = usize::from(us.length);
-        if ptr < base || ptr % align_of::<u16>() != 0 || ptr.checked_sub(base)?.checked_add(byte_len)? > byte_cap { return None; }
+        if ptr < base || !ptr.is_multiple_of(align_of::<u16>()) || ptr.checked_sub(base)?.checked_add(byte_len)? > byte_cap { return None; }
         let words = std::slice::from_raw_parts(us.buffer, byte_len / 2);
         Some(String::from_utf16_lossy(words))
     }
@@ -159,7 +159,7 @@ fn below(roots: &[u32]) -> Vec<(u32, u32)> {
     out
 }
 
-pub(super) fn run(mut r: Recorder, ear: Ear) {
+pub(super) fn run(mut r: Recorder, ear: Ear, ready: mpsc::SyncSender<()>) {
     let mut jobs: Vec<Owned> = Vec::new();
     // What a panel's conversation asked for and has not been found yet: when it was, and how often it was looked for.
     let mut wanted: Vec<(String, Instant, usize)> = Vec::new();
@@ -167,7 +167,19 @@ pub(super) fn run(mut r: Recorder, ear: Ear) {
     r.begin(root, None, r.shared);
     if !r.shared { jobs.extend(follow(&ear.port, root)); }
     // What had started before the job was there.
-    for (pid, parent) in below(&[root]) { let shared = r.shared; r.begin(pid, Some(parent), shared); }
+    let mut pre = Vec::new();
+    for (pid, parent) in below(&[root]) {
+        let shared = r.shared;
+        if !shared {
+            jobs.extend(follow(&ear.port, pid));
+            pre.push(pid);
+        }
+        r.begin(pid, Some(parent), shared);
+    }
+    if !pre.is_empty() {
+        for (pid, parent) in below(&pre) { r.begin(pid, Some(parent), false); }
+    }
+    let _ = ready.send(());
     let mut compared = Instant::now();
     loop {
         let next = wanted.iter().filter_map(|(_, at, n)| Some(*at + Duration::from_millis(*LOOKS.get(*n)?))).min();
@@ -208,7 +220,7 @@ pub(super) fn run(mut r: Recorder, ear: Ear) {
         }
         if compared.elapsed() >= COMPARE { compared = Instant::now(); r.sweep(); }
         // A panel's jobs end with their commands. One with nothing in it is let go.
-        if jobs.len() > 1 { jobs.retain(|j| active(j)); }
+        if jobs.len() > 1 { jobs.retain(active); }
     }
 }
 

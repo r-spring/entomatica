@@ -27,7 +27,7 @@ const folder = path.resolve(binBase, `${process.platform}-${process.arch}`);
 const programs = ['entomatica', 'entomatica-claude', 'entomatica-codex', 'entomatica-grok'].map((name) => path.join(folder, WINDOWS ? name + '.exe' : name));
 
 if (!fs.existsSync(programs[0])) {
-  console.error(`Entomatica: this package has no program for ${process.platform} on ${process.arch}, only for 64-bit Windows and Linux (x64).`);
+  console.error(`Entomatica: this package has no program for ${process.platform} on ${process.arch}, only for 64-bit Windows (x64) and Linux (x64, arm64).`);
   console.error('Build it from source instead: https://github.com/r-spring/entomatica/blob/main/docs/reference.md#build-and-install');
   process.exit(1);
 }
@@ -46,7 +46,7 @@ child.on('error', (error) => {
   console.error(`Entomatica: ${programs[0]} could not be started: ${error.message}`);
   process.exit(1);
 });
-// Ctrl+C reaches the program by itself, which decides what it means. This one only waits for it.
-process.on('SIGINT', () => {});
+// Ctrl+C reaches the program by itself in a TTY. When stdin is piped/non-TTY, forward it explicitly.
+process.on('SIGINT', () => { if (!WINDOWS && !process.stdin.isTTY) child.kill('SIGINT'); });
 for (const signal of ['SIGTERM', 'SIGHUP']) process.on(signal, () => WINDOWS || child.kill(signal));
 child.on('exit', (code, signal) => process.exit(signal ? 128 + (os.constants.signals[signal] || 0) : code));

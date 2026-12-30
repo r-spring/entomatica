@@ -103,6 +103,7 @@ pub struct Task {
 
 #[derive(Serialize, Deserialize, Default, Clone, PartialEq)]
 pub(crate) struct Count { #[serde(default)] pub turns: u32, #[serde(default)] pub delivery_turns: u32, #[serde(default)] pub claimed_attempt: u32 }
+#[allow(clippy::enum_variant_names)]
 pub(crate) enum Due { Off(&'static str), Waiting(String), Writing(String), Due }
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Asked { Due, Now, Anyway }
@@ -457,8 +458,31 @@ fn ensure_hot_indexes(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn restrict_sqlite_perms(db_path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for suf in ["", "-wal", "-shm"] {
+            let mut os = db_path.as_os_str().to_owned();
+            os.push(suf);
+            let p = PathBuf::from(os);
+            if let Ok(m) = fs::symlink_metadata(&p) {
+                if m.is_file() && !m.file_type().is_symlink() && (m.permissions().mode() & 0o077 != 0) {
+                    let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = db_path;
+}
+
 fn connect_with_flags(state: &Path, flags: OpenFlags) -> Result<Connection> {
-    let db = Connection::open_with_flags(state.join("board.sqlite3"), flags)?;
+    let db_path = state.join("board.sqlite3");
+    let db = Connection::open_with_flags(&db_path, flags)?;
+    if flags.contains(OpenFlags::SQLITE_OPEN_READ_WRITE) {
+        restrict_sqlite_perms(&db_path);
+    }
     db.busy_timeout(Duration::from_secs(5))?;
     db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-8000; PRAGMA mmap_size=67108864;")?;
     Ok(db)
@@ -536,10 +560,6 @@ fn pid_alive_verified(pid: Option<u32>, recorded_start: Option<u64>) -> bool {
     #[cfg(any(windows, target_os = "linux"))]
     return match crate::program::process_start(p) {
         Some(actual) => recorded_start.is_none_or(|expected| actual == expected),
-        #[cfg(target_os = "linux")]
-        // Treat EPERM from kill(p, 0) as alive when /proc/{pid}/stat is hidden; zombies/missing are dead.
-        None => i32::try_from(p).ok().is_some_and(|pid| unsafe { libc::kill(pid, 0) == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }),
-        #[cfg(windows)]
         None => false,
     };
     #[cfg(all(unix, not(target_os = "linux")))]
@@ -734,6 +754,7 @@ impl Board {
             File::create_new(state.join(".gitignore"))?.write_all(b"*\n")?;
             let db = connect(&state, true)?;
             ensure_journal(&db, true)?;
+            restrict_sqlite_perms(&state.join("board.sqlite3"));
             db.execute_batch(&format!("BEGIN IMMEDIATE; PRAGMA application_id = {APP_ID}; {BOARD_SCHEMA} PRAGMA user_version = {FORMAT};"))?;
             db.execute("INSERT INTO settings(id,capacity) VALUES (1,?1)", [limit])?;
             db.execute_batch("COMMIT")?;
@@ -1192,11 +1213,13 @@ impl Board {
     }
 
     /// Lightweight `(id, title, parent, state)` projection for `chat`.
+    #[allow(clippy::type_complexity)]
     pub fn task_summaries(&self) -> Result<Vec<(u32, String, Option<u32>, String)>> {
         query_vec(&self.db, "SELECT id, title, parent, state FROM tasks ORDER BY id", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
     }
 
     /// Lightweight `(id, title, parent, state, held)` projection for `claim`.
+    #[allow(clippy::type_complexity)]
     pub fn claim_cards(&self) -> Result<Vec<(u32, String, Option<u32>, String, bool)>> {
         query_vec(&self.db, "SELECT t.id, t.title, t.parent, t.state, EXISTS(SELECT 1 FROM endpoints e WHERE e.task=t.id AND e.attempt=t.attempt) FROM tasks t ORDER BY t.id", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
     }
@@ -1666,7 +1689,8 @@ impl Board {
         let state_dir = self.state.clone();
         let my_pid = std::process::id();
         self.tx(|tx| {
-            let (state, attempt, unopened, opened, held, provider, place, pid, listens, pid_start_raw): (String, u32, bool, bool, bool, String, String, Option<u32>, Option<String>, Option<String>) = query_opt(tx,
+            type StopRow = (String, u32, bool, bool, bool, String, String, Option<u32>, Option<String>, Option<String>);
+            let (state, attempt, unopened, opened, held, provider, place, pid, listens, pid_start_raw): StopRow = query_opt(tx,
                 "SELECT state,attempt,EXISTS(SELECT 1 FROM tickets k WHERE k.task=tasks.id AND k.attempt=tasks.attempt AND k.claimed IS NULL),EXISTS(SELECT 1 FROM tickets k WHERE k.task=tasks.id AND k.attempt=tasks.attempt AND k.claimed IS NOT NULL),EXISTS(SELECT 1 FROM endpoints e WHERE e.task=tasks.id AND e.attempt=tasks.attempt),provider,place,pid,(SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='stop.listens'),(SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='pid.start') FROM tasks WHERE id=?1",
                 [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)))?.context("Unknown task")?;
             ensure!(matches!(state.as_str(), "starting" | "running"), "Task #{id} has no session. It is {state}");
@@ -1915,6 +1939,7 @@ impl Board {
     /// One message reached its task some other way than by being read.
     pub fn note_delivered(&self, note: i64) -> Result<()> { self.db.execute("UPDATE notes SET seen=1 WHERE id=?1", [note])?; Ok(()) }
 
+    #[allow(clippy::type_complexity)]
     pub fn receive(&mut self, id: u32, receipts: bool) -> Result<Vec<(i64, Option<u32>, i64, String)>> {
         self.tx(|tx| {
             let notes: Vec<(i64, Option<u32>, i64, String)> = query_vec(tx, "SELECT id,sender,at,body FROM notes WHERE task=?1 AND seen=0 ORDER BY id", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;

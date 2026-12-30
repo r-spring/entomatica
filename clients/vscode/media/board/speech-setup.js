@@ -13,7 +13,7 @@ const BoardSpeechSetup = (() => {
     box.titleEl.tabIndex = -1; box.titleEl.autofocus = true;
     dlg = box.dlg; tryBox = el("textarea", { rows: 3, ariaLabel: "Try dictation here", placeholder: "Press Dictate and say a sentence." });
     folderBox = el("input", { type: "text", ariaLabel: "Folder", spellcheck: false, on: { change: () => ask("folder", { folder: folderBox.value }) } });
-    own = Object.fromEntries([["model", "Model file", "Optional: C:\\models\\my-model.bin"], ["program", "Program", "Not needed for a Whisper or Parakeet model"], ["args", "Arguments", "None"]]
+    own = Object.fromEntries([["model", "Model file", "Optional: /path/to/my-model.bin"], ["program", "Program", "Not needed for a Whisper or Parakeet model"], ["args", "Arguments", "None"]]
       .map(([k, ariaLabel, placeholder]) => [k, el("input", { type: "text", ariaLabel, placeholder, spellcheck: false, data: { own: k } })]));
     bar = el("progress", { max: 1, ariaLabel: "Download" }); barText = p("", "muted");
     return dlg;

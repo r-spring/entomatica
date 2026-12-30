@@ -398,7 +398,7 @@
           "default": "",
           "scope": "machine",
           "restricted": true,
-          "markdownDescription": "Where the `entomatica` command is. Leave empty to use the bundled command inside this extension, then your PATH and `~/.cargo/bin`. On Windows it has to be the program itself, not a `.cmd` or `.bat` file."
+          "markdownDescription": "Where the `entomatica` command is. Leave empty to use the bundled command inside this extension, then your PATH, `~/.cargo/bin`, and common Linux user bin directories (`~/.local/bin`, `/usr/local/bin`, nvm/fnm/volta/bun/npm-global). On Windows it has to be the program itself, not a `.cmd` or `.bat` file."
         },
         "entomatica.programs": {
           "type": "array",
@@ -553,7 +553,7 @@
           "default": true,
           "scope": "application",
           "restricted": true,
-          "markdownDescription": "Connect Codex's panel by itself in a window with a board (command 0.28.1 or later), so that Codex tasks can open in it: `#chatgpt.cliExecutable#` then names `entomatica-codex`, for every VS Code profile on this PC. A program of your own named there is left alone. Turn this off if you also use Codex in a remote (SSH, WSL or container) window, which reads the same setting and cannot run a program on this PC. The switch **Codex's panel** in the board's Settings puts the setting back and turns this off."
+          "markdownDescription": "Connect Codex's panel by itself in a window with a board (command 0.28.1 or later), so that Codex tasks can open in it: `#chatgpt.cliExecutable#` then names `entomatica-codex`, for every VS Code profile on this computer. A program of your own named there is left alone. Turn this off if you also use Codex in a remote (SSH, WSL or container) window, which reads the same setting and cannot run a program on this computer. The switch **Codex's panel** in the board's Settings puts the setting back and turns this off."
         },
         "entomatica.experimental.longHorizon": {
           "type": "boolean",
@@ -598,9 +598,9 @@
   },
   "scripts": {
     "vscode:prepublish": "node recorder/build.js",
-    "test": "node --test test/host.test.js test/bundled-cli.test.js test/codex-relay.test.js test/antigravity.test.js test/long-horizon.test.js test/card-terminal.test.js test/review-editor.test.js test/integrations.test.js test/setup-ui.test.js test/panels-extra.test.js test/profile-editor.test.js test/plan-setup.test.js test/palette.test.js test/card-badges.test.js test/card-actions.test.js test/agents.test.js test/polish-gaps.test.js test/speech-install.test.js test/wiring-e2e.test.js test/control-desk.test.js test/click-away.test.js test/usage-meters.test.js test/parts.test.js test/theme-design.test.js test/theme-editor.test.js test/pr-live.test.js test/notifications.test.js test/perf-trim.test.js",
+    "test": "node --test test/host.test.js test/bundled-cli.test.js test/codex-relay.test.js test/antigravity.test.js test/long-horizon.test.js test/card-terminal.test.js test/review-editor.test.js test/integrations.test.js test/setup-ui.test.js test/panels-extra.test.js test/profile-editor.test.js test/plan-setup.test.js test/palette.test.js test/card-badges.test.js test/card-actions.test.js test/agents.test.js test/polish-gaps.test.js test/speech-install.test.js test/wiring-e2e.test.js test/control-desk.test.js test/click-away.test.js test/usage-meters.test.js test/parts.test.js test/theme-design.test.js test/theme-editor.test.js test/pr-live.test.js test/notifications.test.js test/perf-trim.test.js test/reload-adopt.test.js test/linux-parity.test.js test/addons-host.test.js test/speech-ui-linux.test.js",
     "test:page": "node --test --test-timeout=60000 \"test/page/*.page.js\"",
     "package": "npx --yes @vscode/vsce@3.4.2 package --no-dependencies -o entomatica.vsix",
-    "install-local": "npm run package && code --install-extension entomatica.vsix --force"
+    "install-local": "npm run package && node scripts/install-local.js"
   }
 }

@@ -8,10 +8,10 @@ use crate::board::Board;
 use crate::home;
 use crate::plans;
 use crate::session;
-use crate::util::{path, time};
+use crate::util::{fsx, path, time};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -42,14 +42,11 @@ pub(crate) fn append_ui_event(event: &Value) -> Result<()> {
     let mut line = serde_json::to_vec(event)?;
     line.push(b'\n');
 
-    let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts.open(&file).with_context(|| format!("opening {}", file.display()))?;
+    let mut f = fsx::open_private_options()
+        .create(true)
+        .append(true)
+        .open(&file)
+        .with_context(|| format!("opening {}", file.display()))?;
     f.write_all(&line)?;
     f.flush()?;
     Ok(())

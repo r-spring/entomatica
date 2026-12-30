@@ -88,8 +88,10 @@ fn maybe_reply_or_turn_line(line: &str) -> bool {
 fn is_user_turn_boundary(rec: &Value) -> bool {
     let kind = rec["type"].as_str().unwrap_or("");
     if kind == "USER_INPUT" || kind == "turn_started" { return true; }
-    if kind == "event_msg" {
-        if matches!(rec["payload"]["type"].as_str(), Some("user_message" | "task_started")) { return true; }
+    if kind == "event_msg"
+        && matches!(rec["payload"]["type"].as_str(), Some("user_message" | "task_started"))
+    {
+        return true;
     }
     if kind == "response_item" && rec["payload"]["type"] == "message" && rec["payload"]["role"] == "user" {
         let text = joined_texts(&rec["payload"]["content"]).unwrap_or_default();

@@ -159,8 +159,7 @@ pub fn stem(word: &str) -> String {
     if !word.is_ascii() || word.bytes().all(|b| b.is_ascii_digit()) { return word.to_owned(); }
     let mut w = word.to_owned();
     if w.len() > 5 && w.ends_with("ing") { w.truncate(w.len() - 3); }
-    else if w.len() > 4 && w.ends_with("ed") { w.truncate(w.len() - 2); }
-    else if w.len() > 4 && ["ses", "xes", "zes", "ches", "shes"].iter().any(|s| w.ends_with(s)) { w.truncate(w.len() - 2); }
+    else if w.len() > 4 && (w.ends_with("ed") || ["ses", "xes", "zes", "ches", "shes"].iter().any(|s| w.ends_with(s))) { w.truncate(w.len() - 2); }
     else if w.len() > 3 && w.ends_with('s') && !w.ends_with("ss") { w.truncate(w.len() - 1); }
     if w.len() > 4 && w.ends_with('e') { w.truncate(w.len() - 1); }
     w

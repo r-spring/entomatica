@@ -76,6 +76,7 @@ fn same_prompt(recorded: &str, sent: &str) -> bool {
     near(middle.len()) || near(middle.len() + middle.matches('\n').count())
 }
 
+#[cfg(test)]
 pub fn begun(root: &Path, prompt: &str, from: i64, to: i64) -> Vec<String> {
     let mut skip = HashMap::new();
     begun_cached(root, prompt, from, to, &mut skip)
@@ -101,7 +102,9 @@ pub fn begun_cached(
         if step.get("type").and_then(Value::as_str) != Some("USER_INPUT") { miss(id, stamp); continue; }
         let raw = text(step.get("content"));
         if !same_prompt(&flat(&unwrap_user_request(&raw)), &wanted) && flat(&raw) != wanted { miss(id, stamp); continue; }
-        let at = step.get("created_at").and_then(Value::as_str).and_then(parse_iso8601_secs).or_else(|| meta.created().ok().and_then(seconds));
+        let at = step.get("created_at").and_then(Value::as_str).and_then(parse_iso8601_secs)
+            .or_else(|| meta.created().ok().and_then(seconds))
+            .or_else(|| meta.modified().ok().and_then(seconds));
         if at.is_some_and(|at| (from..=to).contains(&at)) { found.push(id); } else { miss(id, stamp); }
     }
     found.sort();

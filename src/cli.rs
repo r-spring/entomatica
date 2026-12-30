@@ -157,7 +157,7 @@ pub(crate) fn safe_transcript_path(raw: &Path) -> Option<PathBuf> {
     Some(canon)
 }
 fn asana_client() -> Result<context_store::AsanaClient> {
-    let src = [context_store::TokenSource::default_env(), context_store::TokenSource::secret_get("ASANA_TOKEN")];
+    let src = context_store::TokenSource::default_sources();
     context_store::AsanaClient::new(context_store::resolve_asana_token(&src)?)
 }
 fn verdict_opts(o: &Opts) -> Result<(Option<&'static str>, Option<String>)> { Ok((horizon::parse_verdict_flags(o.has("pass"), o.has("miss"))?, o.get("evidence"))) }
@@ -1597,10 +1597,18 @@ impl vault::VaultBoard for DryVaultBoard<'_> {
 
 fn cmd_vault(db: &Board, args: &[OsString]) -> Result<()> {
     user_only("configures or runs the encrypted vault destination")?;
-    let (verb, mut raw) = (args.first().and_then(|s| s.to_str()).unwrap_or("show"), &args[..]);
+    let (verb, mut raw) = (args.first().and_then(|s| s.to_str()).unwrap_or("show"), args);
     if !raw.is_empty() { raw = &raw[1..]; }
     match verb {
-        "show" => match vault::load_config(db)? { Some(d) => print_pretty(&d), None => { println!("No vault configured. Use  entomatica vault set --command CMD --target TARGET"); Ok(()) } },
+        "show" => {
+            let o = Opts::parse(raw, &[], &["json"])?;
+            ensure!(o.rest.is_empty(), "vault show takes no arguments");
+            match vault::load_config(db)? {
+                Some(d) => print_pretty(&d),
+                None if o.has("json") => print_pretty(&json!({ "configured": false })),
+                None => { println!("No vault configured. Use  entomatica vault set --command CMD --target TARGET"); Ok(()) }
+            }
+        }
         "set" => {
             let o = Opts::parse(raw, &["command", "target", "name", "args", "verify-args", "timeout"], &[])?;
             let mut overrides = vec![(vault::PREF_COMMAND, o.req("command", "Give --command CMD")?), (vault::PREF_TARGET, o.req("target", "Give --target TARGET")?)];
@@ -1629,7 +1637,7 @@ fn cmd_vault(db: &Board, args: &[OsString]) -> Result<()> {
                         bail!("Refusing blind retry: {why}. To upload the project's branch as it is now all the same:  entomatica vault upload {id} --again");
                     }
                 }
-                let mut rec = prior.unwrap_or_else(|| vault::VaultRecord::pending(&dest, &branch, &head, &context_store::utc_now_iso()));
+                let mut rec = prior.unwrap_or_else(|| vault::VaultRecord::pending(&dest, &branch, &head, context_store::utc_now_iso()));
                 let run = vault::execute_upload_with(db, &dest, &mut rec, mode, &context_store::utc_now_iso(), |f| db.set_fact(id, "vault", &serde_json::to_string(f)?));
                 if run.is_err() { db.set_fact(id, "vault", &serde_json::to_string(&rec)?)?; }
                 run?;
@@ -2418,7 +2426,15 @@ fn command() -> Result<u8> {
         "claim" | "claim-tree" | "transfer" | "request-takeover" | "approve" | "deny" => cmd_claim(&mut db, cmd, args)?,
         "subagent" => match args.first().and_then(|s| s.to_str()).unwrap_or_default() {
             "roles" => print_pretty(&subagent_hooks::load_roles(&db.project)?)?,
-            "hooks" => print_pretty(&subagent_hooks::scoped_settings(&format!("\"{}\" hook", env::current_exe().unwrap_or_else(|_| PathBuf::from("entomatica")).to_string_lossy())))?,
+            "hooks" => {
+                let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("entomatica"));
+                let prefix = if cfg!(windows) {
+                    format!("\"{}\" hook", exe.to_string_lossy())
+                } else {
+                    format!("{} hook", crate::util::text::posix_single_quote(&exe.to_string_lossy()))
+                };
+                print_pretty(&subagent_hooks::scoped_settings(&prefix))?;
+            }
             sub @ ("brief" | "gate") => { let out = subagent_hooks::run_hook(if sub == "brief" { "subagent-brief" } else { "receipt-gate" }, &read_stdin_capped(4 << 20)?, &subagent_hooks::load_roles(&db.project)?, &[]); if !out.is_empty() { println!("{out}"); } }
             _ => bail!("Use subagent roles|hooks|brief|gate"),
         },

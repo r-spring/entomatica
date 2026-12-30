@@ -627,6 +627,7 @@ pub fn run(db: &mut Board, chosen: Option<u32>, program: Program) -> Result<u8> 
         }
         ending::End::Exited if code == Some(0) => tell(&format!("Task #{id} ready for review. No changes were committed or merged.")),
         ending::End::Exited => {
+            if let Some(kept) = kept { kept.restore(); }
             let how = code.map_or_else(|| "with no exit code".into(), |n| format!("with exit code {n}"));
             tell(&format!("Task #{id} exited {how}. Use requeue to retry explicitly."));
         }
@@ -651,7 +652,7 @@ pub fn start(db: &mut Board, mut spec: Spec, detach: bool) -> Result<u8> {
     if log_path.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() > MAX_HOLDERS_LOG_BYTES) {
         let _ = fs::rename(&log_path, log_path.with_extension("log.1"));
     }
-    let log = fs::OpenOptions::new().create(true).append(true).open(&log_path)?;
+    let log = crate::util::fsx::open_private_options().create(true).append(true).open(&log_path)?;
     let mut holder = Command::new(std::env::current_exe()?);
     holder.arg("--project").arg(&proj).arg("__hold").current_dir(&proj).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(log);
     #[cfg(windows)]
@@ -667,8 +668,14 @@ pub fn start(db: &mut Board, mut spec: Spec, detach: bool) -> Result<u8> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        // SAFETY: setsid is async-signal-safe and touches nothing shared with the parent.
-        unsafe { holder.pre_exec(|| { libc::setsid(); Ok(()) }); }
+        // SAFETY: setsid and signal(SIGINT, SIG_DFL) are async-signal-safe and touch only the child.
+        unsafe {
+            holder.pre_exec(|| {
+                libc::setsid();
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                Ok(())
+            });
+        }
     }
     #[cfg(windows)]
     let spawned = holder.spawn().or_else(|e| {
@@ -692,6 +699,19 @@ pub fn start(db: &mut Board, mut spec: Spec, detach: bool) -> Result<u8> {
     }
     let ready = ready.unwrap_or_else(|| Ready { error: "The session holder stopped before it could start. See .entomatica/holders.log".into(), ..Ready::default() });
     if !ready.ok {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut exited = false;
+        while std::time::Instant::now() < deadline {
+            match holder.try_wait() {
+                Ok(Some(_)) => { exited = true; break; }
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Err(_) => break,
+            }
+        }
+        if !exited {
+            let _ = holder.kill();
+            let _ = holder.wait();
+        }
         if let Some(id) = asked { let _ = start_failed(db, id, ready.error.as_bytes(), None); }
         bail!("{}", ready.error);
     }

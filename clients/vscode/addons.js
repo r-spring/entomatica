@@ -2,8 +2,9 @@
 
 const crypto = require('node:crypto');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
-const { guardTrustedCli } = require('./host-util');
+const { guardTrustedCli, samePath } = require('./host-util');
 
 // Entomatica Add-on System v2 host manager.
 // Webview messages select an action and validated identifiers only.
@@ -73,6 +74,43 @@ const safeStr = (v, max = 200) => (typeof v === 'string' ? v.slice(0, max) : und
 const safeNum = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
 const escapeHtml = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const escapeAttr = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const escapesRel = (rel) => !rel || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel);
+const insideRel = (rel) => rel === '' || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
+
+function sanitizeBoardScope(rawScope) {
+  if (typeof rawScope === 'string') return safeStr(rawScope, 64);
+  if (Array.isArray(rawScope)) return rawScope.filter((x) => typeof x === 'string').map((x) => safeStr(x, 64)).slice(0, 16);
+  if (isPlainObject(rawScope)) {
+    if (rawScope.kind === 'all') return 'all';
+    if (rawScope.kind === 'specific' && Array.isArray(rawScope.boards)) {
+      return rawScope.boards.filter((x) => typeof x === 'string').map((x) => safeStr(x, 64)).slice(0, 16);
+    }
+  }
+  return undefined;
+}
+
+function trustedBoardId(root) {
+  if (!root) return undefined;
+  const envHome = process.env.ENTOMATICA_HOME;
+  const home = envHome ? (path.isAbsolute(envHome) ? envHome : '') : path.join(os.homedir(), '.entomatica');
+  if (!home) return undefined;
+  const boardsDir = path.join(home, 'boards');
+  let realRoot = path.resolve(root);
+  try { realRoot = fs.realpathSync(root); } catch { /* synthetic */ }
+  let entries;
+  try { entries = fs.readdirSync(boardsDir, { withFileTypes: true }); } catch { return undefined; }
+  for (const entry of entries) {
+    if (!/^[0-9a-f]{32}$/.test(entry.name) || entry.isSymbolicLink() || !entry.isFile()) continue;
+    try {
+      const raw = fs.readFileSync(path.join(boardsDir, entry.name), 'utf8').trim().replace(/^\\\\\?\\/, '');
+      if (!raw) continue;
+      let realTarget = path.resolve(raw);
+      try { realTarget = fs.realpathSync(raw); } catch { /* synthetic */ }
+      if (samePath(realTarget, realRoot)) return entry.name;
+    } catch { /* ignore */ }
+  }
+  return undefined;
+}
 
 function capList(values) {
   if (!Array.isArray(values)) return [];
@@ -127,7 +165,7 @@ function sanitizeAddon(raw) {
     optional,
     tiers,
     topics: granted.length ? granted.join(', ') : 'None',
-    board_scope: typeof raw.board_scope === 'string' ? safeStr(raw.board_scope, 64) : (Array.isArray(raw.board_scope) ? raw.board_scope.filter((x) => typeof x === 'string').slice(0, 16) : undefined),
+    board_scope: sanitizeBoardScope(raw.board_scope),
     retention: RETENTIONS.has(raw.retention) ? raw.retention : undefined,
     grant_epoch: safeNum(raw.grant_epoch),
     lag: safeNum(raw.lag),
@@ -329,7 +367,7 @@ function resolvePanelEntry(addon, panelDecl) {
   const uiRoot = path.resolve(installDir, 'ui');
   const target = path.resolve(installDir, ...segments);
   const rel = path.relative(uiRoot, target);
-  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+  if (escapesRel(rel)) {
     throw new Error('Panel entry escapes the add-on ui/ directory.');
   }
   return { uiRoot, target, rel: rel.split(path.sep).join('/') };
@@ -385,14 +423,14 @@ function resolveBundleAsset(rawRef, baseDir, realInstall, webview, mkUri) {
   }
   const resolved = path.resolve(baseDir, clean);
   const rel = path.relative(realInstall, resolved);
-  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+  if (escapesRel(rel)) {
     throw new Error('Panel asset escapes the add-on directory.');
   }
   let finalPath = resolved;
   if (fs.existsSync(resolved)) {
     finalPath = fs.realpathSync(resolved);
     const realRel = path.relative(realInstall, finalPath);
-    if (!realRel || realRel.startsWith('..') || path.isAbsolute(realRel)) {
+    if (escapesRel(realRel)) {
       throw new Error('Panel asset resolves outside the add-on directory.');
     }
   }
@@ -400,7 +438,7 @@ function resolveBundleAsset(rawRef, baseDir, realInstall, webview, mkUri) {
 }
 
 function renderPanelHtml(addon, panelDecl, themeCssVars, webview, nonce, toUri) {
-  const { uiRoot, target } = resolvePanelEntry(addon, panelDecl);
+  const { uiRoot, target, rel: entryRel } = resolvePanelEntry(addon, panelDecl);
   const safeNonce = typeof nonce === 'string' && /^[A-Za-z0-9+/=_-]{16,128}$/.test(nonce)
     ? nonce
     : crypto.randomBytes(16).toString('base64');
@@ -416,7 +454,7 @@ function renderPanelHtml(addon, panelDecl, themeCssVars, webview, nonce, toUri) 
     const realUi = fs.realpathSync(uiRoot);
     const realTarget = fs.realpathSync(target);
     const relUi = path.relative(realUi, realTarget);
-    if (!relUi || relUi.startsWith('..') || path.isAbsolute(relUi)) {
+    if (escapesRel(relUi)) {
       throw new Error('Panel entry resolves outside the add-on ui/ directory.');
     }
     const stat = fs.statSync(realTarget);
@@ -462,7 +500,8 @@ function renderPanelHtml(addon, panelDecl, themeCssVars, webview, nonce, toUri) 
   const title = escapeHtml(panelDecl?.title || addon?.name || addon?.id || 'Add-on');
   const addonId = escapeHtml(addon?.id || '');
   const panelId = escapeHtml(panelDecl?.id || '');
-  const entryUri = webview?.asWebviewUri ? String(webview.asWebviewUri(mkUri(target))) : '';
+  const fallbackPath = fs.existsSync(uiRoot) ? path.resolve(fs.realpathSync(uiRoot), ...entryRel.split('/')) : target;
+  const entryUri = webview?.asWebviewUri ? String(webview.asWebviewUri(mkUri(fallbackPath))) : '';
 
   return [
     '<!DOCTYPE html>',
@@ -491,23 +530,25 @@ function openPanel(client, vscode, addon, panelDecl, themeCssVars = {}) {
     const realRoot = fs.realpathSync(uiRoot);
     const realTarget = fs.realpathSync(target);
     const rel = path.relative(realRoot, realTarget);
-    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    if (escapesRel(rel)) {
       throw new Error('Panel entry resolves outside the add-on ui/ directory.');
     }
   }
   const realInstall = fs.existsSync(installDir) ? fs.realpathSync(installDir) : installDir;
-  const extraRoots = ['media', 'lib']
-    .map((sub) => path.join(installDir, sub))
-    .filter((dir) => {
-      try {
-        if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) return false;
-        const realDir = fs.realpathSync(dir);
-        const rel = path.relative(realInstall, realDir);
-        return !!rel && !rel.startsWith('..') && !path.isAbsolute(rel);
-      } catch {
-        return false;
-      }
-    });
+  const realUi = fs.existsSync(uiRoot) ? fs.realpathSync(uiRoot) : uiRoot;
+  const extraRoots = [];
+  for (const sub of ['media', 'lib']) {
+    const dir = path.join(installDir, sub);
+    try {
+      if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) continue;
+      const realDir = fs.realpathSync(dir);
+      const rel = path.relative(realInstall, realDir);
+      if (escapesRel(rel)) continue;
+      extraRoots.push(realDir);
+      if (!samePath(dir, realDir)) extraRoots.push(dir);
+    } catch { /* ignore */ }
+  }
+  const resourceRoots = [...new Set([realUi, ...(samePath(uiRoot, realUi) ? [] : [uiRoot]), ...extraRoots])];
   const nonce = crypto.randomBytes(16).toString('base64');
   const title = safeStr(panelDecl.title, 64) || addon.name || addon.id;
   const panel = vscode.window.createWebviewPanel(
@@ -517,7 +558,7 @@ function openPanel(client, vscode, addon, panelDecl, themeCssVars = {}) {
     {
       enableScripts: true,
       retainContextWhenHidden: true,
-      localResourceRoots: [uiRoot, ...extraRoots].map((dir) => vscode.Uri.file(dir)),
+      localResourceRoots: resourceRoots.map((dir) => vscode.Uri.file(dir)),
     },
   );
   const key = `${addon.id}:${panelDecl.id}`;
@@ -584,7 +625,8 @@ async function manage(client, vscode, cliPath, message, webview) {
   }
   const read = async (...args) => {
     if (!current()) return;
-    const { data } = await client.cliJson(['addons', ...args], { quiet: true, timeout: 15000 });
+    const timeout = args[0] === 'install' ? 60000 : 15000;
+    const { data } = await client.cliJson(['addons', ...args], { quiet: true, timeout });
     return current() ? data : undefined;
   };
   if (action === 'list') {
@@ -617,11 +659,18 @@ async function manage(client, vscode, cliPath, message, webview) {
       openLabel: 'Install add-on',
     }) || [];
     if (!dir || dir.scheme !== 'file' || !current()) return;
-    const rel = path.relative(path.resolve(root), path.resolve(dir.fsPath));
-    if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
+    if (/\$\{|[\x00-\x1f\x7f\u0080-\u009f]/.test(dir.fsPath)) {
+      return client.warn('Choose a path without control characters or editor variables.');
+    }
+    let realRoot = path.resolve(root);
+    try { realRoot = fs.realpathSync(root); } catch { /* synthetic path */ }
+    let realDir = path.resolve(dir.fsPath);
+    try { realDir = fs.realpathSync(dir.fsPath); } catch { /* synthetic path */ }
+    const rel = path.relative(realRoot, realDir);
+    if (insideRel(rel)) {
       return client.warn('Choose an add-on folder outside this project repository.');
     }
-    const data = await read('install', dir.fsPath);
+    const data = await read('install', realDir);
     if (!current()) return;
     if (!data || !isPlainObject(data)) {
       return report('Add-on installation failed. Check the folder and manifest.json.');
@@ -652,13 +701,20 @@ async function manage(client, vscode, cliPath, message, webview) {
       return report('One or more requested capabilities are not recognized.');
     }
     if (!requestedCaps) {
-      const info = await read('status', id);
+      let info = await read('status', id);
       if (!trusted()) return;
+      if (!Array.isArray(info?.requires)) {
+        const listed = await read('list');
+        if (!trusted()) return;
+        const found = Array.isArray(listed?.addons) ? listed.addons.find((a) => a?.id === id) : undefined;
+        if (found) info = { ...(isPlainObject(info) ? info : {}), ...found };
+      }
       requestedCaps = capList(info?.requires);
     }
     const allBoards = msg.allBoards === true;
     const autoStart = msg.autoStart === true;
     const retention = RETENTIONS.has(msg.retention) ? msg.retention : undefined;
+    const boardId = allBoards ? undefined : trustedBoardId(root);
     const detail = [
       formatCapGroups(requestedCaps),
       `Board scope: ${allBoards ? 'All trusted boards on this machine' : 'This board only'}`,
@@ -668,7 +724,7 @@ async function manage(client, vscode, cliPath, message, webview) {
     if (!(await client.confirmModal(`Enable ${id}?`, detail, 'Enable')) || !trusted()) return;
     const grantArgs = [
       ...requestedCaps.flatMap((c) => ['--grant', c]),
-      ...(allBoards ? ['--all-boards'] : []),
+      ...(allBoards ? ['--all-boards'] : boardId ? ['--board', boardId] : []),
       ...(autoStart ? ['--auto-start'] : []),
       ...(retention ? ['--keep', retention] : []),
     ];
@@ -703,15 +759,36 @@ async function manage(client, vscode, cliPath, message, webview) {
     if (!(await client.confirmModal(question, lines, label)) || !current()) return;
     const data = await read(action, id, ...extra);
     if (!current()) return;
-    if (!postSanitized(client, data)) return report('The command could not complete this action. Refresh the add-on list.');
-    return;
+    if (postSanitized(client, data)) return;
+    const acked = isPlainObject(data) && (
+      (action === 'stop' && data.stopped === true)
+      || (action === 'purge-data' && typeof data.purged === 'boolean')
+      || (action === 'uninstall' && data.uninstalled === true)
+    );
+    if (acked) {
+      const list = await read('list');
+      if (!current()) return;
+      if (postSanitized(client, list)) return;
+      client.post({
+        type: 'addonStatus',
+        status: sanitizeAddon({ id, state: action === 'uninstall' ? 'uninstalled' : action === 'stop' ? 'stopped' : 'installed' }),
+      });
+      return;
+    }
+    return report('The command could not complete this action. Refresh the add-on list.');
   }
 
   if (action === 'open-panel') {
     const trusted = () => current() && client.trusted === true;
     if (!trusted()) return client.warn('Trust this board before opening an add-on panel.');
-    const info = await read('status', id);
+    let info = await read('status', id);
     if (!trusted() || !isPlainObject(info)) return report('Could not load add-on panel details.');
+    if (!Array.isArray(info.panels) || (!info.install_dir && !info.dir)) {
+      const listed = await read('list');
+      if (!trusted()) return;
+      const found = Array.isArray(listed?.addons) ? listed.addons.find((a) => a?.id === id) : undefined;
+      if (found) info = { ...found, ...info, panels: Array.isArray(info.panels) ? info.panels : found.panels, install_dir: info.install_dir || info.dir || found.install_dir || found.dir };
+    }
     const panels = Array.isArray(info.panels) ? info.panels : [];
     const chosen = msg.panelId ? panels.find((p) => p?.id === msg.panelId) : panels[0];
     if (!chosen) return report('This add-on does not declare that panel.');

@@ -12,8 +12,23 @@ const installer = require('../speech-install.js');
 const speech = require('../speech.js');
 const { createSpeechSetup, ANSWERED } = require('../speech-setup.js');
 
+function execTmpRoot() {
+  if (process.platform === 'win32') return os.tmpdir();
+  for (const base of [os.tmpdir(), '/var/tmp', __dirname]) {
+    const probe = path.join(base, `.ento-speech-probe-${process.pid}-${Date.now()}`);
+    try {
+      fs.writeFileSync(probe, '', { mode: 0o755 });
+      let ok = true;
+      try { fs.accessSync(probe, fs.constants.X_OK); } catch { ok = false; }
+      fs.rmSync(probe, { force: true });
+      if (ok) return base;
+    } catch { /* next */ }
+  }
+  return os.tmpdir();
+}
+
 const GB = 1024 ** 3;
-const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'entomatica-speech-'));
+const scratch = fs.mkdtempSync(path.join(execTmpRoot(), 'entomatica-speech-'));
 test.after(() => fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
 const pc = (more = {}) => ({ platform: 'win32', arch: 'x64', memory: 16 * GB, threads: 16, gpu: null, gpuNote: '', ...more });
 const card = { name: 'RTX', memory: 8 * GB, driver: 560 };
@@ -268,4 +283,116 @@ test('a recording of silence is no words, a cancelled check starts nothing, and 
   const run = speech.record(options('{output}', mark), { recording: () => setTimeout(() => run.stop(), 300), transcribing() {}, text: (words) => (said = words), error: (why) => (said = 'ERROR ' + why) }, { recorder: { file: process.execPath, args: [mic] }, tempRoot: passes });
   await run.closed;
   assert.match(said, /^ERROR No words were heard/);
+});
+
+test('Linux speech-install: XDG_DATA_HOME defaultFolder, resolveTar, .tar.gz unpack with chmod 0755, arm64, and NVIDIA note', async (t) => {
+  // 1. defaultFolder respects ENTOMATICA_HOME, absolute XDG_DATA_HOME, and falls back to ~/.local/share.
+  assert.equal(
+    installer.defaultFolder({ platform: 'linux', env: { XDG_DATA_HOME: '/custom/data' }, home: '/home/u' }),
+    path.join('/custom/data', 'entomatica', 'speech'),
+  );
+  assert.equal(
+    installer.defaultFolder({ platform: 'linux', env: { XDG_DATA_HOME: 'relative/ignored' }, home: '/home/u' }),
+    path.join('/home/u', '.local', 'share', 'entomatica', 'speech'),
+  );
+  assert.equal(
+    installer.defaultFolder({ platform: 'linux', env: { ENTOMATICA_HOME: '/opt/ento' }, home: '/home/u' }),
+    path.join('/opt/ento', 'speech'),
+  );
+
+  // 2. resolveTar returns tar.exe on win32 and POSIX tar on linux.
+  assert.match(installer.resolveTar('win32', { SystemRoot: 'C:\\Windows' }), /tar\.exe$/i);
+  const linuxTar = installer.resolveTar('linux', process.env);
+  assert.ok(linuxTar === '/usr/bin/tar' || linuxTar === '/bin/tar' || linuxTar === 'tar');
+
+  // 3. Linux x64 and arm64 both resolve official processor setups, and arm64 metadata is pinned.
+  assert.match(installer.PROGRAMS['linux-processor-arm64'].sha256, /^[0-9a-f]{64}$/);
+  assert.ok(installer.PROGRAMS['linux-processor-arm64'].size > 0);
+  assert.equal(
+    installer.setupsFor(pc({ platform: 'linux', arch: 'arm64' })).find((s) => s.recommended)?.program,
+    'linux-processor-arm64',
+  );
+
+  // 4. Linux nvidia-smi lookup via PATH reports GPU + CPU-only download note.
+  const linuxSys = await installer.readSystem({
+    platform: 'linux',
+    arch: 'x64',
+    memory: 16 * GB,
+    threads: 16,
+    env: { PATH: '/fake/bin:/usr/bin' },
+    exists: (p) => p === path.join('/fake/bin', 'nvidia-smi'),
+    run: async (file) => {
+      assert.equal(file, path.join('/fake/bin', 'nvidia-smi'));
+      return 'NVIDIA GeForce RTX 4080, 16384, 565.57\n';
+    },
+  });
+  assert.equal(linuxSys.gpu?.name, 'NVIDIA GeForce RTX 4080');
+  assert.match(linuxSys.gpuNote, /processor only/i);
+
+  // 5. Linux .tar.gz unpack uses -xzf, avoids polluting LD_LIBRARY_PATH with tar's dir, and chmods binaries 0755.
+  for (const [arch, progId] of [['x64', 'linux-processor'], ['arm64', 'linux-processor-arm64']]) {
+    const entry = installer.PROGRAMS[progId];
+    const model = installer.MODELS['whisper-base-en'];
+    const savedProg = { ...entry };
+    const savedModel = { ...model };
+    const fakeArchive = Buffer.from(`fake-tgz-${arch}`);
+    const fakeModel = Buffer.from(`fake-model-${arch}`);
+    Object.assign(entry, { size: fakeArchive.length, unpacked: 1, sha256: crypto.createHash('sha256').update(fakeArchive).digest('hex') });
+    Object.assign(model, { size: fakeModel.length, sha256: crypto.createHash('sha256').update(fakeModel).digest('hex') });
+    t.after(() => { Object.assign(entry, savedProg); Object.assign(model, savedModel); });
+
+    const files = { [entry.url]: fakeArchive, [model.url]: fakeModel };
+    const open = async (url) => ({ status: 200, body: (async function* () { yield files[url]; })() });
+    let tarCall = null;
+    const run = async (tarBin, args, opts) => {
+      tarCall = { tarBin, args, opts };
+      const inner = path.join(args[args.indexOf('-C') + 1], entry.inner);
+      fs.mkdirSync(inner, { recursive: true });
+      // Write binaries non-executable (0644) to verify unpack() restores +x (0755).
+      fs.writeFileSync(path.join(inner, 'whisper-cli'), '#!/bin/sh\n', { mode: 0o644 });
+      fs.writeFileSync(path.join(inner, 'parakeet-cli'), '#!/bin/sh\n', { mode: 0o644 });
+    };
+    const where = { platform: 'linux', env: { XDG_DATA_HOME: path.join(scratch, `xdg-${arch}`) }, home: scratch };
+    const folder = path.join(scratch, `linux-speech-${arch}`);
+    const setup = installer.setupsFor(pc({ platform: 'linux', arch }), 'en').find((s) => s.id === 'whisper-processor');
+    const values = await installer.install(setup, { folder, signal: new AbortController().signal, open, run, where, system: pc({ platform: 'linux', arch }) });
+    assert.equal(tarCall.args[0], '-xzf');
+    assert.ok(!String(tarCall.opts.env.LD_LIBRARY_PATH || '').split(':').includes(path.dirname(tarCall.tarBin)));
+    assert.equal(values.provider, 'local');
+    if (process.platform !== 'win32') {
+      fs.accessSync(values.whisperPath, fs.constants.X_OK);
+      const parakeetBin = path.join(path.dirname(values.whisperPath), 'parakeet-cli');
+      fs.accessSync(parakeetBin, fs.constants.X_OK);
+    }
+    const have = await installer.installedIn(folder);
+    assert.ok(have.programs.includes(progId));
+    assert.ok(have.models.includes('whisper-base-en'));
+
+    // Non-executable binary is rejected by installedIn on Linux.
+    if (process.platform !== 'win32') {
+      fs.chmodSync(values.whisperPath, 0o644);
+      const afterNoExec = await installer.installedIn(folder);
+      assert.equal(afterNoExec.programs.includes(progId), false);
+    }
+  }
+
+  // 6. Speech setup UI/host on Linux with NVIDIA GPU shows CPU-only note and keeps useOwn Parakeet safe on CPU.
+  const parakeetBin = path.join(scratch, 'parakeet-cli');
+  const parakeetModel = path.join(scratch, 'ggml-parakeet-test.bin');
+  fs.writeFileSync(parakeetBin, '#!/bin/sh\n', { mode: 0o755 });
+  const hdr = Buffer.alloc(64);
+  hdr.writeUInt32LE(0x67676d6c, 0);
+  for (const [off, val] of [[4, 8192], [12, 1024], [16, 8], [20, 24], [24, 128], [32, 512], [36, 8]]) hdr.writeInt32LE(val, off);
+  fs.writeFileSync(parakeetModel, hdr);
+
+  const linuxScreen = setupScreen({
+    readSystem: async () => pc({ platform: 'linux', arch: 'x64', gpu: card, gpuNote: '' }),
+    check: async () => ({ took: 50, writing: 10 }),
+  });
+  await linuxScreen.setup.handle({ do: 'look' });
+  assert.match(linuxScreen.last().note, /processor only/i);
+  await linuxScreen.setup.handle({ do: 'own', program: parakeetBin, model: parakeetModel, args: '', folder: scratch });
+  assert.equal(linuxScreen.saved.provider, 'parakeet');
+  assert.equal(linuxScreen.saved.parakeetUseGpu, false);
+  assert.equal(linuxScreen.saved.parakeetThreads, 8);
 });

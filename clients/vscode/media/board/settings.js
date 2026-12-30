@@ -8,8 +8,8 @@ const syncSettings = () => { if (eaDialog.open) for (const sync of settingsLive)
 
 const PANEL_SWITCHES = [
   { id: "claude", name: "Claude’s panel", agent: "Claude", extension: "Claude Code", relay: "entomatica-claude", how: () => state.claudePanel, reach: "in this VS Code profile" },
-  { id: "codex", name: "Codex’s panel", agent: "Codex", extension: "Codex", relay: "entomatica-codex", how: () => state.codexPanel, reach: "in every VS Code profile on this PC" },
-  { id: "grok", name: "Grok’s panel", agent: "Grok", extension: "Grok", relay: "entomatica-grok", how: () => (commandAtLeast("0.22.0") ? state.grokPanel : ""), reach: "in every VS Code profile on this PC" },
+  { id: "codex", name: "Codex’s panel", agent: "Codex", extension: "Codex", relay: "entomatica-codex", how: () => state.codexPanel, reach: "in every VS Code profile on this computer" },
+  { id: "grok", name: "Grok’s panel", agent: "Grok", extension: "Grok", relay: "entomatica-grok", how: () => (commandAtLeast("0.22.0") ? state.grokPanel : ""), reach: "in every VS Code profile on this computer" },
 ];
 const PANEL_NOTES = {
   missing: (p) => `The ${p.extension} extension is not installed in this VS Code profile.`,
@@ -169,7 +169,7 @@ function addonControls() {
       return;
     }
     const cards = items.map((a) => {
-      const running = ["connecting", "active", "paused", "stale", "starting", "stopping"].includes(a.state);
+      const running = ["running", "connecting", "active", "paused", "stale", "starting", "stopping"].includes(a.state);
       const heading = [a.name || a.id, a.version, a.mode, a.state].filter(Boolean).join(" · ");
       const tiers = Array.isArray(a.tiers) && a.tiers.length ? `Tiers ${a.tiers.join(",")}` : "No grants";
       const topics = Array.isArray(a.granted) ? (a.granted.join(", ") || "None") : (a.topics || "None");

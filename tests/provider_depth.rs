@@ -699,8 +699,10 @@ fn wsl_paths_codex_command_attachments_and_linux_memory_limits() {
     use wsl::{
         apply_memory_limit_mb, check_wsl_resumable, from_wsl, parse_memory_limit_mb,
         resolve_provider_memory_limit_mb, to_wsl, translate_attachment_text, wsl_codex_command,
-        wsl_env, MemoryLimitOutcome,
+        wsl_env,
     };
+    #[cfg(not(target_os = "linux"))]
+    use wsl::MemoryLimitOutcome;
 
     // F61 path round-trips
     assert_eq!(to_wsl(r"C:\Users\dev\repo", Some("Ubuntu")).unwrap(), "/mnt/c/Users/dev/repo");

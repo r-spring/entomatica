@@ -93,12 +93,22 @@ function readJson(p, fallback = null, fsImpl = fs) {
 
 function writeJsonAtomic(p, val, indent = 2, opts = {}) {
   const fsImpl = (opts && opts.fs) || fs, { mode, dirOpts, maxRetries } = atomicOpts(opts);
+  if (typeof fsImpl.lstatSync === 'function') {
+    try {
+      if (fsImpl.lstatSync(p).isSymbolicLink()) throw new Error(`Refusing to overwrite symbolic link ${p}`);
+    } catch (err) {
+      if (!err || err.code !== 'ENOENT') throw err;
+    }
+  }
   const data = JSON.stringify(val, null, indent) + '\n';
   fsImpl.mkdirSync(path.dirname(p), dirOpts);
   if (typeof fsImpl.renameSync !== 'function') return void fsImpl.writeFileSync(p, data, { encoding: 'utf8', mode });
   const tmp = tmpFile(p);
   try {
     fsImpl.writeFileSync(tmp, data, { encoding: 'utf8', mode });
+    if (process.platform !== 'win32' && opts && opts.mode !== undefined && typeof fsImpl.chmodSync === 'function') {
+      try { fsImpl.chmodSync(tmp, mode); } catch { /* best-effort */ }
+    }
     for (let attempt = 0; ; attempt += 1) {
       try { fsImpl.renameSync(tmp, p); break; } catch (err) {
         if (attempt < maxRetries && err && RENAME_RETRY_CODES.has(err.code)) { sleepSync(20 * (attempt + 1)); continue; }
@@ -113,10 +123,20 @@ function writeJsonAtomic(p, val, indent = 2, opts = {}) {
 
 async function writeAtomicAsync(p, data, opts = {}) {
   const fsp = (opts && opts.fsPromises) || fs.promises, { mode, dirOpts, maxRetries } = atomicOpts(opts);
+  if (typeof fsp.lstat === 'function') {
+    try {
+      if ((await fsp.lstat(p)).isSymbolicLink()) throw new Error(`Refusing to overwrite symbolic link ${p}`);
+    } catch (err) {
+      if (!err || err.code !== 'ENOENT') throw err;
+    }
+  }
   await fsp.mkdir(path.dirname(p), dirOpts);
   const tmp = tmpFile(p);
   try {
     await fsp.writeFile(tmp, data, { encoding: 'utf8', mode });
+    if (process.platform !== 'win32' && opts && opts.mode !== undefined && typeof fsp.chmod === 'function') {
+      try { await fsp.chmod(tmp, mode); } catch { /* best-effort */ }
+    }
     for (let attempt = 0; ; attempt += 1) {
       try { await fsp.rename(tmp, p); break; } catch (err) {
         if (attempt < maxRetries && err && RENAME_RETRY_CODES.has(err.code)) { await new Promise((r) => setTimeout(r, 20 * (attempt + 1))); continue; }
@@ -130,7 +150,8 @@ const writeJsonAtomicAsync = (p, val, indent = 2, opts = {}) => writeAtomicAsync
 
 const inside = (base, target, allowSelf = false) => {
   const rel = path.relative(path.resolve(base), path.resolve(target));
-  return (allowSelf ? rel === '' : Boolean(rel)) || (Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel));
+  if (rel === '') return allowSelf;
+  return rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
 };
 
 const reason = (err) => (err && typeof err.message === 'string' && err.message ? err.message : String(err));
@@ -229,13 +250,27 @@ function endChild(child, graceMs = 1500, killFn) {
   if (!child || endingChildren.has(child)) return () => {};
   endingChildren.add(child);
   if (isChildDone(child)) return () => {};
+  let killTimer;
   const doKill = typeof killFn === 'function' ? () => killFn(child) : () => {
     try {
-      if ((child.exitCode === null || child.exitCode === undefined) && !child.killed && typeof child.kill === 'function') child.kill();
+      if ((child.exitCode === null || child.exitCode === undefined) && !child.killed && typeof child.kill === 'function') {
+        child.kill();
+        if (process.platform !== 'win32') {
+          killTimer = setTimer(() => {
+            killTimer = undefined;
+            try {
+              if ((child.exitCode === null || child.exitCode === undefined) && (child.signalCode === null || child.signalCode === undefined)) child.kill('SIGKILL');
+            } catch { /* already gone */ }
+          }, graceMs);
+        }
+      }
     } catch { /* already gone */ }
   };
   let timer = setTimer(() => { timer = undefined; doKill(); }, graceMs);
-  const clear = () => { if (timer !== undefined) { clearTimeout(timer); timer = undefined; } };
+  const clear = () => {
+    if (timer !== undefined) { clearTimeout(timer); timer = undefined; }
+    if (killTimer !== undefined) { clearTimeout(killTimer); killTimer = undefined; }
+  };
   if (typeof child.once === 'function') { child.once('close', clear); child.once('exit', clear); }
   if (child.stdin && typeof child.stdin.end === 'function') {
     try { child.stdin.end(); } catch { clear(); doKill(); }
@@ -247,7 +282,15 @@ function endChild(child, graceMs = 1500, killFn) {
 
 function relayBeside(cliPath, binName, win = process.platform === 'win32') {
   const mod = win ? path.win32 : path.posix;
-  return mod.join(mod.dirname(cliPath), win && !/\.exe$/i.test(binName) ? `${binName}.exe` : binName);
+  const name = win && !/\.exe$/i.test(binName) ? `${binName}.exe` : binName;
+  let target = cliPath;
+  if (!win && typeof cliPath === 'string' && cliPath.startsWith('/')) {
+    try { target = fs.realpathSync(cliPath); } catch { /* synthetic path */ }
+    if (mod.basename(target) === 'entomatica.js') {
+      return mod.join(mod.dirname(target), 'bin', `${process.platform}-${process.arch}`, name);
+    }
+  }
+  return mod.join(mod.dirname(target), name);
 }
 
 function readJsonc(text) {
@@ -265,7 +308,12 @@ function guardTrustedCli(client, vscode, cliPath, webview, outType, verb) {
   const report = (error) => webview.postMessage({ type: outType, error });
   if (!current()) { report('Open a trusted project with Entomatica enabled and the command installed.'); return null; }
   const config = vscode.workspace.getConfiguration('entomatica').inspect('path');
-  if (config?.workspaceValue !== undefined || config?.workspaceFolderValue !== undefined) {
+  if (
+    config?.workspaceValue !== undefined
+    || config?.workspaceFolderValue !== undefined
+    || config?.workspaceRemoteValue !== undefined
+    || config?.workspaceFolderRemoteValue !== undefined
+  ) {
     report(`Remove the workspace override for entomatica.path before ${verb}. Choose the command in user settings.`);
     return null;
   }
@@ -273,7 +321,7 @@ function guardTrustedCli(client, vscode, cliPath, webview, outType, verb) {
 }
 
 function launchGuardedTerminal(vscode, name, cli, args, root, client) {
-  if ([cli, ...args].some((s) => /\$\{|[\x00-\x1f]/.test(s))) return client.warn('Choose a path without control characters or editor variables.');
+  if ([cli, ...args].some((s) => /\$\{|[\x00-\x1f\x7f\u0080-\u009f]/.test(s))) return client.warn('Choose a path without control characters or editor variables.');
   vscode.window.createTerminal({ name, shellPath: cli, shellArgs: args, cwd: root, isTransient: true }).show();
 }
 
@@ -298,12 +346,30 @@ function readRelayAnnouncement(dir, pid, opts = {}) {
   return said;
 }
 
+function isLinuxZombie(pid, fsImpl = fs) {
+  if (process.platform !== 'linux' || !isPosInt(pid) || typeof fsImpl.readFileSync !== 'function') return false;
+  try {
+    const stat = fsImpl.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const idx = stat.lastIndexOf(')');
+    if (idx < 0) return false;
+    const state = stat.slice(idx + 1).trim().split(/\s+/)[0];
+    return state === 'Z' || state === 'X';
+  } catch { return false; }
+}
+
 function relayAnnounced(dir, pid = process.pid, maxAgeMs = 0, opts = {}) {
   const o = maxAgeMs && typeof maxAgeMs === 'object' ? maxAgeMs : { ...opts, maxAgeMs };
   const said = readRelayAnnouncement(dir, pid, o);
   if (!said) return false;
+  const fsImpl = (o && o.fs) || fs;
+  if (process.platform !== 'win32' && typeof said.name === 'string' && said.name.startsWith('/') && !o.kill && typeof fsImpl.existsSync === 'function') {
+    try { if (!fsImpl.existsSync(said.name)) return false; } catch { return false; }
+  }
   const probe = typeof o.kill === 'function' ? o.kill : (p, s) => process.kill(p, s);
-  try { probe(said.relay, 0); } catch (err) { if (err && err.code === 'ESRCH') return false; }
+  try { probe(said.relay, 0); } catch (err) {
+    if (err && (err.code === 'ESRCH' || (process.platform !== 'win32' && err.code === 'EPERM'))) return false;
+  }
+  if (!o.kill && isLinuxZombie(said.relay, fsImpl)) return false;
   return true;
 }
 
@@ -339,7 +405,7 @@ function relayConnectPlan({
     : `That it names nothing is kept in ${beforeFile}, and ${disconnectLabel} removes it again.`;
   const detail = [
     `The setting ${setting} changes. ${previous} It will name ${binName}: ${relay}.`,
-    `${setting} is one setting for every VS Code profile on this PC, so ${label}\u2019s panel in every window starts through ${binName} from its next start. ${binName} passes everything between the panel and ${label} through unchanged and adds only what a board task asks for. It never answers an approval or a question.`,
+    `${setting} is one setting for every VS Code profile on this computer, so ${label}\u2019s panel in every window starts through ${binName} from its next start. ${binName} passes everything between the panel and ${label} through unchanged and adds only what a board task asks for. It never answers an approval or a question.`,
     ...middleDetail, keeping,
     ...(tailDetail !== undefined ? tailDetail : [`${label} has to start again for this to take effect.`]),
   ].filter(Boolean);
@@ -365,7 +431,7 @@ function relayDisconnectPlan({
       : `The setting ${setting} is removed (it names ${current || 'nothing'} now), so ${label}\u2019s panel starts its own program.`;
   const detail = [
     first,
-    joined ? '' : `It is one setting for every VS Code profile on this PC, so this holds in every window from ${label}\u2019s next start there.${beforeFile ? ` ${beforeFile} is deleted.` : ''}`,
+    joined ? '' : `It is one setting for every VS Code profile on this computer, so this holds in every window from ${label}\u2019s next start there.${beforeFile ? ` ${beforeFile} is deleted.` : ''}`,
     ...middleDetail,
     ...(tailDetail !== undefined ? tailDetail : [`A task set to open in ${label}\u2019s panel cannot start there until you connect it again.`]),
   ].filter(Boolean);
@@ -381,7 +447,7 @@ module.exports = {
   parseVersion, compareVersions, atLeast,
   isFile, isFileAsync, isUncPath, samePath, parseJson, readJson, writeAtomicAsync, writeJsonAtomic, writeJsonAtomicAsync, reason, clampInt,
   pipeJsonLines, endChild, defaultRelayMaxAgeMs, guardTrustedCli, launchGuardedTerminal,
-  relayBeside, readJsonc, relaySetting,
+  isLinuxZombie, relayBeside, readJsonc, relaySetting,
   readRelayAnnouncement, relayAnnounced, relayBefore, saveRelayBefore,
   relayConnectPlan, relayDisconnectPlan,
 };

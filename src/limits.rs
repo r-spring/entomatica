@@ -55,10 +55,11 @@ fn note_dir(provider: &str, dir: &str, text: &str, task: u32, project: &Path) {
             text: text.chars().filter(|c| !c.is_control()).collect(),
             at: time::now_u64(), task, project: path::forward(project),
         };
-        fsx::write_json_atomic(&file(provider, dir)?, &stop, false)
+        fsx::write_json_atomic_private(&file(provider, dir)?, &stop, false)
     })();
 }
 
+#[allow(dead_code)]
 pub fn note(provider: &str, text: &str, task: u32, project: &Path) {
     note_dir(provider, &here(provider), text, task, project);
 }
@@ -72,6 +73,7 @@ fn ended_dir(provider: &str, dir: &str) {
     if known(provider) { if let Ok(p) = file(provider, dir) { let _ = fs::remove_file(p); } }
 }
 
+#[allow(dead_code)]
 pub fn ended(provider: &str) { ended_dir(provider, &here(provider)); }
 
 pub(crate) fn ended_for(provider: &str, account: &str) {
@@ -139,10 +141,6 @@ pub fn forget(provider: &str, account: &str) -> Result<bool> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e.into()),
     }
-}
-
-pub fn accounts() -> Value {
-    accounts_for(&home::accounts().unwrap_or_default())
 }
 
 pub fn accounts_for(accounts: &[home::Account]) -> Value {

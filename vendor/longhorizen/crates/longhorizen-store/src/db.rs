@@ -109,22 +109,62 @@ impl Drop for TxGuard<'_> {
 impl HubDb {
     /// Opens or creates the SQLite ledger at `path` with WAL mode, `busy_timeout=15000`, and schema DDL.
     pub fn open(path: &Path) -> Result<Self> {
-        if let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(p).with_context(|| format!("failed to create {}", p.display()))?;
+        #[cfg(unix)]
+        if let Ok(m) = std::fs::symlink_metadata(path) {
+            anyhow::ensure!(!m.file_type().is_symlink(), "refusing symlinked database {}", path.display());
         }
-        let conn = Connection::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+        #[cfg(unix)]
+        for ext in ["-wal", "-shm"] {
+            let side = std::ffi::OsString::from(format!("{}{ext}", path.as_os_str().to_string_lossy()));
+            if let Ok(m) = std::fs::symlink_metadata(&side) {
+                anyhow::ensure!(!m.file_type().is_symlink(), "refusing symlinked sidecar {:?}", side);
+            }
+        }
+        if let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(p).with_context(|| format!("failed to create {}", p.display()))?;
+        }
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        #[cfg(unix)]
+        {
+            flags |= OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        }
+        let conn = Connection::open_with_flags(path, flags)
+            .with_context(|| format!("failed to open {}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
         conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))?;
+        conn.execute_batch("PRAGMA trusted_schema = OFF;").context("failed to harden SQLite schema trust")?;
         conn.execute_batch(EVENTS_SCHEMA_SQL).context("failed to initialize events schema")?;
         Ok(Self { conn, path: Some(path.to_path_buf()) })
     }
 
     /// Opens an existing SQLite ledger in read-only mode with `busy_timeout=15000`.
     pub fn open_read_only(path: &Path) -> Result<Self> {
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        #[cfg(unix)]
+        if let Ok(m) = std::fs::symlink_metadata(path) {
+            anyhow::ensure!(!m.file_type().is_symlink(), "refusing symlinked database {}", path.display());
+        }
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        #[cfg(unix)]
+        {
+            flags |= OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        }
         let conn = Connection::open_with_flags(path, flags)
             .with_context(|| format!("failed to open read-only {}", path.display()))?;
         conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))?;
-        let _ = conn.execute_batch("PRAGMA temp_store=MEMORY;");
+        let _ = conn.execute_batch("PRAGMA trusted_schema = OFF; PRAGMA temp_store=MEMORY;");
         Ok(Self { conn, path: Some(path.to_path_buf()) })
     }
 
@@ -647,12 +687,16 @@ impl RawAttemptMeta {
     pub fn call(&self) -> Option<&str> { self.live_extra().and_then(|m| m.opt_str("call")).filter(|s| !s.is_empty()) }
     pub fn series(&self) -> Option<&str> { self.live_extra().and_then(|m| m.opt_str("series")) }
     pub fn side(&self) -> Option<&str> { self.live_extra().and_then(|m| m.opt_str("side")) }
+    #[cfg(feature = "standalone-hub")]
     pub fn factor(&self) -> Option<&str> { self.live_extra().and_then(|m| m.opt_str("factor")) }
+    #[cfg(feature = "standalone-hub")]
     pub fn source_receipt(&self) -> Option<i64> { self.live_extra().and_then(|m| m.i64("source_receipt")) }
     pub fn pilot_version(&self) -> Option<i64> { self.live_extra().and_then(|m| m.i64("pilot_version")) }
     pub fn reuse(&self) -> Option<i64> { self.live_extra().and_then(|m| m.i64("reuse")) }
     pub fn feedback(&self) -> Option<&str> { self.live_extra().and_then(|m| m.opt_str("feedback")) }
+    #[cfg(feature = "standalone-hub")]
     pub fn original_tokens(&self) -> Option<u64> { self.live_extra().and_then(|m| m.u64("original_tokens")) }
+    #[cfg(feature = "standalone-hub")]
     pub fn context_bytes(&self) -> Option<u64> { self.live_extra().and_then(|m| m.u64("context_bytes")) }
 
     fn from_map(ev: &EventRecord, d: Map<String, Value>, cohort: Cohort, is_import: bool) -> Self {

@@ -254,7 +254,7 @@ impl CodexDriver {
             else if goal.status == "complete" { Some("idle") } else { return };
         let summary = goal.summary();
         owner.record(&Told {
-            attention, line: Some(summary.clone()), step: stepped.then(|| Step { text: summary, fold: None }),
+            attention, line: Some(summary.clone()), step: stepped.then_some(Step { text: summary, fold: None }),
             note: json!({ "event": "PanelGoal", "status": goal.status, "tokensUsed": goal.tokens_used,
                 "timeUsedSeconds": goal.time_used_seconds, "tokenBudget": goal.token_budget, "panel": true }).to_string(),
             turn: None, stop: false, ..Told::default()
@@ -290,6 +290,16 @@ impl CodexDriver {
         if owner.db.named(owner.claim.id).unwrap_or(true) { return; }
         owner.driver.last_title = Some(title.clone());
         owner.record(&Told { title: Some(title), ..Told::default() });
+    }
+
+    fn record_transcript_path(owner: &Owner<'_>) {
+        let id = owner.claim.id;
+        if owner.db.fact(id, "transcript.path").ok().flatten().is_some_and(|s| !s.trim().is_empty()) {
+            return;
+        }
+        if let Some((_, path)) = crate::agents::locate_transcript(owner.db, id) {
+            let _ = owner.db.set_fact(id, "transcript.path", &path.to_string_lossy());
+        }
     }
 
     fn sync_index_title(owner: &mut Owner<'_>) {
@@ -419,7 +429,7 @@ impl PanelDriver for CodexDriver {
     }
 
     fn on_extension(owner: &mut Owner<'_>, ext: &Value) -> Option<PanelEnd> {
-        let Some(thread) = ext["thread"].as_str() else { return None };
+        let thread = ext["thread"].as_str()?;
         if matches!(ext["method"].as_str(), Some("thread/unsubscribe" | "thread/stop" | "thread/archive" | "thread/delete")) { owner.driver.open.retain(|t| t != thread); }
         else if owner.driver.thread.is_empty() { owner.driver.open.push(thread.to_owned()); }
         else if thread == owner.driver.thread { owner.seen = true; }
@@ -450,6 +460,7 @@ impl PanelDriver for CodexDriver {
             ("turn/started", None) => {
                 owner.driver.turn = params["turn"]["id"].as_str().map(str::to_owned);
                 owner.busy = true; owner.driver.spoken = true; owner.reply.clear();
+                Self::record_transcript_path(owner);
                 if !std::mem::take(&mut owner.announced) { owner.working(); }
             }
             ("serverRequest/resolved", None) => {
@@ -488,6 +499,7 @@ impl PanelDriver for CodexDriver {
                     _ => owner.event(json!({ "hook_event_name": "Interrupt" })),
                 }
                 Self::sync_index_title(owner);
+                Self::record_transcript_path(owner);
                 if owner.interrupting.is_some() { return Some(owner.stop_immediate("you asked with entomatica stop, and Codex interrupted the turn")); }
             }
             ("thread/closed", None) => {
@@ -495,18 +507,16 @@ impl PanelDriver for CodexDriver {
                 owner.step_line(&format!("Closed in Codex's panel: {why}"));
                 return Some(PanelEnd::Closed(why.into(), "closed"));
             }
-            (_, Some(id)) if method.ends_with("/requestApproval") || matches!(
+            (_, Some(id)) if (method.ends_with("/requestApproval") || matches!(
                 method, "item/tool/requestUserInput" | "item/tool/requestOptionPicker" | "item/tool/requestSetupCodexContextPicker"
                     | "item/plan/requestImplementation" | "mcpServer/elicitation/request" | "execCommandApproval" | "applyPatchApproval"
-            ) => {
-                if request_id_key(id).is_some_and(|k| owner.questions.insert(k)) {
-                    let fallback = if method.contains("Approval") { "Waiting for your approval in Codex's panel" } else { "Asked you something in Codex's panel" };
-                    let extracted = codex_wait_prompt(method, params);
-                    let line = extracted.as_deref().unwrap_or(fallback);
-                    let said = extracted.as_deref().unwrap_or("");
-                    let _ = owner.db.set_fact(owner.claim.id, "said", &json!({ "attempt": owner.claim.attempt, "text": said }).to_string());
-                    owner.waiting(method, line);
-                }
+            )) && request_id_key(id).is_some_and(|k| owner.questions.insert(k)) => {
+                let fallback = if method.contains("Approval") { "Waiting for your approval in Codex's panel" } else { "Asked you something in Codex's panel" };
+                let extracted = codex_wait_prompt(method, params);
+                let line = extracted.as_deref().unwrap_or(fallback);
+                let said = extracted.as_deref().unwrap_or("");
+                let _ = owner.db.set_fact(owner.claim.id, "said", &json!({ "attempt": owner.claim.attempt, "text": said }).to_string());
+                owner.waiting(method, line);
             }
             _ => {}
         }
@@ -598,6 +608,7 @@ fn begin(owner: &mut Owner<'_>, opening: &Opening, sent: &mut bool) -> std::resu
     } else { owner.driver.thread = task.session.clone(); }
     let thread = owner.driver.thread.clone();
     owner.bind_conversation(&thread, "thread")?;
+    CodexDriver::record_transcript_path(owner);
     if let Some(name) = started_name.as_deref() { CodexDriver::apply_title(owner, name); }
     else if !task.session.is_empty() { CodexDriver::sync_index_title(owner); }
     // Its tab may be open from before, and then Codex's extension names it no more.

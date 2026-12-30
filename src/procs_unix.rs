@@ -33,13 +33,37 @@ impl Kept {
         let words: Vec<String> = raw.split(|b| *b == 0).filter(|w| !w.is_empty()).map(|w| String::from_utf8_lossy(w).into_owned()).collect();
         let path = std::fs::read_link(format!("/proc/{}/exe", self.pid)).map(|p| p.to_string_lossy().trim_end_matches(" (deleted)").to_owned()).ok()
             .or_else(|| words.first().cloned()).unwrap_or_default();
-        // One program can stand for many: `sh` is dash, and `ls` may be coreutils. The name it was run by says which.
-        let many = ["dash", "busybox", "toybox", "coreutils"].iter().any(|n| path.rsplit('/').next() == Some(*n));
-        let path = words.first().filter(|_| many).map(|w| w.trim_start_matches('-').to_owned()).filter(|w| !w.is_empty()).unwrap_or(path);
-        // Quoted as a shell would, so that the words can be told apart again.
-        let line = words.iter().map(|w| if w.contains(char::is_whitespace) || w.is_empty() { format!("'{}'", w.replace('\'', "\u{2019}")) } else { w.clone() }).collect::<Vec<_>>().join(" ");
+        let path = resolve_exe_path(path, words.first().map(String::as_str));
+        let line = format_cmdline(&words);
         (path, line)
     }
+}
+
+/// One program can stand for many: `sh` is dash (or bash on Fedora/Arch/RHEL/openSUSE), and `ls`
+/// may be coreutils. The name it was run by says which.
+pub(super) fn resolve_exe_path(exe_path: String, argv0: Option<&str>) -> String {
+    let exe_base = exe_path.rsplit('/').next();
+    let argv0 = argv0.map(|w| w.trim_start_matches('-')).filter(|w| !w.is_empty());
+    let argv0_base = argv0.and_then(|w| w.rsplit('/').next());
+    let many = exe_base.is_some_and(|n| {
+        matches!(n, "dash" | "busybox" | "toybox" | "coreutils")
+            || (n == "bash" && argv0_base == Some("sh"))
+    });
+    argv0.filter(|_| many).map(str::to_owned).unwrap_or(exe_path)
+}
+
+/// Quote argv words as a shell would so words can be split back apart without mangling ASCII
+/// single quotes inside shell scripts (such as Claude Code's `eval '...'` wrapper).
+pub(super) fn format_cmdline(words: &[String]) -> String {
+    words.iter().map(|w| {
+        if !w.is_empty() && !w.contains(char::is_whitespace) {
+            w.clone()
+        } else if w.contains('\'') && !w.contains('"') {
+            format!("\"{w}\"")
+        } else {
+            format!("'{}'", w.replace('\'', "\u{2019}"))
+        }
+    }).collect::<Vec<_>>().join(" ")
 }
 
 pub(super) struct Teller(Sender<Word>);
@@ -65,10 +89,11 @@ fn look(r: &mut Recorder, from: Vec<u32>, shared: bool) -> bool {
     any
 }
 
-pub(super) fn run(mut r: Recorder, ear: Ear) {
+pub(super) fn run(mut r: Recorder, ear: Ear, ready: mpsc::SyncSender<()>) {
     let (root, shared) = (r.root, r.shared);
     r.begin(root, None, shared);
     look(&mut r, vec![root], shared);
+    let _ = ready.send(());
     let mut wanted: Vec<(String, Instant, usize)> = Vec::new();
     let mut every = SOON;
     loop {

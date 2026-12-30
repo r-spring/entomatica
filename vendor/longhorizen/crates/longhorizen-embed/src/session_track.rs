@@ -105,9 +105,17 @@ pub fn save_active_sessions(path: &Path, entries: &[ActiveSessionEntry]) -> Resu
     atomic_write(path, text.as_bytes())
 }
 
-/// Detects an Entomatica/Entomatical card ID from `ENTOMATICAL_TASK` or a worktree path.
+fn resolve_task_env(entomatica: Option<String>, entomatical: Option<String>) -> Option<String> {
+    entomatica.or(entomatical)
+}
+
+fn active_task_env() -> Option<String> {
+    resolve_task_env(env_non_empty("ENTOMATICA_TASK"), env_non_empty("ENTOMATICAL_TASK"))
+}
+
+/// Detects an Entomatica/Entomatical card ID from `ENTOMATICA_TASK`, legacy `ENTOMATICAL_TASK`, or a worktree path.
 pub fn detect_card_id(cwd: &str) -> Option<String> {
-    env_non_empty("ENTOMATICAL_TASK").filter(|s| is_valid_card_id(s)).or_else(|| detect_card_id_from_path(cwd))
+    active_task_env().filter(|s| is_valid_card_id(s)).or_else(|| detect_card_id_from_path(cwd))
 }
 
 /// Detects the hub project name from a worktree path or nearest enclosing `.git` directory.
@@ -127,7 +135,7 @@ pub fn detect_project(cwd: &str) -> String {
 
 /// Builds the hub actor/session identifier matching `lh_track.py:build_actor`.
 pub fn build_actor(explicit_session: Option<&str>, card_id: &str, session_id: &str, project: &str, cwd_norm: &str) -> Option<String> {
-    if env_non_empty("ENTOMATICAL_TASK").is_some() { return None; }
+    if active_task_env().is_some() { return None; }
     if !card_id.is_empty() { return Some(format!("card/{card_id}")); }
     if let Some(ex) = explicit_session.map(str::trim).filter(|s| !s.is_empty()) { return Some(ex.into()); }
     if !session_id.is_empty() { return Some(format!("lh/{}", session_id.chars().take(16).collect::<String>())); }
@@ -156,7 +164,7 @@ pub fn clear_active_session(path: &Path, receipt: Option<i64>, session_id: &str,
 pub fn norm_path(value: &str) -> String {
     let cleaned = from_uri(value);
     if cleaned.is_empty() { return String::new(); }
-    let norm = cleaned.replace('\\', "/");
+    let norm = if cfg!(windows) || has_windows_drive(&cleaned) { cleaned.replace('\\', "/") } else { cleaned };
     let joined = if Path::new(&norm).is_absolute() || has_windows_drive(&norm) {
         PathBuf::from(&norm)
     } else {
@@ -172,7 +180,13 @@ pub fn norm_path(value: &str) -> String {
             Component::Normal(seg) => parts.push(seg.to_string_lossy().into_owned()),
         }
     }
-    let s = parts.join("/").replace('\\', "/");
+    let s = if parts.len() == 1 && parts[0].is_empty() {
+        "/".to_owned()
+    } else if cfg!(windows) || has_windows_drive(&norm) {
+        parts.join("/").replace('\\', "/")
+    } else {
+        parts.join("/")
+    };
     let t = if s.len() > 1 { s.trim_end_matches('/').to_string() } else { s };
     if cfg!(windows) { t.to_ascii_lowercase() } else { t }
 }
@@ -299,7 +313,7 @@ fn nudge_output(provider: &str, reason: &str) -> String {
     json!({ "decision": if provider == "antigravity" { "continue" } else { "block" }, "reason": reason }).to_string()
 }
 fn detect_card_id_from_dirs(dirs: &[String]) -> Option<String> {
-    env_non_empty("ENTOMATICAL_TASK").filter(|s| is_valid_card_id(s))
+    active_task_env().filter(|s| is_valid_card_id(s))
         .or_else(|| dirs.iter().find_map(|raw| detect_card_id_from_path(&from_uri(raw))))
 }
 fn detect_card_id_from_path(raw: &str) -> Option<String> {
@@ -326,13 +340,34 @@ fn is_valid_card_id(s: &str) -> bool {
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+fn percent_decode_utf8(input: &str) -> String {
+    let b = input.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len()
+            && let (Some(h), Some(l)) = (
+                (b[i + 1] as char).to_digit(16),
+                (b[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((h << 4) | l) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn from_uri(raw: &str) -> String {
     let t = raw.trim();
     if t.as_bytes().get(..7).is_some_and(|b| b.eq_ignore_ascii_case(b"file://")) {
         let mut s = &t[7..];
-        if s.as_bytes().get(..10).is_some_and(|b| b.eq_ignore_ascii_case(b"localhost/")) { s = &s[10..]; }
-        if s.as_bytes().len() >= 3 && s.as_bytes()[0] == b'/' && s.as_bytes()[2] == b':' { s = &s[1..]; }
-        return s.into();
+        if s.as_bytes().get(..10).is_some_and(|b| b.eq_ignore_ascii_case(b"localhost/")) { s = &s[9..]; }
+        if s.len() >= 3 && s.as_bytes()[0] == b'/' && s.as_bytes()[2] == b':' { s = &s[1..]; }
+        return percent_decode_utf8(s);
     }
     t.into()
 }
@@ -361,6 +396,14 @@ mod tests {
         assert_eq!(detect_card_id_from_path("/tmp/proj/.entomatical/wt/task-42"), Some("task-42".to_string()));
         assert_eq!(detect_card_id_from_path("/tmp/proj/.entomatica/worktrees/task-99"), Some("task-99".to_string()));
         assert_eq!(from_uri("file:///C:/work/repo"), "C:/work/repo");
+        assert_eq!(from_uri("file://localhost/home/dev/my%20repo"), "/home/dev/my repo");
+        #[cfg(unix)]
+        assert_eq!(norm_path("/"), "/");
+        #[cfg(windows)]
+        {
+            assert_eq!(norm_path("C:/"), "c:");
+            assert_eq!(norm_path("C:/work/../repo/"), "c:/repo");
+        }
     }
 
     #[test]
@@ -378,5 +421,18 @@ mod tests {
         assert!(!is_valid_card_id(".."));
         assert!(!is_valid_card_id("a..b"));
         assert_eq!(from_uri("file://日本語"), "日本語");
+    }
+
+    #[test]
+    fn task_env_prefers_entomatica_over_legacy() {
+        assert_eq!(
+            resolve_task_env(Some("42".to_string()), Some("99".to_string())),
+            Some("42".to_string())
+        );
+        assert_eq!(
+            resolve_task_env(None, Some("99".to_string())),
+            Some("99".to_string())
+        );
+        assert_eq!(resolve_task_env(None, None), None);
     }
 }

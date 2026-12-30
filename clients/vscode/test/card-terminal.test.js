@@ -276,3 +276,212 @@ test('close is idempotent, clears timer on sync end throw, oversized frame stops
   host.handle({ type: 'cardTermOpen', id: 4, gen: 1 }, {});
   assert.equal(spawnedArgs.at(-1), String(ct.MAX_HISTORY));
 });
+
+test('media/card-terminal.js handles Ctrl+C, Ctrl+Shift+C (selection & >1MiB), Ctrl+V, and Ctrl+Shift+V paste behaviorally', async () => {
+  const vm = require('node:vm');
+  const src = fs.readFileSync(path.join(__dirname, '..', 'media', 'card-terminal.js'), 'utf8');
+  const winListeners = new Map();
+  const docListeners = new Map();
+  const makeNode = (tag) => {
+    const node = {
+      tagName: String(tag).toUpperCase(),
+      style: {},
+      dataset: {},
+      className: '',
+      textContent: '',
+      hidden: false,
+      isConnected: true,
+      clientWidth: 640,
+      children: [],
+      listeners: new Map(),
+      setAttribute(k, v) { this[k] = v; },
+      addEventListener(ev, fn) { this.listeners.set(ev, fn); },
+      append(...kids) { this.children.push(...kids); },
+    };
+    return node;
+  };
+  let keyHandler = null;
+  let selectionText = '';
+  let clearCount = 0;
+  const pasted = [];
+  let clipboardReadText = null;
+  const sandbox = {
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 1,
+    clearInterval: () => {},
+    requestAnimationFrame: (fn) => { fn(); return 1; },
+    cancelAnimationFrame: () => {},
+    URL,
+    navigator: {
+      clipboard: {
+        readText: () => (clipboardReadText ? clipboardReadText() : Promise.reject(new Error('denied'))),
+      },
+    },
+    getComputedStyle: () => ({ getPropertyValue: () => '' }),
+    document: {
+      currentScript: { nonce: 'n1', src: 'https://example.invalid/media/card-terminal.js' },
+      hidden: false,
+      body: { className: '' },
+      head: makeNode('head'),
+      documentElement: makeNode('html'),
+      createElement: (tag) => makeNode(tag),
+      querySelector: () => null,
+      addEventListener: (ev, fn) => docListeners.set(ev, fn),
+    },
+    EntomaticaCore: {
+      el: (tag, props = {}, ...kids) => {
+        const n = makeNode(tag);
+        if (props.cls) n.className = props.cls;
+        if (props.text != null) n.textContent = props.text;
+        if (props.hidden != null) n.hidden = props.hidden;
+        if (props.style) Object.assign(n.style, props.style);
+        if (props.data) Object.assign(n.dataset, props.data);
+        if (props.on) for (const [k, v] of Object.entries(props.on)) n.addEventListener(k, v);
+        n.append(...kids.flat(Infinity).filter(Boolean));
+        return n;
+      },
+    },
+    Terminal: class {
+      constructor(opts) { this.options = { ...opts }; this.cols = 80; this.rows = 24; }
+      loadAddon() {}
+      onData(fn) { this._onData = fn; }
+      attachCustomKeyEventHandler(fn) { keyHandler = fn; }
+      open() {}
+      reset() {}
+      write(_d, cb) { if (cb) cb(); }
+      resize(cols, rows) { this.cols = cols; this.rows = rows; }
+      hasSelection() { return selectionText.length > 0; }
+      getSelection() { return selectionText; }
+      clearSelection() { clearCount += 1; selectionText = ''; }
+      paste(text) { pasted.push(text); }
+      focus() {}
+      dispose() {}
+    },
+    FitAddon: { FitAddon: class { proposeDimensions() { return { cols: 80, rows: 24 }; } } },
+  };
+  sandbox.window = {
+    addEventListener: (ev, fn) => {
+      const list = winListeners.get(ev) || [];
+      list.push(fn);
+      winListeners.set(ev, list);
+    },
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(src, sandbox);
+
+  const sent = [];
+  const mgr = sandbox.window.createCardTerminals((type, payload) => sent.push({ type, ...payload }));
+  mgr.view({ id: '7', n: 7, title: 'Task 7', attempt: 1, state: 'running' }, { height: 320 });
+  assert.equal(typeof keyHandler, 'function');
+
+  // Make terminal live via cardTermSize message.
+  const openMsg = sent.find((m) => m.type === 'cardTermOpen');
+  assert.ok(openMsg);
+  const dispatchMsg = (data) => {
+    for (const fn of winListeners.get('message') || []) fn({ data });
+  };
+  dispatchMsg({ type: 'cardTermSize', id: 7, gen: openMsg.gen, cols: 80, rows: 24 });
+
+  const makeKey = (key, mods = {}) => {
+    let prevented = false, stopped = false;
+    return {
+      ev: {
+        type: 'keydown',
+        key,
+        ctrlKey: !!mods.ctrl,
+        shiftKey: !!mods.shift,
+        metaKey: !!mods.meta,
+        altKey: !!mods.alt,
+        preventDefault() { prevented = true; },
+        stopPropagation() { stopped = true; },
+      },
+      get prevented() { return prevented; },
+      get stopped() { return stopped; },
+    };
+  };
+
+  // 1. Plain Ctrl+C without selection passes through to xterm (sends SIGINT).
+  selectionText = '';
+  const plainC = makeKey('c', { ctrl: true });
+  assert.equal(keyHandler(plainC.ev), true);
+  assert.equal(plainC.prevented, false);
+  assert.equal(sent.filter((m) => m.type === 'copyText').length, 0);
+
+  // 2. Ctrl+Shift+C without selection is swallowed AND prevented/stopped (never opens native OS terminal).
+  const shiftCNoSel = makeKey('C', { ctrl: true, shift: true });
+  assert.equal(keyHandler(shiftCNoSel.ev), false);
+  assert.equal(shiftCNoSel.prevented, true);
+  assert.equal(shiftCNoSel.stopped, true);
+  assert.equal(sent.filter((m) => m.type === 'copyText').length, 0);
+
+  // 3. Ctrl+C with selection copies, clears selection, and prevents/stops native Chromium copyHandler race.
+  selectionText = 'hello linux';
+  clearCount = 0;
+  const ctrlCSel = makeKey('c', { ctrl: true });
+  assert.equal(keyHandler(ctrlCSel.ev), false);
+  assert.equal(ctrlCSel.prevented, true);
+  assert.equal(ctrlCSel.stopped, true);
+  assert.equal(clearCount, 1);
+  assert.equal(sent.at(-1).type, 'copyText');
+  assert.equal(sent.at(-1).text, 'hello linux');
+
+  // 4. Ctrl+Shift+C with selection copies, clears selection, and prevents/stops propagation.
+  selectionText = 'shift copied';
+  clearCount = 0;
+  const shiftCSel = makeKey('C', { ctrl: true, shift: true });
+  assert.equal(keyHandler(shiftCSel.ev), false);
+  assert.equal(shiftCSel.prevented, true);
+  assert.equal(shiftCSel.stopped, true);
+  assert.equal(clearCount, 1);
+  assert.equal(sent.at(-1).type, 'copyText');
+  assert.equal(sent.at(-1).text, 'shift copied');
+
+  // 5. Selection > 1 MiB truncates copy, STILL prevents/stops, AND clears selection.
+  selectionText = 'a'.repeat(1_000_050);
+  clearCount = 0;
+  const hugeCopy = makeKey('c', { ctrl: true });
+  assert.equal(keyHandler(hugeCopy.ev), false);
+  assert.equal(hugeCopy.prevented, true);
+  assert.equal(hugeCopy.stopped, true);
+  assert.equal(clearCount, 1);
+  assert.equal(sent.at(-1).type, 'copyText');
+  assert.equal(sent.at(-1).text.length, 1_000_000);
+
+  // 6. Plain Ctrl+V passes through to xterm (for terminal apps like vim/bash).
+  const plainV = makeKey('v', { ctrl: true });
+  assert.equal(keyHandler(plainV.ev), true);
+  assert.equal(plainV.prevented, false);
+  assert.equal(sent.filter((m) => m.type === 'cardTerminalPaste').length, 0);
+
+  // 7. Cmd+V returns false for native macOS paste without triggering cardTerminalPaste.
+  const cmdV = makeKey('v', { meta: true });
+  assert.equal(keyHandler(cmdV.ev), false);
+  assert.equal(sent.filter((m) => m.type === 'cardTerminalPaste').length, 0);
+
+  // 8. Ctrl+Shift+V prevents/stops and requests host clipboard paste; host reply pastes once.
+  const shiftV = makeKey('V', { ctrl: true, shift: true });
+  assert.equal(keyHandler(shiftV.ev), false);
+  assert.equal(shiftV.prevented, true);
+  assert.equal(shiftV.stopped, true);
+  assert.deepEqual(sent.at(-1), { type: 'cardTerminalPaste', id: 7, gen: openMsg.gen });
+  dispatchMsg({ type: 'cardTerminalPasted', id: 7, gen: openMsg.gen, text: 'pasted from host' });
+  assert.deepEqual(pasted, ['pasted from host']);
+
+  // Also accepts host reply when gen is omitted, and ignores mismatched gen.
+  dispatchMsg({ type: 'cardTerminalPasted', id: 7, gen: openMsg.gen + 99, text: 'stale' });
+  dispatchMsg({ type: 'cardTerminalPasted', id: 7, text: 'no-gen reply' });
+  assert.deepEqual(pasted, ['pasted from host', 'no-gen reply']);
+
+  // 9. Standalone fallback via navigator.clipboard.readText() works when no host replies, and ignores late host reply.
+  clipboardReadText = async () => 'fallback text';
+  const shiftV2 = makeKey('V', { ctrl: true, shift: true });
+  assert.equal(keyHandler(shiftV2.ev), false);
+  await new Promise((r) => setTimeout(r, 200));
+  assert.deepEqual(pasted, ['pasted from host', 'no-gen reply', 'fallback text']);
+  dispatchMsg({ type: 'cardTerminalPasted', id: 7, gen: openMsg.gen, text: 'late duplicate' });
+  assert.deepEqual(pasted, ['pasted from host', 'no-gen reply', 'fallback text']);
+
+  mgr.dispose();
+});

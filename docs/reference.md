@@ -17,9 +17,9 @@ The VS Code board has fourteen layouts. In a wide editor, the status counters in
 
 ## Build and install
 
-Download prebuilt binaries (`entomatica`, `entomatica-claude`, `entomatica-codex`, `entomatica-grok`) and `entomatica.vsix` from GitHub Releases when a version is tagged, or build and install locally from source. Building locally requires Rust 1.89 or newer and, on Windows, the Visual Studio C++ build tools. From this folder:
+Download prebuilt binaries (`entomatica`, `entomatica-claude`, `entomatica-codex`, `entomatica-grok` for Windows x64, Linux x64, and Linux arm64) and `entomatica.vsix` from GitHub Releases when a version is tagged, or build and install locally from source. Building locally requires Rust 1.89 or newer, the Visual Studio C++ build tools on Windows, and a C compiler (`gcc` / `build-essential` on Debian/Ubuntu) on Linux. From this folder:
 
-```powershell
+```sh
 cargo install --path . --locked
 ```
 
@@ -31,10 +31,18 @@ This compiles a release build and copies four programs into Cargo's own folder, 
 
 ## In VS Code
 
-`clients/vscode` is an optional board for the command, in VS Code's sidebar or an editor tab. It shows the board in fourteen layouts with themes, adds and edits tasks, starts each one where the task says it opens, and shows held sessions in ordinary terminals. Install the command first, then from `clients/vscode`:
+`clients/vscode` is an optional board for the command, in VS Code or VSCodium's sidebar or an editor tab. It shows the board in fourteen layouts with themes, adds and edits tasks, starts each one where the task says it opens, and shows held sessions in ordinary terminals. Install the command first, then from `clients/vscode`:
 
-```powershell
+```sh
 npm run install-local
+```
+
+Or package `entomatica.vsix` with `npm run package` and install it directly into VS Code or VSCodium:
+
+```sh
+code --install-extension entomatica.vsix --force
+# or on VSCodium:
+codium --install-extension entomatica.vsix --force
 ```
 
 Click the Entomatica button (two stacked diamonds) in the activity bar. The [extension guide](vscode.md) covers the rest.
@@ -45,19 +53,19 @@ A client keeps one `entomatica follow` running instead of asking for `list --jso
 
 ## Where to start
 
-In an **external** terminal, change to a test folder. The first example opens a plain interactive shell so you can try it without an agent account. The examples use PowerShell on Windows.
+In an **external** terminal, change to a test folder. The first example opens a plain interactive shell so you can try it without an agent account.
 
-```powershell
+```sh
 entomatica init 2
 entomatica add "Check the first terminal"
 entomatica add "Check the second terminal"
 entomatica watch
 ```
 
-Open two more terminals in the same folder. Run this once in each, using `bash` in place of `pwsh` on Linux.
+Open two more terminals in the same folder. Run this once in each (using `pwsh -NoProfile` in place of `bash` on Windows):
 
-```powershell
-entomatica run next -- pwsh -NoProfile
+```sh
+entomatica run next -- bash
 ```
 
 Each shell gets its own task. Press **Ctrl+C** in the watch window and reopen it with **watch**. The shells keep running. Type **exit** in one shell. Its task should move to Review. Verify its work and use `done ID` to mark it complete.
@@ -66,7 +74,7 @@ Each shell gets its own task. Press **Ctrl+C** in the watch window and reopen it
 
 A task can name a provider. Then `start` needs no program: the command starts that provider's own program with the task's prompt, model, effort, account and permission.
 
-```powershell
+```sh
 entomatica add --worktree --provider claude --place held --prompt "Review the navigation" "Navigation"
 entomatica start next
 ```
@@ -343,7 +351,7 @@ A saved prompt is one you use often, kept in `~/.entomatica/prompts.json` for ev
 - The fast-forward-only main-folder guard on a real Claude session. The PreToolUse `fence` hook itself has stopped real Claude sessions and returned its refusal reason (for bypass guardrails), while the main-folder git-write refusal rules themselves have only been triggered by tests.
 - Saved prompts in a client, and how good the parts found by matching words are on a real project.
 - Usage-limit notes for non-Claude sign-ins. Real Claude usage limits have been recorded and handled with `continue --next`; limit detection for Codex, Grok and Antigravity has only been tested against synthetic hook/stop messages.
-- An interactive Linux desktop with real provider sessions. The integration test suite (19 files under `tests/`) and headless VSCodium smoke checks (`tools/cloud/editor.js`) run on Linux with stand-in programs, not a live desktop terminal emulator or real provider accounts.
+- An interactive Linux desktop with real provider sessions. The integration test suite (under `tests/`) and headless VSCodium smoke checks (`tools/cloud/editor.js`) run on Linux with stand-in programs, not a live desktop terminal emulator or real provider accounts.
 
 ## What to carry forward
 

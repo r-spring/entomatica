@@ -4,6 +4,7 @@
 // vault uploads. Zero runtime deps (`vscode`, `cli`, `awake`, `confirm` injected); argv arrays only,
 // strict input validation, `awake()` guard, safe JSON parsing, and modal confirm before `vault upload`.
 
+const os = require('os');
 const path = require('path');
 const { isObj, isUncPath, reason } = require('./host-util');
 
@@ -41,7 +42,10 @@ function reqTaskId(v, l = 'id') {
 }
 
 function reqPath(v, l, rel = false) {
-  const s = reqStr(v, l, { maxLen: rel ? 512 : 1024 });
+  let s = reqStr(v, l, { maxLen: rel ? 512 : 1024 });
+  if (!rel && (s === '~' || s.startsWith('~/') || (process.platform === 'win32' && s.startsWith('~\\')))) {
+    s = s === '~' ? os.homedir() : path.join(os.homedir(), s.slice(2));
+  }
   if (isUncPath(s)) reqErr(l, 'network (UNC) paths are not allowed.');
   if (PATH_BAD_RE.test(s)) reqErr(l, 'contains disallowed wildcard characters.');
   if (TRAVERSAL_RE.test(s)) reqErr(l, "must not contain '..' path traversal segments.");

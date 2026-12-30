@@ -142,7 +142,7 @@ pub fn parse_memory_limit_mb(spec: &str, meminfo_text: Option<&str>) -> Option<u
             let mut p = l.strip_prefix("MemAvailable:")?.split_whitespace();
             let d = p.next()?; (p.next()? == "kB").then(|| d.parse::<u64>().ok()).flatten()
         })?;
-        return Some((kb / 1024).saturating_sub(2048).max(4096));
+        return Some((kb / 1024).saturating_sub(2048).max(4096.min(kb / 1024)));
     }
     let (digits, unit) = s.len().checked_sub(1).filter(|&n| n > 0).map(|n| s.split_at(n))?;
     if digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) { return None; }
@@ -173,7 +173,8 @@ fn apply_memory_limit_bytes_io(bytes: u64) -> std::io::Result<MemoryLimitOutcome
     let eff = if cur.rlim_max != libc::RLIM_INFINITY && req > cur.rlim_max { cur.rlim_max } else { req };
     let next = libc::rlimit { rlim_cur: eff, rlim_max: cur.rlim_max };
     if unsafe { libc::setrlimit(libc::RLIMIT_AS, &next) } != 0 { return Err(std::io::Error::last_os_error()); } // SAFETY: eff <= rlim_max.
-    Ok(MemoryLimitOutcome::Applied { bytes: eff as u64 })
+    #[allow(clippy::useless_conversion)]
+    Ok(MemoryLimitOutcome::Applied { bytes: u64::from(eff) })
 }
 #[cfg(not(target_os = "linux"))]
 fn apply_memory_limit_bytes_io(_bytes: u64) -> std::io::Result<MemoryLimitOutcome> { Ok(MemoryLimitOutcome::UnsupportedPlatform) }
@@ -203,13 +204,21 @@ pub fn systemd_memory_wrap(prog: &Path, args: &[String], limit_mb: u64) -> Optio
         let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")?;
         if !Path::new(&runtime_dir).join("systemd").join("private").exists() { return None; }
         let sd = program::find(std::ffi::OsStr::new("systemd-run")).ok()?;
-        let ok = Command::new(&sd)
-            .args(["--user", "--scope", "--quiet", "--collect", "--", "true"])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
+        static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let ok = *OK.get_or_init(|| {
+            Command::new(&sd)
+                .args([
+                    "--user", "--scope", "--quiet", "--collect",
+                    "-p", "MemoryMax=64M",
+                    "-p", "OOMPolicy=continue",
+                    "--", "true",
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        });
         if !ok { return None; }
         let prog_str = prog.to_str()?.to_owned();
         let mut wrapped = vec![

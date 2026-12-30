@@ -9,7 +9,7 @@ npm install -g @r-spring/entomatica --registry=https://npm.pkg.github.com
 
 GitHub asks everybody to sign in first. The password is a [personal access token (classic)](https://github.com/settings/tokens) with the right `read:packages`.
 
-This installs the `entomatica` command for 64-bit Windows and Linux (x64). Nothing is compiled and nothing is downloaded after the install. You bring the agents you already use, installed and signed in.
+This installs the `entomatica` command for 64-bit Windows (x64) and Linux (x64 and arm64). Nothing is compiled and nothing is downloaded after the install. On Linux, if global `npm install -g` fails with `EACCES`, use a user-owned npm prefix (such as nvm, Volta, or `npm config set prefix ~/.local`) rather than running with `sudo`. You bring the agents you already use, installed and signed in.
 
 ```sh
 cd your-project

@@ -13,7 +13,7 @@ use std::fmt::Write as _;
 use std::io::{self, BufRead, BufReader, Cursor, Read, Write};
 use std::num::NonZeroU16;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -196,7 +196,7 @@ fn prefix_has_valid_token(prefix: &str, expected: &str) -> bool {
     let Some(pos) = prefix.find("\"token\"") else { return false };
     let Some(rest) = prefix[pos + 7..].trim_start().strip_prefix(':').map(str::trim_start).and_then(|s| s.strip_prefix('"')) else { return false };
     let Some(end) = rest.find('"') else { return false };
-    !rest[..end].contains('\\') && wire::ct_eq(rest[..end].as_bytes(), expected.as_bytes())
+    !rest[..end].contains('\\') && wire::ct_eq(&rest.as_bytes()[..end], expected.as_bytes())
 }
 
 fn handle_client(
@@ -318,7 +318,19 @@ fn serve(listener: Listener, token: SecretToken, main: SyncSender<Msg>) {
     let attach_active = Arc::new(AtomicUsize::new(0));
     let token = Arc::new(token);
     let mut next_id = 0u64;
-    for stream in listener.incoming().flatten() {
+    for stream in listener.incoming() {
+        let stream = match stream {
+            Ok(s) => s,
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted) => {
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            Err(e) if matches!(e.raw_os_error(), Some(libc_err) if cfg!(unix) && matches!(libc_err, 23 | 24)) => {
+                thread::sleep(Duration::from_millis(25));
+                continue;
+            }
+            Err(_) => break,
+        };
         if control_active.fetch_add(1, Ordering::AcqRel) >= MAX_CONTROL_THREADS {
             control_active.fetch_sub(1, Ordering::AcqRel);
             continue;
@@ -332,7 +344,7 @@ fn serve(listener: Listener, token: SecretToken, main: SyncSender<Msg>) {
 
 struct Session {
     master: Option<Box<dyn MasterPty + Send>>, writer: Option<Box<dyn Write + Send>>,
-    killer: Box<dyn ChildKiller + Send + Sync>, child_pid: u32,
+    killer: Box<dyn ChildKiller + Send + Sync>, child_pid: u32, child_start: Option<u64>,
     parser: vt100::Parser, questions: Questions, clients: Vec<(u64, SyncSender<Vec<u8>>)>,
     endpoint: Endpoint, _watching: Option<crate::procs::Watching>,
 }
@@ -343,14 +355,65 @@ impl Drop for Session {
 
 impl Session {
     fn close_pty(&mut self) { self.writer = None; #[cfg(windows)] { self.master = None; } }
-    fn kill_tree(&mut self) {
-        if self.child_pid > 0 {
-            #[cfg(unix)]
-            if let Ok(pgid) = libc::pid_t::try_from(self.child_pid) {
-                // SAFETY: PTY child runs in its own session/process group; negative PID targets it.
-                unsafe { libc::kill(-pgid, libc::SIGTERM); libc::kill(-pgid, libc::SIGKILL); }
+    fn kill_tree(&mut self, still_running: bool) {
+        if !still_running { return; }
+        if self.child_pid > 1 {
+            let verified = self.child_start.is_none_or(|st| crate::program::process_start(self.child_pid) == Some(st));
+            if verified {
+                #[cfg(unix)]
+                if let Ok(pgid) = libc::pid_t::try_from(self.child_pid) {
+                    let mut desc = crate::program::family(self.child_pid);
+                    let alive = |p: libc::pid_t, st: Option<u64>| match st {
+                        Some(expected) => crate::program::started_at(p) == Some(expected),
+                        // SAFETY: signal 0 probes existence only.
+                        None => unsafe { libc::kill(p, 0) == 0 },
+                    };
+                    let is_leader = unsafe { libc::getpgid(pgid) } == pgid;
+                    let group_safe = || {
+                        is_leader
+                            && self.child_start.is_none_or(|expected| {
+                                crate::program::started_at(pgid).is_none_or(|actual| actual == expected)
+                            })
+                    };
+                    // SAFETY: PTY child runs in its own session/process group; verified start time.
+                    unsafe {
+                        if group_safe() { libc::kill(-pgid, libc::SIGTERM); }
+                        libc::kill(pgid, libc::SIGTERM);
+                    }
+                    for &(dp, st) in &desc {
+                        if alive(dp, st) { unsafe { libc::kill(dp, libc::SIGTERM); } }
+                    }
+                    let deadline = Instant::now() + Duration::from_millis(400);
+                    while Instant::now() < deadline
+                        && (alive(pgid, self.child_start)
+                            || desc.iter().any(|&(dp, st)| alive(dp, st))
+                            || (group_safe() && unsafe { libc::kill(-pgid, 0) == 0 }))
+                    {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    // Re-scan descendants of any still-living leader or child before escalating to SIGKILL.
+                    let mut extra = Vec::new();
+                    if alive(pgid, self.child_start) { extra.extend(crate::program::family(self.child_pid)); }
+                    for &(dp, st) in &desc {
+                        if alive(dp, st) {
+                            if let Ok(u) = u32::try_from(dp) { extra.extend(crate::program::family(u)); }
+                        }
+                    }
+                    for item in extra { if !desc.contains(&item) { desc.push(item); } }
+                    if group_safe() {
+                        // SAFETY: PGID still belongs to the original group even if the leader exited.
+                        unsafe { libc::kill(-pgid, libc::SIGKILL); }
+                    }
+                    if alive(pgid, self.child_start) {
+                        unsafe { libc::kill(pgid, libc::SIGKILL); }
+                    }
+                    for &(dp, st) in &desc {
+                        if alive(dp, st) { unsafe { libc::kill(dp, libc::SIGKILL); } }
+                    }
+                }
+                #[cfg(windows)]
+                crate::finish::kill_pid_tree(self.child_pid);
             }
-            crate::finish::kill_pid_tree(self.child_pid);
         }
         let _ = self.killer.kill();
     }
@@ -405,10 +468,7 @@ pub fn hold(db: &mut Board, spec: Spec, ready: &mut dyn FnMut(Ready)) -> Result<
     loop {
         let msg = match exited {
             None => inbox.recv().ok(),
-            Some(at) => match inbox.recv_timeout(Duration::from_secs(2).saturating_sub(at.elapsed())) {
-                Ok(m) => Some(m),
-                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => None,
-            },
+            Some(at) => inbox.recv_timeout(Duration::from_secs(2).saturating_sub(at.elapsed())).ok(),
         };
         match msg {
             None => break,
@@ -436,7 +496,7 @@ pub fn hold(db: &mut Board, spec: Spec, ready: &mut dyn FnMut(Ready)) -> Result<
             Some(Msg::Screen(n, to)) => { let _ = to.send(text(&mut session.parser, n)); }
             Some(Msg::Stop(to, answered)) => {
                 let res = db.stopping(&claim).map_err(|e| format!("{e:#}"));
-                if res.is_ok() { session.kill_tree(); session.close_pty(); }
+                if res.is_ok() { session.kill_tree(exited.is_none()); session.close_pty(); }
                 let _ = to.send(res);
                 answers.push(answered);
             }
@@ -489,9 +549,13 @@ fn open(db: &Board, claim: &Claim, spec: &Spec, main: &SyncSender<Msg>) -> Resul
         return Err(err);
     }
     let plan = spec.attempt.and_then(|_| heard::Plan::new(db, claim.id, &spec.args, &cwd));
-    let mut child = pair.slave.spawn_command(cmd).map_err(|err| { wire::cleanup_endpoint(&endpoint); err }).with_context(|| format!("Unable to start {}", spec.program))?;
+    // Defensively restore default SIGINT disposition so PTY children never inherit SIG_IGN.
+    #[cfg(unix)]
+    unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL); }
+    let mut child = pair.slave.spawn_command(cmd).inspect_err(|_| { wire::cleanup_endpoint(&endpoint); }).with_context(|| format!("Unable to start {}", spec.program))?;
     drop(pair.slave);
     let (killer, pid) = (child.clone_killer(), child.process_id().unwrap_or(0));
+    let child_start = if pid > 0 { crate::program::process_start(pid) } else { None };
     let (mut reader, writer) = (pair.master.try_clone_reader()?, pair.master.take_writer()?);
 
     for retry in 0..3u64 {
@@ -505,7 +569,14 @@ fn open(db: &Board, claim: &Claim, spec: &Spec, main: &SyncSender<Msg>) -> Resul
     let to = main.clone();
     thread::spawn(move || {
         let mut buf = [0u8; 16384];
-        while let Ok(n @ 1..) = reader.read(&mut buf) { if to.send(Msg::Output(buf[..n].to_vec())).is_err() { return; } }
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => { if to.send(Msg::Output(buf[..n].to_vec())).is_err() { return; } }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
         let _ = to.send(Msg::Closed);
     });
     let to = main.clone();
@@ -515,5 +586,5 @@ fn open(db: &Board, claim: &Claim, spec: &Spec, main: &SyncSender<Msg>) -> Resul
     });
     let (to, token) = (main.clone(), SecretToken(endpoint.token.clone()));
     thread::spawn(move || serve(listener, token, to));
-    Ok((Session { master: Some(pair.master), writer: Some(writer), killer, child_pid: pid, _watching: watching, parser: vt100::Parser::new(cells(size.rows), cells(size.cols), 5000), questions: Questions::default(), clients: Vec::new(), endpoint }, plan))
+    Ok((Session { master: Some(pair.master), writer: Some(writer), killer, child_pid: pid, child_start, _watching: watching, parser: vt100::Parser::new(cells(size.rows), cells(size.cols), 5000), questions: Questions::default(), clients: Vec::new(), endpoint }, plan))
 }

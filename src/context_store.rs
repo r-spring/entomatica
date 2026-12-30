@@ -465,6 +465,12 @@ fn final_path_of_file(file: &File) -> Option<PathBuf> {
     Some(PathBuf::from(String::from_utf16_lossy(&buf[..got as usize])))
 }
 
+#[cfg(target_os = "linux")]
+fn final_path_of_file(file: &File) -> Option<PathBuf> {
+    use std::os::fd::AsRawFd;
+    fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()
+}
+
 fn nofollow_opts() -> OpenOptions {
     let mut opts = OpenOptions::new();
     #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; opts.custom_flags(libc::O_NOFOLLOW); }
@@ -483,13 +489,17 @@ fn open_nofollow_in(path: &Path, root: Option<&Path>, append: bool) -> Result<Fi
     {
         use std::os::windows::fs::MetadataExt;
         ensure!(meta.file_attributes() & 0x0400 == 0, "The linked Obsidian note resolves through a symbolic link.");
-        if let Some(expected_root) = root {
-            if let Some(real) = final_path_of_file(&file) {
-                ensure!(path_inside(&real, expected_root) && norm_key(&real) != norm_key(expected_root), "The Obsidian note handle resolved outside its configured vault folder.");
-            }
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    if let Some(expected_root) = root {
+        if let Some(real) = final_path_of_file(&file) {
+            ensure!(
+                path_inside(&real, expected_root) && norm_key(&real) != norm_key(expected_root),
+                "The Obsidian note handle resolved outside its configured vault folder."
+            );
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     let _ = root;
     Ok(file)
 }
@@ -563,7 +573,7 @@ pub fn create_obsidian_note(folder: &Path, title: &str, prompt: &str) -> Result<
         opts.write(true).create_new(true);
         match opts.open(&target) {
             Ok(mut f) => {
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "linux"))]
                 if let Some(real) = final_path_of_file(&f) {
                     ensure!(path_inside(&real, &root), "Created Obsidian note resolved outside its vault.");
                 }
@@ -618,7 +628,12 @@ impl Drop for ZeroizedString {
 impl AsanaToken {
     pub fn new(raw: impl Into<String>) -> Result<Self> {
         let t = raw.into().trim().to_owned();
-        ensure!(!t.is_empty(), "No Asana token. Store ASANA_TOKEN in Windows Credential Manager (secret get ASANA_TOKEN) or set the ASANA_PAT environment variable.");
+        let hint = if cfg!(windows) {
+            "Store ASANA_TOKEN in Windows Credential Manager (secret get ASANA_TOKEN) or set the ASANA_PAT environment variable."
+        } else {
+            "Store it in the desktop keyring (secret-tool lookup service entomatica account asana), provide secret get ASANA_TOKEN, or set the ASANA_PAT environment variable."
+        };
+        ensure!(!t.is_empty(), "No Asana token. {hint}");
         ensure!(!t.bytes().any(|b| b < 0x20 || b == 0x7f), "Invalid Asana token: control characters are not allowed.");
         Ok(Self(t))
     }
@@ -634,6 +649,16 @@ pub enum TokenSource { Env(String), Command { program: PathBuf, args: Vec<String
 impl TokenSource {
     pub fn default_env() -> Self { Self::Env("ASANA_PAT".to_owned()) }
     pub fn secret_get(name: impl Into<String>) -> Self { Self::Command { program: PathBuf::from("secret"), args: vec!["get".to_owned(), name.into()] } }
+    pub fn default_sources() -> Vec<Self> {
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut sources = vec![Self::default_env(), Self::secret_get("ASANA_TOKEN")];
+        #[cfg(target_os = "linux")]
+        sources.push(Self::Command {
+            program: PathBuf::from("secret-tool"),
+            args: vec!["lookup".into(), "service".into(), "entomatica".into(), "account".into(), "asana".into()],
+        });
+        sources
+    }
 }
 
 pub fn resolve_asana_token(sources: &[TokenSource]) -> Result<AsanaToken> {
@@ -664,7 +689,12 @@ pub fn resolve_asana_token(sources: &[TokenSource]) -> Result<AsanaToken> {
         }
     }
     let detail = if errors.is_empty() { String::new() } else { format!(" ({})", errors.join("; ")) };
-    bail!("No Asana token found in environment or credential command{detail}. Store ASANA_TOKEN in Windows Credential Manager (secret get ASANA_TOKEN) or set the ASANA_PAT environment variable.")
+    let hint = if cfg!(windows) {
+        "Store ASANA_TOKEN in Windows Credential Manager (secret get ASANA_TOKEN) or set the ASANA_PAT environment variable."
+    } else {
+        "Store it in the desktop keyring (secret-tool lookup service entomatica account asana), provide secret get ASANA_TOKEN, or set the ASANA_PAT environment variable."
+    };
+    bail!("No Asana token found in environment or credential command{detail}. {hint}")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -816,7 +846,7 @@ impl AsanaClient {
     pub fn projects(&self, workspace_gid: &str) -> Result<AsanaList<AsanaEntity>> {
         validate_gid(workspace_gid, "workspace")?;
         let mut list = self.asana_list(&format!("/projects?workspace={}&archived=false&opt_fields=name", percent_encode(workspace_gid)), "project", asana_entity)?;
-        list.items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        list.items.sort_by_key(|a| a.name.to_lowercase());
         Ok(list)
     }
 

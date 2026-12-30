@@ -15,11 +15,29 @@ const TYPES = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascrip
 
 let browser, server, missing = '';
 
+function launchOptions() {
+  const list = [];
+  const seen = new Set();
+  const addExec = (candidate) => {
+    if (!candidate || seen.has(candidate)) return;
+    seen.add(candidate);
+    if (fs.existsSync(candidate)) list.push({ executablePath: candidate });
+  };
+  addExec(process.env.CHROME_PATH);
+  list.push({}, { channel: 'chrome' });
+  if (process.platform === 'linux') {
+    for (const candidate of ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable']) {
+      addExec(candidate);
+    }
+  }
+  return list;
+}
+
 async function start() {
   if (browser || missing) return;
   let playwright;
   try { playwright = require(process.env.PLAYWRIGHT_CORE || 'playwright-core'); } catch { missing = 'playwright-core is not installed'; return; }
-  for (const options of [{}, { channel: 'chrome' }]) {
+  for (const options of launchOptions()) {
     try { browser = await playwright.chromium.launch(options); break; } catch { /* the next one */ }
   }
   if (!browser) { missing = 'no Chromium or Chrome to open the page in'; return; }

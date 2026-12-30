@@ -1,18 +1,18 @@
-# Protocol 1 wire reference
+# Protocol 1 wire reference (retired in v0.34)
+
+> **Retired:** Protocol 1 was replaced by [Add-on System v2](../v2/README.md) in Entomatica v0.34. This document is kept as a historical wire reference for the frozen `tests/addons/events.jsonl` fixture.
 
 The host owns authorization. A client cannot request a new grant over the
-wire. The topic matrix, user controls and platform status are in
-`docs/addons.md`. See `packages.md` for signing. **These exchanges use
-synthetic data. Only Linux x86-64 has an opt-in start path, subject to
-kernel isolation checks.**
+wire. The current v2 topic matrix, user controls and platform status are in
+`docs/addons.md` and `docs/addons/v2/`. See `packages.md` for historical v1
+signing details. **These exchanges use synthetic data.**
 
-## Try the no-network counter
+## Historical no-network counter fixture
 
-From the repository root, run `python tests/addons/counter.py` with Python 3
-and an existing jsonschema installation supporting draft 2020-12. The script
-reads fixed files, constructs both sides in memory and compares every byte
-with `examples/counter.jsonl`. It opens no board, starts no package and uses
-no provider. The transcript interleaves the two directions for reading.
+The standalone v1 Python counter simulator (`tests/addons/counter.py`) was
+removed when Protocol 1 was retired in v0.34; the archived synthetic fixture
+transcripts remain in `examples/counter.jsonl`, `examples/recovery.jsonl`,
+and `tests/addons/events.jsonl` for reference. In that fixture:
 
 1. The counter declares only `task.lifecycle` in `examples/manifest.json`.
    A second request tries to combine it with `turn.usage`. The entire request

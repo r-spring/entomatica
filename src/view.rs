@@ -37,7 +37,7 @@ fn is_bidi(c: char) -> bool {
 pub(crate) fn clean(s: &str) -> String { s.chars().filter(|&c| !c.is_control() && !is_bidi(c)).collect() }
 
 pub fn show(board: &Snapshot) -> Result<()> {
-    let color = interactive() && env::var_os("NO_COLOR").is_none();
+    let color = interactive() && env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
     let mut out = io::stdout().lock();
     let count = |st: &str| board.tasks.iter().filter(|t| t.state == st).count();
     let asking = board.tasks.iter().filter(|t| label(t) == "needs you").count();

@@ -82,7 +82,8 @@ fn sign_in_key() -> SignInKey {
 }
 
 pub fn sign_ins() -> Vec<SignIn> {
-    static CACHE: OnceLock<Mutex<Option<(SignInKey, Vec<SignIn>)>>> = OnceLock::new();
+    type SignInCache = Option<(SignInKey, Vec<SignIn>)>;
+    static CACHE: OnceLock<Mutex<SignInCache>> = OnceLock::new();
     let key = sign_in_key();
     let cache = CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = cache.lock() {
@@ -110,7 +111,7 @@ fn kept(p: &str, dir: &str) -> Option<Reading> {
     let r: Reading = serde_json::from_slice(&fs::read(file(p, dir).ok()?).ok()?).ok()?;
     (r.provider == p && r.dir == dir).then_some(r)
 }
-fn keep(r: &Reading) -> Result<()> { fsx::write_json_atomic(&file(&r.provider, &r.dir)?, r, false)?; let _ = history::record(r); Ok(()) }
+fn keep(r: &Reading) -> Result<()> { fsx::write_json_atomic_private(&file(&r.provider, &r.dir)?, r, false)?; let _ = history::record(r); Ok(()) }
 fn reset(v: &Value) -> Option<u64> {
     match v { Value::String(s) => seconds(s), Value::Number(_) => v.as_f64().filter(|a| a.is_finite() && *a > 0.0).map(|a| a.round() as u64), _ => None }
 }
@@ -213,6 +214,21 @@ fn read_agy_usage(printed: &str) -> Result<Vec<Window>> {
     Ok(windows)
 }
 
+fn grok_identity_dir(account: &str) -> Option<PathBuf> {
+    if account.is_empty() {
+        crate::identity::default_grok_home()
+    } else {
+        home::account(account, "grok").ok().and_then(|a| {
+            let trimmed = a.dir.trim();
+            if trimmed.is_empty() {
+                crate::identity::default_grok_home()
+            } else {
+                Some(PathBuf::from(trimmed))
+            }
+        })
+    }
+}
+
 fn ask(provider: &str, account: &str) -> Answer {
     match provider {
         "claude" => {
@@ -264,8 +280,9 @@ fn ask(provider: &str, account: &str) -> Answer {
                 read_grok_usage(&talk.request(2, "_x.ai/billing", json!({}), true)?)
             })();
             let email = if windows.is_ok() {
-                let dir = if account.is_empty() { crate::identity::default_grok_home() } else { home::account(account, "grok").ok().map(|a| PathBuf::from(a.dir)) };
-                dir.and_then(|d| crate::identity::read_grok_identity(&d).email).unwrap_or_default()
+                grok_identity_dir(account)
+                    .and_then(|d| crate::identity::read_grok_identity(&d).email)
+                    .unwrap_or_default()
             } else { String::new() };
             Answer { who: Ok(Who { signed_in: windows.is_ok().then_some(true), email, ..Who::default() }), windows, models: None }
         }
@@ -349,12 +366,12 @@ fn is_fresh(r: &Reading, now: u64, fresh: u64) -> bool {
 
 fn sync_lock(p: &str, dir: &str) -> Result<fs::File> {
     let dir_path = folder()?;
-    fs::create_dir_all(&dir_path)?;
+    crate::util::path::ensure_private_dir(&dir_path)?;
     let name = limits::file_name(p, dir);
     let stem = name.strip_suffix(".json").unwrap_or(&name);
     let lock_path = dir_path.join(format!("{stem}.sync.lock"));
     ensure!(!crate::util::path::is_symlink_or_reparse(&lock_path), "Refusing to use symlinked sync lock file {}", lock_path.display());
-    let f = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock_path)?;
+    let f = crate::util::fsx::open_private_options().read(true).write(true).create(true).truncate(false).open(&lock_path)?;
     f.lock()?;
     Ok(f)
 }
@@ -396,7 +413,8 @@ pub fn sync(only: Option<&str>, account: Option<&str>, fresh: u64) -> Result<Vec
     let total = wanted.len();
     let workers = total.min(MAX_SYNC_WORKERS);
     let queue = Mutex::new(wanted.into_iter().enumerate().collect::<VecDeque<_>>());
-    let results: Mutex<Vec<Option<(SignIn, Reading, bool, Option<Vec<models::Model>>, Result<()>)>>> =
+    type SyncOutcome = (SignIn, Reading, bool, Option<Vec<models::Model>>, Result<()>);
+    let results: Mutex<Vec<Option<SyncOutcome>>> =
         Mutex::new((0..total).map(|_| None).collect());
     thread::scope(|scope| {
         for _ in 0..workers {
@@ -529,5 +547,59 @@ mod tests {
         assert!(!is_fresh(&ok_in, 1060, 60));
         assert!(!is_fresh(&ok_in, 1010, 0));
         assert!(!is_fresh(&errored, 1010, 60));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grok_empty_dir_account_uses_default_home_and_sync_lock_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_home = std::env::var_os("ENTOMATICA_HOME");
+        let prev_user = std::env::var_os("HOME");
+        let prev_grok = std::env::var_os("GROK_HOME");
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let ento = root.join("ento");
+        let user = root.join("user");
+        fs::create_dir_all(&user).unwrap();
+        std::env::set_var("ENTOMATICA_HOME", &ento);
+        std::env::set_var("HOME", &user);
+        std::env::remove_var("GROK_HOME");
+
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // Register a named Grok account with an empty default dir.
+            home::account_add(home::Account {
+                name: "work".into(),
+                provider: "grok".into(),
+                dir: String::new(),
+                found: false,
+            })
+            .unwrap();
+            assert_eq!(grok_identity_dir("work"), Some(user.join(".grok")));
+
+            // sync_lock must create 0o700 dir and 0o600 lock file, and reject symlinked lock files.
+            let lock = sync_lock("grok", "").unwrap();
+            let dir_path = folder().unwrap();
+            let dir_mode = fs::symlink_metadata(&dir_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            let name = limits::file_name("grok", "");
+            let stem = name.strip_suffix(".json").unwrap_or(&name);
+            let lock_path = dir_path.join(format!("{stem}.sync.lock"));
+            let file_mode = fs::symlink_metadata(&lock_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600);
+            drop(lock);
+
+            fs::remove_file(&lock_path).unwrap();
+            let decoy = root.join("decoy");
+            fs::write(&decoy, b"x").unwrap();
+            std::os::unix::fs::symlink(&decoy, &lock_path).unwrap();
+            assert!(sync_lock("grok", "").is_err());
+        }));
+
+        match prev_home { Some(v) => std::env::set_var("ENTOMATICA_HOME", v), None => std::env::remove_var("ENTOMATICA_HOME") }
+        match prev_user { Some(v) => std::env::set_var("HOME", v), None => std::env::remove_var("HOME") }
+        match prev_grok { Some(v) => std::env::set_var("GROK_HOME", v), None => std::env::remove_var("GROK_HOME") }
+        if let Err(p) = outcome { std::panic::resume_unwind(p); }
     }
 }

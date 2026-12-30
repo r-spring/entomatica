@@ -44,11 +44,11 @@ type Kept = BTreeMap<String, Listed>;
 
 fn file() -> Result<std::path::PathBuf> { Ok(home::dir()?.join("models.json")) }
 fn models_lock() -> Result<fs::File> {
-    let f = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(file()?.with_extension("lock"))?;
+    let f = fsx::open_private_options().read(true).write(true).create(true).truncate(false).open(file()?.with_extension("lock"))?;
     f.lock()?;
     Ok(f)
 }
-fn keep(all: &Kept) -> Result<()> { fsx::write_json_atomic(&file()?, all, true) }
+fn keep(all: &Kept) -> Result<()> { fsx::write_json_atomic_private(&file()?, all, true) }
 pub fn kept() -> Result<Kept> { let p = file()?; Ok(if p.exists() { serde_json::from_slice(&fs::read(&p)?).unwrap_or_default() } else { Kept::new() }) }
 pub fn record_many(entries: Vec<(String, String, Vec<Model>)>, now: i64) -> Result<()> {
     let non_empty: Vec<_> = entries.into_iter().filter(|(_, _, m)| !m.is_empty()).collect();
@@ -422,8 +422,7 @@ impl Drop for Talk {
         let deadline = Instant::now() + Duration::from_millis(60);
         while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline { thread::sleep(Duration::from_millis(5)); }
         if matches!(self.child.try_wait(), Ok(None)) { program::end_tree(&mut self.child, true); }
-        let wait_until = Instant::now() + Duration::from_millis(200);
-        while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < wait_until { thread::sleep(Duration::from_millis(10)); }
+        let _ = self.child.wait();
     }
 }
 

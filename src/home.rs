@@ -4,7 +4,7 @@ use crate::{board::Board, util::{fsx, path}, wire};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{env, ffi::OsString, fs::{self, File, OpenOptions}, io::ErrorKind, path::{Path, PathBuf}, sync::Mutex, time::{Duration, SystemTime}};
+use std::{env, ffi::OsString, fs::{self, File}, io::ErrorKind, path::{Path, PathBuf}, sync::Mutex, time::{Duration, SystemTime}};
 
 pub const LOOK_LIMIT: u64 = 512 << 10;
 const KEY_SWEEP_AGE: Duration = Duration::from_secs(600);
@@ -130,7 +130,7 @@ pub fn key_take(key: &str, db: &Board, task: u32) -> Result<bool> {
     let wanted_proj = path::norm_key(&db.project);
     let wanted_task = task.to_string();
     let ok = fs::read_to_string(&file).is_ok_and(|s| {
-        s.split_once('\n')
+        s.rsplit_once('\n')
             .is_some_and(|(p, t)| path::norm_key(Path::new(p)) == wanted_proj && t.trim() == wanted_task)
     });
     if ok { fs::remove_file(&file)?; }
@@ -247,15 +247,12 @@ pub(crate) fn order_from(all: &Value, provider: &str) -> Vec<String> {
         .map(|a| a.iter().filter_map(|d| d.as_str().map(str::to_owned)).collect())
         .unwrap_or_default()
 }
-pub fn order(provider: &str) -> Vec<String> {
-    order_from(&read_orders(), provider)
-}
 pub fn place(order: &[String], dir: &str) -> usize { order.iter().position(|p| p == dir).unwrap_or(usize::MAX) }
 
 fn file_lock(path: &Path) -> Result<File> {
     let lock_path = path.with_extension("lock");
     ensure!(!path::is_symlink_or_reparse(&lock_path), "Refusing to use symlinked lock file {}", lock_path.display());
-    let f = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock_path)?;
+    let f = fsx::open_private_options().read(true).write(true).create(true).truncate(false).open(&lock_path)?;
     f.lock()?;
     Ok(f)
 }

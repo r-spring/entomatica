@@ -534,7 +534,7 @@ impl Client {
     pub fn detect(project: &Path, remote: &str, host_override: Option<Host>, tools: Tools) -> Result<Client> {
         ensure!(!remote.is_empty() && !remote.starts_with('-'), "Name a remote");
         let git = tools.git()?;
-        let ran = run_captured(&git, &argv!["remote", "get-url", "--", remote], project, None, Duration::from_secs(10))?;
+        let ran = run_captured(&git, &["remote".to_string(), "get-url".to_string(), "--".to_string(), remote.to_string()], project, None, Duration::from_secs(10))?;
         if !ran.ok {
             let msg = if ran.stderr.to_ascii_lowercase().contains("not a git repository") { "This folder is not a Git repository.".to_owned() } else { format!("This folder has no Git remote named {remote}.") };
             return Err(pr_error(ErrorKind::NotSupportedRepo, msg));
@@ -542,7 +542,7 @@ impl Client {
         let mut repo = parse_remote_url(ran.stdout.trim(), host_override, remote).ok_or_else(|| {
             pr_error(ErrorKind::NotSupportedRepo, format!("The remote {remote} is not on GitHub, GitLab, Azure DevOps or Bitbucket. Give --host for a self-hosted GitHub or GitLab."))
         })?;
-        if let Ok(head) = run_captured(&git, &argv!["symbolic-ref", "--short", format!("refs/remotes/{remote}/HEAD")], project, None, Duration::from_secs(10)) {
+        if let Ok(head) = run_captured(&git, &["symbolic-ref".to_string(), "--short".to_string(), format!("refs/remotes/{remote}/HEAD")], project, None, Duration::from_secs(10)) {
             if let Some(name) = head.stdout.trim().strip_prefix(&format!("{remote}/")).filter(|n| head.ok && !n.is_empty()) { repo.default_branch = name.to_owned(); }
         }
         Ok(Client::new(project, repo, tools))
@@ -554,7 +554,7 @@ impl Client {
     /// GitHub's runs for pushes to `branch`, newest first. Reads only. None where the remote is not GitHub.
     pub fn push_runs(&self, branch: &str) -> Result<Option<Value>> {
         if self.host() != Host::Github { return Ok(None); }
-        let said = self.cli(&argv!["run", "list", format!("--branch={branch}"), "--event=push", "--limit=200", "--json=headSha,status,conclusion"], None)?;
+        let said = self.cli(&["run".to_string(), "list".to_string(), format!("--branch={branch}"), "--event=push".to_string(), "--limit=200".to_string(), "--json=headSha,status,conclusion".to_string()], None)?;
         Ok(Some(parse_json(&said, "gh run list", Host::Github)?))
     }
     fn cli(&self, args: &[String], input: Option<&[u8]>) -> Result<String> {
@@ -583,7 +583,7 @@ impl Client {
 
     fn git_credential(&self) -> Option<BitbucketAuth> {
         let host = if self.repo.hostname.is_empty() { "bitbucket.org" } else { self.repo.hostname.as_str() };
-        let ran = run_captured(&self.tools.git().ok()?, &argv!["credential", "fill"], &self.project, Some(format!("protocol=https\nhost={host}\n\n").as_bytes()), Duration::from_secs(5)).ok()?;
+        let ran = run_captured(&self.tools.git().ok()?, &["credential".to_string(), "fill".to_string()], &self.project, Some(format!("protocol=https\nhost={host}\n\n").as_bytes()), Duration::from_secs(5)).ok()?;
         if !ran.ok { return None; }
         let (mut user, mut pass) = (String::new(), None);
         for line in ran.stdout.lines() {
@@ -679,7 +679,7 @@ impl Client {
         let n = number.to_string();
         match self.host() {
             Host::Github => {
-                let raw = self.cli_json(&argv!["pr", "view", &n, "--json", format!("{},body,comments,reviews,files", Self::GH_LIST_FIELDS)], &format!("pr #{n}"), "")?;
+                let raw = self.cli_json(&["pr".to_string(), "view".to_string(), n.to_string(), "--json".to_string(), format!("{},body,comments,reviews,files", Self::GH_LIST_FIELDS)], &format!("pr #{n}"), "")?;
                 let (summary, checks) = normalize_github_full(&raw);
                 Ok(PrDetail {
                     summary, body: text_at(&raw, "body"), checks,
@@ -689,7 +689,7 @@ impl Client {
                 })
             }
             Host::Gitlab => {
-                let raw = self.cli_json(&argv!["mr", "view", &n, "--comments", "-F", "json"], &format!("mr !{n}"), "")?;
+                let raw = self.cli_json(&["mr".to_string(), "view".to_string(), n.to_string(), "--comments".to_string(), "-F".to_string(), "json".to_string()], &format!("mr !{n}"), "")?;
                 let (summary, checks) = normalize_gitlab_full(&raw);
                 let notes = if raw.get("Notes").is_some() { list_at(&raw, "Notes") } else { list_at(&raw, "notes") };
                 let user: Vec<&Value> = notes.iter().filter(|x| !bool_at(x, "system") && !text_at(x, "body").trim().is_empty()).collect();
@@ -746,10 +746,10 @@ impl Client {
         let prs = match self.host() {
             Host::Github => {
                 let fields = format!("{},headRepositoryOwner", Self::GH_LIST_FIELDS);
-                let found = self.cli_json(&argv!["pr", "list", format!("--head={branch}"), "--state", "all", "--limit", "30", "--json", fields], "pr list", "[]")?;
+                let found = self.cli_json(&["pr".to_string(), "list".to_string(), format!("--head={branch}"), "--state".to_string(), "all".to_string(), "--limit".to_string(), "30".to_string(), "--json".to_string(), fields.to_string()], "pr list", "[]")?;
                 found.as_array().into_iter().flatten().filter(|p| from_owner(p, &self.repo.org)).map(normalize_github).collect()
             }
-            Host::Gitlab => self.cli_prs(&argv!["mr", "list", format!("--source-branch={branch}"), "--all", "-F", "json", "--per-page", "5"], "mr list")?,
+            Host::Gitlab => self.cli_prs(&["mr".to_string(), "list".to_string(), format!("--source-branch={branch}"), "--all".to_string(), "-F".to_string(), "json".to_string(), "--per-page".to_string(), "5".to_string()], "mr list")?,
             Host::Azure => self.cli_prs(&self.az_args(argv!["repos", "pr", "list", format!("--repository={}", self.repo.repo_name), format!("--source-branch={branch}"), "--status", "all", "--top", "5"], true), "pr list")?,
             Host::Bitbucket => {
                 let q = percent_encode(&format!("source.branch.name=\"{}\"", branch.replace('\\', "\\\\").replace('"', "\\\"")));
@@ -867,7 +867,7 @@ impl Client {
     pub fn issue(&self, number: u64) -> Result<IssueDetail> {
         self.require_github()?;
         ensure!(number > 0, "Give an issue number");
-        let raw = self.cli_json(&argv!["issue", "view", number, "--json", "number,title,body,url,state,labels,comments"], &format!("issue #{number}"), "")?;
+        let raw = self.cli_json(&["issue".to_string(), "view".to_string(), number.to_string(), "--json".to_string(), "number,title,body,url,state,labels,comments".to_string()], &format!("issue #{number}"), "")?;
         let summary = issue_summary(&raw);
         ensure!(summary.number > 0, "GitHub issue #{number} could not be read");
         let all = list_at(&raw, "comments");

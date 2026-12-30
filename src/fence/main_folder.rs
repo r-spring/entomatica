@@ -297,7 +297,8 @@ impl Reader {
                 '\\' | '`' if (ch == '\\') == bash => match next {
                     '\n' => self.at += 2,
                     '\r' if self.next(2) == '\n' => self.at += 3,
-                    next if bash && (next.is_ascii_alphanumeric() || next == '\0') => { part.push('\\'); self.at += 1; }
+                    next if bash && (next.is_ascii_alphanumeric() || next == '\0')
+                        && (cfg!(windows) || part.word.as_deref().is_some_and(has_drive)) => { part.push('\\'); self.at += 1; }
                     next => { part.push(next); self.at += 2; }
                 },
                 '$' if bash && next == '\'' => { self.at += 2; self.single(&mut part, true); }
@@ -338,6 +339,25 @@ fn has_drive(path: &str) -> bool { matches!(path.as_bytes(), [letter, b':', ..] 
 
 /// A full path with its `.` and `..` worked out, in forward slashes. Nothing is read from disk.
 fn resolve(base: &str, to: &str, shell: Shell) -> String {
+    // Fast path for plain relative segments so repeated `cd a;` avoids O(N^2) splitting of `base`.
+    if !to.is_empty()
+        && !to.starts_with(['~', '/', '\\'])
+        && !has_drive(to)
+        && !to.contains('\\')
+        && !to.contains("..")
+        && !to.contains("//")
+        && to != "."
+        && !to.starts_with("./")
+        && !to.ends_with("/.")
+        && !to.contains("/./")
+        && !base.contains('\\')
+        && (base == "/" || (!base.is_empty() && !base.ends_with('/')))
+    {
+        let trimmed = to.trim_end_matches('/');
+        if !trimmed.is_empty() {
+            return if base == "/" { format!("/{trimmed}") } else { format!("{base}/{trimmed}") };
+        }
+    }
     let to = match (to.strip_prefix('~').filter(|rest| rest.is_empty() || rest.starts_with(['/', '\\'])), to.as_bytes()) {
         (Some(rest), _) => format!("{}{rest}", user_home().map(|home| forward(&home)).unwrap_or_default()),
         // `/c/Users`, as Git Bash writes a drive.
@@ -409,10 +429,13 @@ impl Place {
 
     /// A variable's value: one this command line set, or one of the session's own.
     fn value(&self, name: &str, of_env: bool, shell: Shell) -> Option<String> {
-        if name.eq_ignore_ascii_case("PWD") { return Some(self.dir.clone()); }
+        if if shell == Shell::Bash { name == "PWD" } else { name.eq_ignore_ascii_case("PWD") } { return Some(self.dir.clone()); }
         if name == "OLDPWD" { return self.previous.clone(); }
         let low = name.to_ascii_lowercase();
-        let outer = || self.named.get(&format!("env:{low}")).cloned().or_else(|| env::var(name).ok());
+        let outer = || {
+            let key = if shell == Shell::Bash { format!("env:{name}") } else { format!("env:{low}") };
+            self.named.get(&key).cloned().or_else(|| env::var(name).ok())
+        };
         match shell {
             Shell::Bash => self.named.get(name).cloned().or_else(outer),
             Shell::PowerShell if of_env => outer(),
@@ -466,14 +489,15 @@ impl Place {
         if !keeps && !given.iter().all(|word| assignment(word).is_some()) { return true; }
         for (name, value) in given.iter().filter_map(|word| assignment(word)).map(|(name, value)| (name.to_owned(), value.to_owned())).collect::<Vec<_>>() {
             let value = Some(self.expand(&value, shell)).filter(|value| value.len() < LONGEST).unwrap_or_default();
-            let outer = format!("env:{}", name.to_ascii_lowercase());
+            let outer = if shell == Shell::Bash { format!("env:{name}") } else { format!("env:{}", name.to_ascii_lowercase()) };
             if first == "export" || self.named.contains_key(&outer) { self.named.insert(outer, value.clone()); }
             self.named.insert(name, value);
         }
         // `export NAME`, of a name given its value before.
         if first == "export" {
             for name in given {
-                if let Some(value) = self.named.get(name).cloned() { self.named.insert(format!("env:{}", name.to_ascii_lowercase()), value); }
+                let outer = if shell == Shell::Bash { format!("env:{name}") } else { format!("env:{}", name.to_ascii_lowercase()) };
+                if let Some(value) = self.named.get(name).cloned() { self.named.insert(outer, value); }
             }
         }
         false
@@ -485,7 +509,7 @@ impl Place {
         if !bash && !matches!(words[0].to_ascii_lowercase().as_str(), "remove-item" | "ri" | "rm" | "del") { return; }
         for word in &words[1..] {
             let low = word.to_ascii_lowercase();
-            if bash { self.named.remove(word); self.named.remove(&format!("env:{low}")); }
+            if bash { self.named.remove(word); self.named.remove(&format!("env:{word}")); }
             else if let Some(name) = low.strip_prefix("env:") { self.named.remove(&format!("env:{}", name.trim_start_matches(['\\', '/']))); }
         }
     }
@@ -560,8 +584,16 @@ fn moved(words: &[String], place: &Place, shell: Shell) -> Option<String> {
         "" => place.dir.clone(),
         "-" => place.previous.clone().unwrap_or_else(|| place.dir.clone()),
         // One folder down, by its plain name. A line of thousands of these is read in no time.
-        to if !to.contains(['/', '\\', ':', '~']) && !matches!(to, "." | "..") => format!("{}/{to}", place.dir.trim_end_matches('/')),
-        to => resolve(&place.dir, to, shell),
+        to if !to.contains(['/', '\\', ':', '~']) && !matches!(to, "." | "..") => {
+            if place.dir.len() + 1 + to.len() >= LONGEST { return None; }
+            format!("{}/{to}", place.dir.trim_end_matches('/'))
+        }
+        to => {
+            if !to.starts_with(['~', '/', '\\']) && !has_drive(to) && !to.contains("..") && place.dir.len() + 1 + to.len() >= LONGEST {
+                return None;
+            }
+            resolve(&place.dir, to, shell)
+        }
     })
 }
 
@@ -603,8 +635,9 @@ struct Git {
 fn git(words: &[String], before: &Before, place: &Place, shell: Shell) -> Option<Git> {
     if program(words.first()?) != "git" { return None; }
     let set = |name: &str| {
+        let env_key = if shell == Shell::Bash { format!("env:{name}") } else { format!("env:{}", name.to_ascii_lowercase()) };
         before.envs.iter().rev().find(|(key, _)| key == name).map(|(_, value)| value.clone())
-            .or_else(|| place.named.get(&format!("env:{}", name.to_ascii_lowercase())).cloned()).filter(|value| !value.is_empty())
+            .or_else(|| place.named.get(&env_key).cloned()).filter(|value| !value.is_empty())
     };
     let (mut tree, mut git_dir, mut aliases) = (set("GIT_WORK_TREE"), set("GIT_DIR"), Vec::new());
     let mut target = before.dir.as_ref().map_or_else(|| place.dir.clone(), |dir| resolve(&place.dir, dir, shell));
@@ -717,8 +750,14 @@ fn judge(command: &str, mut place: Place, main: &str, shell: Shell, depth: usize
         if matches!(name.as_str(), "pushd" | "push-location") { place.stack.push(place.dir.clone()); }
         if let Some(to) = moved(words, &place, shell) { place.go(to); continue; }
         place.forget(words);
-        if let Some((inner, shell)) = handed(words, &text, shell).filter(|_| depth < SHELLS_DEEP) {
-            if let Some(why) = judge(&inner, place.clone(), main, shell, depth + 1) { return Some(why); }
+        if let Some((inner, inner_shell)) = handed(words, &text, shell).filter(|_| depth < SHELLS_DEEP) {
+            let mut next_place = place.clone();
+            if shell == Shell::PowerShell && inner_shell == Shell::Bash {
+                if let Some(proj) = next_place.named.get("env:entomatica_project").cloned() {
+                    next_place.named.entry("env:ENTOMATICA_PROJECT".to_owned()).or_insert(proj);
+                }
+            }
+            if let Some(why) = judge(&inner, next_place, main, inner_shell, depth + 1) { return Some(why); }
         }
         let Some(git) = git(words, &before, &place, shell) else { continue };
         if let Some(why) = refused(&git, main) {
@@ -733,6 +772,7 @@ fn judge(command: &str, mut place: Place, main: &str, shell: Shell, depth: usize
 pub(super) fn violation(command: &str, cwd: &str, main: &str, shell: Shell) -> Option<String> {
     let main = resolve("", main, shell);
     // A session is started with this name for the project's folder.
-    let named = BTreeMap::from([("env:entomatica_project".to_owned(), main.clone())]);
+    let key = if shell == Shell::Bash { "env:ENTOMATICA_PROJECT" } else { "env:entomatica_project" };
+    let named = BTreeMap::from([(key.to_owned(), main.clone())]);
     judge(command, Place { dir: resolve("", cwd, shell), named, ..Place::default() }, &main, shell, 0)
 }

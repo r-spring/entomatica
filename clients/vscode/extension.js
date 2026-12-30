@@ -31,7 +31,7 @@ const {
   SETTINGS_FOR, SETTINGS_PAGES, TRANSCRIPT_SCHEME, VER, VIEW, WRAPPER_KEY, WRAPPER_SEC,
   checkList, cleanAgyOrchestrator, createRuntime, decodeAttachment, exec, horizonResumeCmd,
   laneOf, noticeOf, policyPrefArgs, positive, safeAttachName, short, sinkVisible,
-  splitCommand, taskList, transcriptOf, versionIn, which,
+  splitCommand, taskList, transcriptOf, versionIn, which, bundledCodex,
 } = require('./host/helpers.js');
 const { createFeedMethods } = require('./host/feed.js');
 const { createBoardHtmlMethods } = require('./host/board-html.js');
@@ -680,6 +680,18 @@ const MESSAGE_HANDLERS = {
   grokDisconnect() { return this.toggleGrokPanel(false); },
   pauseGoal(m) { return forwardGoal(this, m, 'pause'); },
   resumeGoal(m) { return forwardGoal(this, m, 'resume'); },
+  async cardTerminalPaste(m, w, id) {
+    if (!id || !w || typeof w.postMessage !== 'function') return undefined;
+    const gen = Number.isSafeInteger(m.gen) && m.gen >= 0 ? m.gen : undefined;
+    let text = '';
+    try {
+      const read = await vscode.env.clipboard.readText();
+      if (typeof read === 'string') text = read.slice(0, 2 * 1024 * 1024);
+    } catch { return undefined; }
+    if (this.gone) return undefined;
+    w.postMessage({ type: 'cardTerminalPasted', id, ...(gen !== undefined ? { gen } : {}), text });
+    return undefined;
+  },
   longHorizonResume(m) { return this.horizonOn() ? vscode.env.clipboard.writeText(horizonResumeCmd(m.live === true)) : undefined; },
   async chatPost(m, w) {
     const text = typeof m.text === 'string' ? m.text.trim() : '';
@@ -828,6 +840,6 @@ function deactivate() {
 }
 
 module.exports = {
-  activate, deactivate, which, bundledCliPath, splitCommand, atLeast, taskList, checkList,
+  activate, deactivate, which, bundledCliPath, bundledCodex, splitCommand, atLeast, taskList, checkList,
   noticeOf, transcriptOf, tabColumn, safeAttachName, decodeAttachment, policyPrefArgs, ATTACH_MAX_BYTES,
 };

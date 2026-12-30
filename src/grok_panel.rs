@@ -151,8 +151,10 @@ fn real_grok() -> std::result::Result<PathBuf, String> {
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .and_then(|v| v["value"].as_str().map(|s| PathBuf::from(s.trim())))
         .filter(|k| !k.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.to_ascii_lowercase().starts_with("entomatica")));
-    let exe = if cfg!(windows) { "grok.exe" } else { "grok" };
-    let after = home::user().ok().map(|u| u.join(".grok").join("bin").join(exe));
+    let me = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok());
+    let after = crate::provider::fallback_candidates("grok")
+        .into_iter()
+        .find(|p| crate::relay::is_other_exe(p, me.as_deref()));
     find_program("Grok", "grok", NAMES, None, |_| false, kept, after, "grok", say)
 }
 
@@ -646,6 +648,16 @@ impl GrokDriver {
         owner.record(&Told { title: Some(title), ..Told::default() });
     }
 
+    fn record_transcript_path(owner: &Owner<'_>) {
+        let id = owner.claim.id;
+        if owner.db.fact(id, "transcript.path").ok().flatten().is_some_and(|s| !s.trim().is_empty()) {
+            return;
+        }
+        if let Some((_, path)) = crate::agents::locate_transcript(owner.db, id) {
+            let _ = owner.db.set_fact(id, "transcript.path", &path.to_string_lossy());
+        }
+    }
+
     fn sync_summary_title(owner: &mut Owner<'_>) {
         if owner.driver.session.is_empty() || owner.db.named(owner.claim.id).unwrap_or(true) { return; }
         let (session, folder) = (owner.driver.session.clone(), owner.driver.folder.clone());
@@ -668,6 +680,7 @@ impl GrokDriver {
             Err(_) => {}
         }
         Self::sync_summary_title(owner);
+        Self::record_transcript_path(owner);
         owner.interrupting.is_some().then(|| owner.stop_immediate("you asked with entomatica stop, and Grok cancelled the turn"))
     }
 
@@ -898,6 +911,7 @@ fn run_with_link(db: &mut Board, id: u32, window: u32, key: &str, link: Link, in
     run_with_link_pid(db, id, window, key, link, std::process::id(), input, out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_with_link_pid(db: &mut Board, id: u32, window: u32, key: &str, link: Link, server_pid: u32, input: impl Read + Send + 'static, out: Out) -> Result<u8> {
     let (claim, opening) = adopt_task(db, id, key, "grok", |db, claim| {
         let (mut task, folder) = (db.task(id)?, forward(&checkout(&db.project, claim)?));
@@ -941,6 +955,7 @@ fn begin(owner: &mut Owner<'_>, opening: &Opening, sent: &mut bool) -> std::resu
     }
     let session = owner.driver.session.clone();
     owner.bind_conversation(&session, "session")?;
+    GrokDriver::record_transcript_path(owner);
     if !task.session.is_empty() { GrokDriver::sync_summary_title(owner); }
     owner.emit(&json!({ "open": { "session": session, "resume": !owner.seen } }));
     if !owner.seen {

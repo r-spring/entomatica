@@ -10,7 +10,7 @@ use crate::board::Board;
 use crate::provider::{self, PROVIDERS};
 use crate::usage::{self, SignIn};
 use crate::util::{
-    fsx::write_json_atomic, hash::random_hex, path::ensure_private_dir, proc::windowless,
+    fsx::write_json_atomic_private, hash::random_hex, path::ensure_private_dir, proc::windowless,
     text::{clip_chars, quote_arg, truncate_chars}, time::now_u64,
 };
 use crate::{home, hooks, models, program};
@@ -57,14 +57,14 @@ impl Asked {
     pub fn finish(mut self, outcome: &str, error: Option<&str>, more: Value) -> Result<()> {
         (self.receipt["ended"], self.receipt["outcome"], self.receipt["error"]) = (json!(now_u64()), json!(outcome), json!(error));
         if let Value::Object(m) = more { for (k, v) in m { self.receipt[k] = v; } }
-        write_json_atomic(&self.file, &self.receipt, true).with_context(|| format!("Could not write the receipt {}", self.file.display()))
+        write_json_atomic_private(&self.file, &self.receipt, true).with_context(|| format!("Could not write the receipt {}", self.file.display()))
     }
 }
 
 fn who(p: &str) -> &'static str { if p == "codex" { "Codex" } else { "Claude" } }
 pub(crate) fn chars(text: &str, most: usize) -> String { clip_chars(text, most) }
 pub(crate) fn capital(text: &str) -> String { let mut it = text.chars(); it.next().map_or_else(String::new, |c| c.to_uppercase().collect::<String>() + it.as_str()) }
-fn span(t: Duration) -> String { let s = t.as_secs(); if s >= 120 && s % 60 == 0 { format!("{} minutes", s / 60) } else { format!("{s} seconds") } }
+fn span(t: Duration) -> String { let s = t.as_secs(); if s >= 120 && s.is_multiple_of(60) { format!("{} minutes", s / 60) } else { format!("{s} seconds") } }
 fn took(t: Duration) -> String { let s = t.as_secs(); if s < 60 { format!("{s} s") } else { format!("{} min {} s", s / 60, s % 60) } }
 
 pub(crate) fn provider_of(named: Option<&str>, default: &str, what: &str) -> Result<String> {
@@ -365,7 +365,7 @@ pub(crate) fn ask(db: &Board, call: &Call, asking: &str, tag: &str, extra: Value
         "sent": call.sent, "started": started, "ended": null, "outcome": "running", "error": null, "usage": null,
     });
     if let Value::Object(m) = extra { for (k, v) in m { receipt[k] = v; } }
-    if let Err(err) = write_json_atomic(&file, &receipt, true).with_context(|| format!("Could not write the receipt {}", file.display())) {
+    if let Err(err) = write_json_atomic_private(&file, &receipt, true).with_context(|| format!("Could not write the receipt {}", file.display())) {
         let _ = fs::remove_dir_all(&folder);
         return Err(err);
     }

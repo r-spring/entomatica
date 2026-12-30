@@ -543,7 +543,6 @@ function createSessionsMethods(rt) {
 
     async chooseProgram(task) {
       const progList = globalSetting('entomatica', 'programs', []), last = this.context.workspaceState.get('lastProgram');
-      const shell = WINDOWS ? (which('pwsh') ? 'pwsh -NoLogo' : 'powershell -NoLogo') : process.env.SHELL || 'bash';
       const offered = new Set(), items = [];
       const offer = (line, note) => {
         line = String(line || '').trim();
@@ -552,7 +551,17 @@ function createSessionsMethods(rt) {
       };
       offer(last, 'Used last time');
       for (const l of Array.isArray(progList) ? progList : []) offer(l);
-      offer(shell, 'A plain shell with no agent');
+      if (WINDOWS) {
+        offer(which('pwsh') ? 'pwsh -NoLogo' : 'powershell -NoLogo', 'A plain shell with no agent');
+      } else {
+        const shellBin = (process.env.SHELL && which(process.env.SHELL)) ? process.env.SHELL : (which('bash') ? 'bash' : which('sh') ? 'sh' : '/bin/sh');
+        const found = shellBin && !isUncPath(shellBin) ? which(shellBin) : undefined;
+        const label = /\s/.test(shellBin) ? `"${shellBin.replace(/(["\\])/g, '\\$1')}"` : shellBin;
+        if (found && !isUncPath(found) && !offered.has(label)) {
+          offered.add(label);
+          items.push({ label, description: 'A plain shell with no agent', detail: found, line: label, command: [found] });
+        }
+      }
       items.push({ label: 'Another program\u2026', other: true });
       const pick = await vscode.window.showQuickPick(items, { title: `Start #${task.id} ${short(task.title)}`, placeHolder: 'Which program runs in this task\u2019s terminal?' });
       if (!pick) return undefined;

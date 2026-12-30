@@ -39,8 +39,11 @@ function createSpeechSetup({ vscode, client, splitCommand, parts = {} }) {
     if (turn !== looks) return;
     const setups = installer.setupsFor(system, client.speechOptions().language).map(({ id, name, about, recommended, why, program, model }) => ({ id, name, about, recommended, why, ...installer.needs({ program, model }, have) }));
     const own = client.speechOptions();
+    const note = system.gpuNote || (system.platform === 'linux' && system.gpu && !setups.some((s) => s.id.endsWith('-card'))
+      ? 'Official Linux downloads run on the processor only; to use this NVIDIA card, build whisper.cpp/parakeet-cli locally and choose "My own model or program".'
+      : '');
     show({
-      ready: true, folder: at, setups, free, entomatical, computer: installer.describeSystem(system), note: system.gpuNote,
+      ready: true, folder: at, setups, free, entomatical, computer: installer.describeSystem(system), note,
       now: own.provider !== 'off' && !problem() ? speech.ENGINES[own.provider] : '',
       own: view.own || (own.provider === 'custom' ? { program: own.executable, model: own.modelPath, args: joined(own.args) } : { program: '', model: '', args: '{audio}' }),
     });
@@ -106,10 +109,12 @@ function createSpeechSetup({ vscode, client, splitCommand, parts = {} }) {
     if (!own.program && !provider) return show({ error: own.model ? 'That is not a Whisper or Parakeet model file (ggml-*.bin), so name the program that runs it too.' : 'Choose a model file, a program, or both.' });
     return work(async (signal) => {
       if (own.program && provider && /^(whisper|parakeet)-cli(\.exe)?$/i.test(path.basename(own.program))) {
+        const sys = provider === 'parakeet' ? await ensureSystem() : undefined;
+        const useGpu = Boolean(sys && sys.platform !== 'linux' && sys.gpu && sys.gpu.memory >= 4 * 1024 * 1024 * 1024 * 0.95 && sys.gpu.driver >= 551);
         const values = provider === 'parakeet'
-          ? { provider, parakeetPath: own.program, parakeetModelPath: own.model, parakeetUseGpu: true, parakeetThreads: 4 }
+          ? { provider, parakeetPath: own.program, parakeetModelPath: own.model, parakeetUseGpu: useGpu, parakeetThreads: useGpu ? 4 : Math.max(1, Math.min(8, Math.floor((sys?.threads || 4) / 2))) }
           : { provider, whisperPath: own.program, modelPath: own.model };
-        const previewArgs = provider === 'parakeet' ? ['-m', own.model, '-t', '4', '-dev', '0', '-otxt', '-of', '<temp>', '-f', '-'] : ['-m', own.model, '-l', client.speechOptions().language || 'en', '-nt', '-otxt', '-of', '<temp>', '-f', '-'];
+        const previewArgs = provider === 'parakeet' ? ['-m', own.model, '-t', String(values.parakeetThreads), '-dev', '0', ...(useGpu ? [] : ['-ng']), '-otxt', '-of', '<temp>', '-f', '-'] : ['-m', own.model, '-l', client.speechOptions().language || 'en', '-nt', '-otxt', '-of', '<temp>', '-f', '-'];
         if (!(await confirmCustomProgram(own.program, previewArgs, own.model))) return;
         return finish(values, signal);
       }

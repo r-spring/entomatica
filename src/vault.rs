@@ -227,8 +227,7 @@ pub fn helper_missing(dest: &VaultDestination) -> Option<String> {
         if !ok { return Some(format!("its helper {} is not a program Windows can start (.exe, .com, .cmd or .bat)", path.display())); }
     }
     #[cfg(unix)] {
-        use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o111 == 0 { return Some(format!("its helper {} is not executable", path.display())); }
+        if !crate::util::path::is_executable_file(path) { return Some(format!("its helper {} is not executable", path.display())); }
         if let Some(why) = interpreter_missing(path) { return Some(format!("its helper {} could not be started ({why})", path.display())); }
     }
     None
@@ -237,7 +236,6 @@ pub fn helper_missing(dest: &VaultDestination) -> Option<String> {
 #[cfg(unix)]
 fn interpreter_missing(file: &Path) -> Option<String> {
     use std::io::Read;
-    use std::os::unix::fs::PermissionsExt;
     let mut buf = [0u8; 256];
     let n = fs::File::open(file).ok()?.read(&mut buf).ok()?;
     let head = String::from_utf8_lossy(&buf[..n]);
@@ -246,11 +244,11 @@ fn interpreter_missing(file: &Path) -> Option<String> {
     if first.ends_with('\r') {
         return Some("its first line ends in a Windows line ending, which the system reads as part of the interpreter's name".to_owned());
     }
-    let mut parts = rest.trim().split(|c: char| c == ' ' || c == '\t').filter(|s| !s.is_empty());
+    let mut parts = rest.trim().split([' ', '\t']).filter(|s| !s.is_empty());
     let Some(interp) = parts.next() else { return Some("its first line starts with #! and names no interpreter".to_owned()) };
     let check = |p: &Path| match fs::metadata(p) {
         Ok(m) if !m.is_file() => Some("is not a file"),
-        Ok(m) if m.permissions().mode() & 0o111 == 0 => Some("is not executable"),
+        Ok(_) if !crate::util::path::is_executable_file(p) => Some("is not executable"),
         Ok(_) => None,
         Err(e) if e.kind() == ErrorKind::NotFound => Some("is not installed"),
         Err(_) => Some("is not executable"),
@@ -258,19 +256,32 @@ fn interpreter_missing(file: &Path) -> Option<String> {
     if let Some(p) = check(Path::new(interp)) { return Some(format!("its first line names the interpreter {interp}, which {p}")); }
     if Path::new(interp).file_name().and_then(|s| s.to_str()) != Some("env") { return None; }
     let mut next = parts.next()?;
-    if next == "-S" { next = parts.next()?; }
+    if next == "-S" {
+        next = parts.next()?;
+        while next.contains('=') || next.starts_with('-') {
+            if next == "--" {
+                next = parts.next()?;
+                break;
+            }
+            next = parts.next()?;
+        }
+    }
     if next.starts_with('-') || next.contains('=') { return None; }
     if next.contains('/') {
         return check(Path::new(next)).map(|p| format!("its first line runs {next} through {interp}, and {next} {p}"));
     }
-    let found = env::split_paths(&env::var_os("PATH").unwrap_or_default()).any(|d| check(&d.join(next)).is_none());
+    let found = env::split_paths(&env::var_os("PATH").unwrap_or_default())
+        .filter(|d| d.is_absolute())
+        .any(|d| check(&d.join(next)).is_none());
     (!found).then(|| format!("its first line runs {next} through {interp}, and {next} is not on PATH"))
 }
 
 pub fn helper_env() -> Vec<(OsString, OsString)> {
     const BLOCKED: &[&str] = &[
         "LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
-        "NODE_OPTIONS", "PYTHONSTARTUP", "PERL5OPT", "RUBYOPT",
+        "NODE_OPTIONS", "PYTHONSTARTUP", "PYTHONPATH", "PYTHONUSERBASE", "PERL5OPT", "PERL5LIB",
+        "RUBYOPT", "RUBYLIB", "BASH_ENV", "ENV", "ZDOTDIR", "CDPATH", "IFS",
+        "GCONV_PATH", "LOCPATH", "HOSTALIASES",
         "GIT_SSH_COMMAND", "GIT_EXEC_PATH", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
     ];
     #[cfg_attr(not(windows), allow(unused_mut))]
@@ -279,6 +290,7 @@ pub fn helper_env() -> Vec<(OsString, OsString)> {
         !up.starts_with("ELECTRON_")
             && !up.starts_with("VSCODE_")
             && !up.starts_with("ENTOMATICA_")
+            && !up.starts_with("LD_")
             && !BLOCKED.contains(&up.as_str())
     }).collect();
     #[cfg(windows)]
@@ -576,6 +588,35 @@ fn split_display_tokens(line: &str) -> Vec<String> {
 pub fn redact_display(line: &str) -> String {
     let tokens = split_display_tokens(line);
     redact_display_args(&tokens).join(" ")
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
+    use super::*;
+
+    #[test]
+    fn helper_env_scrubs_loader_and_shell_injection_vars() {
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved: Vec<_> = ["LD_PRELOAD", "LD_CUSTOM", "BASH_ENV", "PYTHONPATH", "ZDOTDIR", "IFS"]
+            .into_iter().map(|k| (k, env::var_os(k))).collect();
+        for (k, _) in &saved { env::set_var(k, "bad"); }
+        let kept = helper_env();
+        for (k, v) in saved {
+            match v { Some(val) => env::set_var(k, val), None => env::remove_var(k) }
+        }
+        for bad in ["LD_PRELOAD", "LD_CUSTOM", "BASH_ENV", "PYTHONPATH", "ZDOTDIR", "IFS"] {
+            assert!(!kept.iter().any(|(k, _)| k.to_string_lossy() == bad), "{bad} should be scrubbed");
+        }
+    }
+
+    #[test]
+    fn interpreter_missing_handles_env_s_and_ignores_relative_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("helper.sh");
+        fs::write(&script, "#!/usr/bin/env -S FOO=1 nonexistent-entomatica-bin\n").unwrap();
+        let msg = interpreter_missing(&script).unwrap();
+        assert!(msg.contains("nonexistent-entomatica-bin"), "{msg}");
+    }
 }
 
 #[cfg(test)]

@@ -16,7 +16,21 @@ const manifest = require('../media/board/manifest.js');
 
 const WINDOWS = process.platform === 'win32';
 const OPEN_PANEL = 'claude-vscode.editor.open';
-const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'entomatica-client-'));
+function execTmpRoot() {
+  if (process.platform === 'win32') return os.tmpdir();
+  for (const base of [os.tmpdir(), '/var/tmp', __dirname]) {
+    const probe = path.join(base, `.ento-x-${process.pid}-${Date.now()}`);
+    try {
+      fs.writeFileSync(probe, '', { mode: 0o755 });
+      let ok = true;
+      try { fs.accessSync(probe, fs.constants.X_OK); } catch { ok = false; }
+      fs.rmSync(probe, { force: true });
+      if (ok) return base;
+    } catch { /* try next */ }
+  }
+  return os.tmpdir();
+}
+const scratch = fs.mkdtempSync(path.join(execTmpRoot(), 'entomatica-client-'));
 // The command's own folder (trusted boards, panel keys, claude-inner-wrapper) is a throwaway one.
 process.env.ENTOMATICA_HOME = path.join(scratch, 'home');
 test.after(() => fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
@@ -147,7 +161,7 @@ function fakeEditor(root) {
     ConfigurationTarget: { Global: 1, Workspace: 2, WorkspaceFolder: 3 },
     ThemeIcon: class {},
     Uri: { joinPath: (base, ...parts) => ({ fsPath: path.join(base.fsPath, ...parts) }), file: (fsPath) => ({ fsPath }), parse: (text) => ({ text }), from: (parts) => ({ ...parts }) },
-    env: { clipboard: { writeText: async (text) => void copied.push(text) }, openExternal: async (uri) => void opened.push(uri.text) },
+    env: { clipboard: { writeText: async (text) => void copied.push(text), readText: async () => copied.at(-1) || '' }, openExternal: async (uri) => void opened.push(uri.text) },
     window: {
       createStatusBarItem: () => ({ show() {}, hide() {}, dispose() {} }),
       setStatusBarMessage: (text) => {
@@ -1197,7 +1211,7 @@ test('with 0.15.0 a Codex task opens in Codex\u2019s panel: Connect writes nothi
   const connect = s.shown.asked.find((q) => /Connect Codex\u2019s panel to Entomatica\?/.test(q.text));
   assert.ok(connect && connect.modal);
   assert.deepEqual(connect.buttons, ['Connect']);
-  for (const words of [/chatgpt\.cliExecutable/, /Entomatical\u2019s relay/, /every VS Code profile on this PC/, /never answers an approval or a question/, /writes the setting back/, /Disconnect Codex\u2019s Panel puts it back/, /Restart extensions/]) assert.match(connect.detail, words);
+  for (const words of [/chatgpt\.cliExecutable/, /Entomatical\u2019s relay/, /every VS Code profile on this computer/, /never answers an approval or a question/, /writes the setting back/, /Disconnect Codex\u2019s Panel puts it back/, /Restart extensions/]) assert.match(connect.detail, words);
   for (const named of [theirs, relayFile, program, bundled, beforeFile]) assert.ok(connect.detail.includes(named), named);
   assert.deepEqual(s.updates, []);
   assert.equal(fs.existsSync(program), false);
@@ -3649,7 +3663,8 @@ test('Dictate records only on a press and sends its words only to the box that a
   const programs = path.join(scratch, 'speech-programs');
   fs.mkdirSync(programs, { recursive: true });
   const whisper = path.join(programs, 'whisper-cli' + exe), model = path.join(programs, 'ggml-base.en.bin');
-  for (const file of [whisper, model]) fs.writeFileSync(file, '');
+  fs.writeFileSync(whisper, '', { mode: 0o755 });
+  fs.writeFileSync(model, '');
   await client.saveSpeech({ provider: 'local', whisperPath: whisper, modelPath: model });
 
   // Dictate, then Stop: one recorder, and the words go to that page's box only.
@@ -4497,4 +4512,88 @@ test('a timeline gets the whole record of the tasks it asks for, and of nothing 
   await page.tell({ type: 'history', ids: [1, 1, -2, '3; x'] });
   assert.deepEqual(s.fake.sent('events'), [['events', '1']]);
   assert.deepEqual(page.posted.filter((m) => m.type === 'history').map((m) => [m.id, m.events.map((e) => e.id)]), [[1, [1, 2]]]);
+});
+
+test('Linux host parity: codexAuto ignores WSL setting on Linux, cardTerminalPaste bridges clipboard, and chooseProgram preserves spaces in SHELL', async (t) => {
+  const s = await open(t, true, { command: '0.34.3' }), page = s.page();
+  // UI-9: cardTerminalPaste is not swallowed by CardTerminalHost and returns clipboard text.
+  s.vscode.env.clipboard.readText = async () => 'pasted from clipboard';
+  await page.tell({ type: 'cardTerminalPaste', id: 7, gen: 3 });
+  assert.deepEqual(page.last('cardTerminalPasted'), { type: 'cardTerminalPasted', id: 7, gen: 3, text: 'pasted from clipboard' });
+
+  // VSC-6: chatgpt.runCodexInWindowsSubsystemForLinux must not disable codexAuto on native Linux.
+  s.config.chatgpt = { runCodexInWindowsSubsystemForLinux: true };
+  if (process.platform === 'win32') {
+    assert.equal(s.client.codexAuto(), false);
+  } else {
+    assert.equal(s.client.codexAuto(), true);
+  }
+
+  // VSC-13: chooseProgram preserves a SHELL path containing whitespace on Unix.
+  if (process.platform !== 'win32') {
+    const dir = fs.mkdtempSync(path.join(scratch, 'shell with space-'));
+    const fakeShell = path.join(dir, 'my sh');
+    fs.writeFileSync(fakeShell, '#!/bin/sh\n', { mode: 0o755 });
+    const prevShell = process.env.SHELL;
+    process.env.SHELL = fakeShell;
+    t.after(() => {
+      if (prevShell === undefined) delete process.env.SHELL;
+      else process.env.SHELL = prevShell;
+    });
+    s.answers.push((items) => items.find((i) => i.description === 'A plain shell with no agent'));
+    const cmd = await s.client.chooseProgram({ id: 1, title: 'Shell' });
+    assert.deepEqual(cmd, [fakeShell]);
+  }
+});
+
+test('Linux host parity: prepareClaudePanelResume expands ~, probes ENTOMATICA_HOME sign-ins, falls back on EPERM link; isAllowedAgyFile handles symlinks and antigravity-cli', async (t) => {
+  if (process.platform === 'win32') return;
+  const s = await open(t, true, { command: '0.34.3' });
+  const prevHome = process.env.ENTOMATICA_HOME;
+  const prevClaudeDir = process.env.CLAUDE_CONFIG_DIR;
+  const entoHome = fs.mkdtempSync(path.join(scratch, 'ento-home-'));
+  const claudeTarget = fs.mkdtempSync(path.join(scratch, 'claude-ed-'));
+  process.env.ENTOMATICA_HOME = entoHome;
+  process.env.CLAUDE_CONFIG_DIR = claudeTarget;
+  t.after(() => {
+    if (prevHome === undefined) delete process.env.ENTOMATICA_HOME; else process.env.ENTOMATICA_HOME = prevHome;
+    if (prevClaudeDir === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = prevClaudeDir;
+  });
+
+  // VSC-7: session stored in <ENTOMATICA_HOME>/sign-ins/claude/work is located even before this.usage loads,
+  // and copied atomically if fs.promises.link fails with EPERM (not only EXDEV).
+  const session = 'sess-linux-resume-1234';
+  const acctDir = path.join(entoHome, 'sign-ins', 'claude', 'work');
+  const slug = s.root.replace(/[^A-Za-z0-9]/g, '-');
+  const srcFile = path.join(acctDir, 'projects', slug, `${session}.jsonl`);
+  fs.mkdirSync(path.dirname(srcFile), { recursive: true });
+  fs.writeFileSync(srcFile, '{"type":"user","text":"hi"}\n');
+  s.client.usage = undefined;
+  const origLink = fs.promises.link;
+  let linkAttempts = 0;
+  fs.promises.link = async () => { linkAttempts += 1; throw Object.assign(new Error('EPERM'), { code: 'EPERM' }); };
+  t.after(() => { fs.promises.link = origLink; });
+  await s.client.prepareClaudePanelResume({ id: 1, session, account: 'work', isolated: false });
+  assert.ok(linkAttempts >= 1);
+  const copiedFile = path.join(claudeTarget, 'projects', slug, `${session}.jsonl`);
+  assert.equal(fs.readFileSync(copiedFile, 'utf8'), '{"type":"user","text":"hi"}\n');
+
+  // VSC-8: isAllowedAgyFile allows ~/.gemini/antigravity-cli, blocks symlink escape outside workspace,
+  // and accepts canonical paths when workspace root is behind a symlink.
+  assert.equal(s.client.isAllowedAgyFile(path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain', 'note.md')), true);
+  const outsideFile = path.join(scratch, 'outside-secret.txt');
+  fs.writeFileSync(outsideFile, 'secret');
+  const escapeLink = path.join(s.root, 'escape-link.txt');
+  fs.symlinkSync(outsideFile, escapeLink);
+  assert.equal(s.client.isAllowedAgyFile(escapeLink), false);
+
+  const realWs = fs.mkdtempSync(path.join(scratch, 'real-ws-'));
+  const linkWs = path.join(scratch, 'link-ws-' + process.pid + '-' + Date.now());
+  fs.symlinkSync(realWs, linkWs);
+  const insideReal = path.join(realWs, 'sub', 'file.js');
+  fs.mkdirSync(path.dirname(insideReal), { recursive: true });
+  fs.writeFileSync(insideReal, 'ok');
+  s.vscode.workspace.workspaceFolders = [{ uri: { scheme: 'file', fsPath: linkWs } }];
+  assert.equal(s.client.isAllowedAgyFile(insideReal), true);
+  assert.equal(s.client.isAllowedAgyFile(path.join(realWs, 'new-dir', 'future.js')), true);
 });

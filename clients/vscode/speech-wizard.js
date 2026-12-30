@@ -75,10 +75,16 @@ async function detectModelProviderAsync(filePath) {
 
 function finalizeDiscovery({ folder, engine, platform, files, models, maxEntries, maxDepth, entryCapped, depthCapped, skippedDirs }) {
   const targetName = expectedBinaryName(engine, platform);
-  const executable = files.filter((f) => binaryMatches(f, targetName, platform)).sort((a, b) => a.length - b.length || a.localeCompare(b))[0];
+  const matchingBins = files.filter((f) => binaryMatches(f, targetName, platform)).sort((a, b) => a.length - b.length || a.localeCompare(b));
+  const checkExec = platform !== 'win32' && process.platform !== 'win32';
+  const executable = checkExec ? matchingBins.find((f) => isFile(f, true)) : matchingBins[0];
+  const nonExecBinary = !executable && checkExec ? matchingBins[0] : undefined;
   const sortedModels = models.sort((a, b) => a.label.localeCompare(b.label) || a.path.localeCompare(b.path));
   const issues = [];
-  if (!executable) issues.push(`Missing ${targetName} in ${folder}.`);
+  if (!executable) {
+    if (nonExecBinary) issues.push(`Found ${targetName} at ${nonExecBinary}, but it is not executable (run chmod +x "${nonExecBinary}").`);
+    else issues.push(`Missing ${targetName} in ${folder}.`);
+  }
   if (!sortedModels.length) issues.push(`No compatible ${LOCAL_ENGINES[engine].label} GGML model (ggml-*.bin) found in ${folder}.`);
   if (entryCapped) issues.push(`Folder scan stopped after ${maxEntries} entries; pick a narrower subfolder if files were missed.`);
   if (depthCapped > 0) issues.push(`${depthCapped} nested subfolder${depthCapped === 1 ? '' : 's'} skipped past depth ${maxDepth}; pick a narrower subfolder if files were missed.`);
@@ -97,13 +103,58 @@ function discoverOptions(folder, engine, opts) {
   return { platform, maxEntries, maxDepth, empty, bad };
 }
 
-function walkEntries(queueItem, children, files, queue, state, maxEntries, maxDepth) {
+const dirIdentity = (st, fallbackPath) => (st && (st.dev || st.ino) ? `${st.dev}:${st.ino}` : fallbackPath);
+
+function walkEntries(queueItem, children, files, queue, state, maxEntries, maxDepth, visited) {
   for (const child of children) {
     if (++state.entries > maxEntries) { state.entryCapped = true; break; }
     const full = path.join(queueItem.dir, child.name);
-    if (child.isFile()) files.push(full);
-    else if (child.isDirectory() && !child.name.startsWith('.') && child.name !== 'node_modules') {
+    if (child.isFile()) {
+      files.push(full);
+    } else if (child.isDirectory() && !child.name.startsWith('.') && child.name !== 'node_modules') {
+      let key = full;
+      try { key = dirIdentity(fs.statSync(full), full); } catch { /* fall back to path */ }
+      if (visited && visited.has(key)) continue;
+      if (visited) visited.add(key);
       if (queueItem.depth < maxDepth) queue.push({ dir: full, depth: queueItem.depth + 1 }); else state.depthCapped++;
+    } else if (child.isSymbolicLink()) {
+      let target;
+      try { target = fs.statSync(full); } catch { continue; }
+      if (target.isFile()) {
+        files.push(full);
+      } else if (target.isDirectory() && !child.name.startsWith('.') && child.name !== 'node_modules') {
+        const key = dirIdentity(target, full);
+        if (visited && visited.has(key)) continue;
+        if (visited) visited.add(key);
+        if (queueItem.depth < maxDepth) queue.push({ dir: full, depth: queueItem.depth + 1 }); else state.depthCapped++;
+      }
+    }
+  }
+}
+
+async function walkEntriesAsync(queueItem, children, files, queue, state, maxEntries, maxDepth, visited) {
+  for (const child of children) {
+    if (++state.entries > maxEntries) { state.entryCapped = true; break; }
+    const full = path.join(queueItem.dir, child.name);
+    if (child.isFile()) {
+      files.push(full);
+    } else if (child.isDirectory() && !child.name.startsWith('.') && child.name !== 'node_modules') {
+      const st = await fs.promises.stat(full).catch(() => undefined);
+      const key = dirIdentity(st, full);
+      if (visited && visited.has(key)) continue;
+      if (visited) visited.add(key);
+      if (queueItem.depth < maxDepth) queue.push({ dir: full, depth: queueItem.depth + 1 }); else state.depthCapped++;
+    } else if (child.isSymbolicLink()) {
+      const target = await fs.promises.stat(full).catch(() => undefined);
+      if (!target) continue;
+      if (target.isFile()) {
+        files.push(full);
+      } else if (target.isDirectory() && !child.name.startsWith('.') && child.name !== 'node_modules') {
+        const key = dirIdentity(target, full);
+        if (visited && visited.has(key)) continue;
+        if (visited) visited.add(key);
+        if (queueItem.depth < maxDepth) queue.push({ dir: full, depth: queueItem.depth + 1 }); else state.depthCapped++;
+      }
     }
   }
 }
@@ -113,10 +164,11 @@ function discoverLocalSpeech(folder, engine = 'local', opts = {}) {
   if (bad) return bad;
   let stat; try { stat = fs.statSync(folder); } catch {}
   if (!stat || !stat.isDirectory()) return empty(folder, `Folder does not exist: ${folder}`);
+  const visited = new Set([dirIdentity(stat, folder)]);
   const files = [], queue = [{ dir: folder, depth: 0 }], state = { entries: 0, entryCapped: false, depthCapped: 0, skippedDirs: 0 };
   for (let qi = 0; qi < queue.length && !state.entryCapped; qi++) {
     let children; try { children = fs.readdirSync(queue[qi].dir, { withFileTypes: true }); } catch { state.skippedDirs++; continue; }
-    walkEntries(queue[qi], children, files, queue, state, maxEntries, maxDepth);
+    walkEntries(queue[qi], children, files, queue, state, maxEntries, maxDepth, visited);
   }
   const models = files
     .filter((f) => /^ggml-.+\.bin$/i.test(path.basename(f)) && (engine === 'parakeet' ? hasParakeetHeader(f) : hasWhisperHeader(f)))
@@ -129,11 +181,12 @@ async function discoverLocalSpeechAsync(folder, engine = 'local', opts = {}) {
   if (bad) return bad;
   const stat = await fs.promises.stat(folder).catch(() => undefined);
   if (!stat || !stat.isDirectory()) return empty(folder, `Folder does not exist: ${folder}`);
+  const visited = new Set([dirIdentity(stat, folder)]);
   const files = [], queue = [{ dir: folder, depth: 0 }], state = { entries: 0, entryCapped: false, depthCapped: 0, skippedDirs: 0 };
   for (let qi = 0; qi < queue.length && !state.entryCapped; qi++) {
     const children = await fs.promises.readdir(queue[qi].dir, { withFileTypes: true }).catch(() => undefined);
     if (!children) { state.skippedDirs++; continue; }
-    walkEntries(queue[qi], children, files, queue, state, maxEntries, maxDepth);
+    await walkEntriesAsync(queue[qi], children, files, queue, state, maxEntries, maxDepth, visited);
   }
   const candidateModels = files.filter((f) => /^ggml-.+\.bin$/i.test(path.basename(f)));
   const checked = await Promise.all(candidateModels.map(async (f) => {
@@ -149,7 +202,8 @@ function verifyLocalSpeechSetup(options, { platform = process.platform } = {}) {
     return { ok: false, provider: String(provider || 'off'), issues: [`Unsupported speech provider "${String(provider || 'off')}": only local Whisper and local Parakeet are allowed (zero cloud services).`] };
   }
   const targetName = expectedBinaryName(provider, platform), exe = typeof options.executable === 'string' ? options.executable.trim() : '';
-  if (!exe || isUncPath(exe) || !path.isAbsolute(exe) || !isFile(exe)) issues.push(`Local executable not found: ${exe || '(not set)'}.`);
+  if (!exe || isUncPath(exe) || !path.isAbsolute(exe) || !isFile(exe, false)) issues.push(`Local executable not found: ${exe || '(not set)'}.`);
+  else if (platform !== 'win32' && !isFile(exe, true)) issues.push(`Local executable at ${exe} is not executable (run chmod +x "${exe}").`);
   else if (!binaryMatches(exe, targetName, platform)) issues.push(`Expected ${targetName}, got ${path.basename(exe)}.`);
   const modelCheck = verifyModelFile(options.modelPath, provider);
   if (!modelCheck.ok) issues.push(modelCheck.error);
@@ -189,10 +243,17 @@ async function runLocalSpeechWizard({ vscode, config, discover = discoverLocalSp
   if (await vscode.window.showInformationMessage(`Save ${label} setup?`, { modal: true, detail }, saveLabel) !== saveLabel) return cancel('confirm-cancelled');
 
   const target = vscode.ConfigurationTarget ? vscode.ConfigurationTarget.Global : 1;
+  const linuxParakeet = engine === 'parakeet' && platform === 'linux';
+  const values = {
+    [exeKey]: found.executable,
+    [modelKey]: chosenModel.path,
+    ...(linuxParakeet ? { parakeetUseGpu: false, parakeetThreads: Math.max(1, Math.min(8, Math.floor((os.cpus().length || 4) / 2))) } : {}),
+    provider: engine,
+  };
   if (typeof config.updateMany === 'function') {
-    await config.updateMany({ [exeKey]: found.executable, [modelKey]: chosenModel.path, provider: engine }, target);
+    await config.updateMany(values, target);
   } else {
-    for (const [k, v] of [[exeKey, found.executable], [modelKey, chosenModel.path], ['provider', engine]]) await config.update(k, v, target);
+    for (const [k, v] of Object.entries(values)) await config.update(k, v, target);
   }
   return { configured: true, cancelled: false, provider: engine, executable: found.executable, modelPath: chosenModel.path };
 }

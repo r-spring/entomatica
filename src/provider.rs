@@ -104,7 +104,7 @@ pub fn engine() -> Result<PathBuf> {
     let me = env::current_exe()?;
     if me.file_stem() == Some(OsStr::new("entomatica")) { return Ok(me); }
     let beside = me.with_file_name(if cfg!(windows) { "entomatica.exe" } else { "entomatica" });
-    ensure!(beside.is_file(), "entomatica was not found beside {}", me.display());
+    ensure!(path::is_executable_file(&beside), "entomatica was not found beside {}", me.display());
     Ok(beside)
 }
 
@@ -116,16 +116,139 @@ fn uuid() -> Result<String> {
     Ok(format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..]))
 }
 
-pub fn located(provider: &str) -> Result<PathBuf> {
-    let s = spec(provider).with_context(|| format!("Unknown provider {provider}"))?;
-    if let Ok(found) = program::find(OsStr::new(s.bin)) { return Ok(found); }
+#[cfg(unix)]
+fn parse_semver_key(name: &str) -> (u64, u64, u64, String) {
+    let s = name.strip_prefix('v').or_else(|| name.strip_prefix('V')).unwrap_or(name);
+    let mut parts = s.split('.').map(|p| {
+        let digits: String = p.chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse::<u64>().unwrap_or(0)
+    });
+    let maj = parts.next().unwrap_or(0);
+    let min = parts.next().unwrap_or(0);
+    let pat = parts.next().unwrap_or(0);
+    (maj, min, pat, name.to_owned())
+}
+
+#[cfg(unix)]
+fn sorted_version_subdirs(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
+    let mut items: Vec<((u64, u64, u64, String), PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if !p.is_dir() { return None; }
+            let name = e.file_name().to_str()?.to_owned();
+            Some((parse_semver_key(&name), p))
+        })
+        .collect();
+    items.sort_by(|a, b| b.0.cmp(&a.0));
+    items.into_iter().take(32).map(|(_, p)| p).collect()
+}
+
+#[cfg(unix)]
+fn push_nvm_candidates(out: &mut Vec<PathBuf>, home_dir: Option<&Path>, exe: &str) {
+    if let Some(nvm_bin) = env::var_os("NVM_BIN").filter(|v| !v.is_empty()).map(PathBuf::from).filter(|p| p.is_absolute()) {
+        out.push(nvm_bin.join(exe));
+    }
+    let nvm_dir = env::var_os("NVM_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| home_dir.map(|h| h.join(".nvm")));
+    let Some(nvm_dir) = nvm_dir else { return };
+    let versions_dir = nvm_dir.join("versions").join("node");
+    if let Ok(raw) = fs::read_to_string(nvm_dir.join("alias").join("default")) {
+        let alias = raw.trim();
+        if !alias.is_empty() && !alias.contains(['/', '\\']) && !alias.contains("..") {
+            out.push(versions_dir.join(alias).join("bin").join(exe));
+            if !alias.starts_with('v') {
+                out.push(versions_dir.join(format!("v{alias}")).join("bin").join(exe));
+            }
+        }
+    }
+    for ver_dir in sorted_version_subdirs(&versions_dir) {
+        out.push(ver_dir.join("bin").join(exe));
+    }
+}
+
+#[cfg(unix)]
+fn push_fnm_candidates(out: &mut Vec<PathBuf>, home_dir: Option<&Path>, exe: &str) {
+    let mut fnm_dirs = Vec::new();
+    if let Some(d) = env::var_os("FNM_DIR").filter(|v| !v.is_empty()).map(PathBuf::from).filter(|p| p.is_absolute()) {
+        fnm_dirs.push(d);
+    }
+    if let Some(h) = home_dir {
+        fnm_dirs.push(h.join(".local").join("share").join("fnm"));
+        fnm_dirs.push(h.join(".fnm"));
+    }
+    for fnm_dir in fnm_dirs {
+        out.push(fnm_dir.join("aliases").join("default").join("bin").join(exe));
+        for ver_dir in sorted_version_subdirs(&fnm_dir.join("node-versions")) {
+            out.push(ver_dir.join("installation").join("bin").join(exe));
+        }
+    }
+}
+
+pub(crate) fn fallback_candidates(provider: &str) -> Vec<PathBuf> {
+    let Some(s) = spec(provider) else { return Vec::new() };
     let exe = if cfg!(windows) { format!("{}.exe", s.bin) } else { s.bin.to_owned() };
     let mut known = Vec::new();
-    if !s.home_rel.is_empty() { known.push(s.home_rel.iter().fold(home::user()?, |acc, seg| acc.join(seg)).join(&exe)); }
+    let user = home::user().ok();
+    if let Some(ref home_dir) = user {
+        if !s.home_rel.is_empty() {
+            known.push(s.home_rel.iter().fold(home_dir.clone(), |acc, seg| acc.join(seg)).join(&exe));
+        }
+        #[cfg(unix)]
+        {
+            if provider == "antigravity" {
+                known.push(home_dir.join(".gemini").join("antigravity-cli").join("bin").join(&exe));
+            }
+            if provider == "claude" {
+                known.push(home_dir.join(".claude").join("local").join(&exe));
+            }
+            for rel in [
+                &[".local", "bin"][..],
+                &[".npm-global", "bin"][..],
+                &[".volta", "bin"][..],
+                &[".bun", "bin"][..],
+                &[".cargo", "bin"][..],
+                &[".local", "share", "pnpm"][..],
+                &[".local", "share", "mise", "shims"][..],
+                &[".asdf", "shims"][..],
+                &[".nix-profile", "bin"][..],
+            ] {
+                known.push(rel.iter().fold(home_dir.clone(), |acc, seg| acc.join(seg)).join(&exe));
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        push_nvm_candidates(&mut known, user.as_deref(), &exe);
+        push_fnm_candidates(&mut known, user.as_deref(), &exe);
+        known.push(Path::new("/").join("home").join("linuxbrew").join(".linuxbrew").join("bin").join(&exe));
+        for sys in ["/snap/bin", "/usr/local/bin", "/usr/bin"] {
+            known.push(PathBuf::from(sys).join(&exe));
+        }
+    }
+    #[cfg(windows)]
     if provider == "antigravity" {
         if let Some(local) = env::var_os("LOCALAPPDATA") { known.push(PathBuf::from(local).join("agy").join("bin").join(&exe)); }
     }
-    known.into_iter().find(|p| p.is_file())
+    let mut deduped = Vec::with_capacity(known.len());
+    for p in known {
+        if !deduped.contains(&p) {
+            deduped.push(p);
+        }
+    }
+    deduped
+}
+
+pub fn located(provider: &str) -> Result<PathBuf> {
+    let s = spec(provider).with_context(|| format!("Unknown provider {provider}"))?;
+    if let Ok(found) = program::find(OsStr::new(s.bin)) { return Ok(found); }
+    fallback_candidates(provider)
+        .into_iter()
+        .find(|p| path::is_executable_file(p))
         .with_context(|| format!("{} was not found on PATH. Install it, or start the task with  -- PROGRAM", s.bin))
 }
 
@@ -249,6 +372,7 @@ fn toml_escaped(value: &str) -> String {
     out
 }
 
+#[allow(clippy::type_complexity)]
 pub fn sign_in_env(provider: &str, account: &str) -> Result<(Vec<(String, String)>, Vec<String>)> {
     let (mut set, mut unset) = (Vec::new(), Vec::new());
     if account.is_empty() { return Ok((set, unset)); }
@@ -282,6 +406,7 @@ pub fn identity(db: &Board, task: u32, attempt: u32) -> Vec<(String, String)> {
     vec![("ENTOMATICA_TASK".into(), task.to_string()), ("ENTOMATICA_ATTEMPT".into(), attempt.to_string()), ("ENTOMATICA_PROJECT".into(), forward(&db.project))]
 }
 
+#[allow(clippy::type_complexity)]
 pub fn environment(db: &Board, task: &Task) -> Result<(Vec<(String, String)>, Vec<String>)> {
     let mut set = identity(db, task.id, task.attempt);
     ensure!(task.account.is_empty() || !sign_in(&task.provider).0.is_empty(), "{} has one sign-in for the whole computer. Clear this task's account", task.provider);
@@ -485,5 +610,49 @@ mod tests {
         assert!(fits("\u{6728}".repeat(12_000), true) && fits("a".repeat(100_000), false));
         assert!(!fits("a".repeat(33_000), true) && !fits("a".repeat(140_000), false));
         assert!(!fits("\" ".repeat(12_000), true), "every quote is written as two characters");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_fallback_candidates_cover_nvm_fnm_mise_asdf_pnpm_nix_snap_and_usr_bin() {
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_home = env::var_os("HOME");
+        let prev_nvm = env::var_os("NVM_DIR");
+        let prev_nvm_bin = env::var_os("NVM_BIN");
+        let prev_fnm = env::var_os("FNM_DIR");
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_home = tmp.path().canonicalize().unwrap();
+        fs::create_dir_all(fake_home.join(".nvm/versions/node/v20.11.0/bin")).unwrap();
+        fs::create_dir_all(fake_home.join(".nvm/versions/node/v22.14.0/bin")).unwrap();
+        fs::create_dir_all(fake_home.join(".local/share/fnm/node-versions/v22.1.0/installation/bin")).unwrap();
+
+        env::set_var("HOME", &fake_home);
+        env::remove_var("NVM_DIR");
+        env::remove_var("NVM_BIN");
+        env::remove_var("FNM_DIR");
+
+        let candidates = fallback_candidates("codex");
+        match prev_home { Some(v) => env::set_var("HOME", v), None => env::remove_var("HOME") }
+        match prev_nvm { Some(v) => env::set_var("NVM_DIR", v), None => env::remove_var("NVM_DIR") }
+        match prev_nvm_bin { Some(v) => env::set_var("NVM_BIN", v), None => env::remove_var("NVM_BIN") }
+        match prev_fnm { Some(v) => env::set_var("FNM_DIR", v), None => env::remove_var("FNM_DIR") }
+
+        let idx_v22 = candidates.iter().position(|p| p == &fake_home.join(".nvm/versions/node/v22.14.0/bin/codex"));
+        let idx_v20 = candidates.iter().position(|p| p == &fake_home.join(".nvm/versions/node/v20.11.0/bin/codex"));
+        assert!(idx_v22.is_some() && idx_v20.is_some() && idx_v22 < idx_v20, "nvm semver ordering");
+        for expected in [
+            fake_home.join(".local/bin/codex"),
+            fake_home.join(".local/share/pnpm/codex"),
+            fake_home.join(".local/share/mise/shims/codex"),
+            fake_home.join(".asdf/shims/codex"),
+            fake_home.join(".nix-profile/bin/codex"),
+            fake_home.join(".local/share/fnm/aliases/default/bin/codex"),
+            fake_home.join(".local/share/fnm/node-versions/v22.1.0/installation/bin/codex"),
+            PathBuf::from("/snap/bin/codex"),
+            PathBuf::from("/usr/local/bin/codex"),
+            PathBuf::from("/usr/bin/codex"),
+        ] {
+            assert!(candidates.contains(&expected), "missing candidate {}", expected.display());
+        }
     }
 }

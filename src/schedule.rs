@@ -9,6 +9,7 @@ const AT_USAGE: &str = "Use --at with a time still to come: 08:00, 2026-12-21 08
 const MAX_UNIX_SECS: u64 = 253_402_300_799; // 9999-12-31T23:59:59Z (safe for i64 and date formatting)
 fn is_zoned_iso(s: &str) -> bool { s.ends_with(['Z', 'z']) || s.get(19..).is_some_and(|r| r.contains(['+', '-'])) }
 fn fact_json(db: &Board, id: u32, key: &str) -> Result<Option<Value>> { Ok(db.fact(id, key)?.and_then(|t| serde_json::from_str(&t).ok())) }
+#[allow(clippy::too_many_arguments)]
 fn schedule_json(t: &Task, at: u64, how: &str, dir: &str, called: &str, window: &str, why: &str, now: u64) -> Value {
     json!({ "at": at, "how": how, "provider": &t.provider, "account": &t.account, "dir": dir, "called": called, "window": window, "why": why, "made": now })
 }

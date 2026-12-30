@@ -464,10 +464,12 @@ impl Screens {
 
 // What a client shows for a task it has open, sent when it changes. Skips DB reads when neither
 // `data_version` nor the task's transcript `(mtime, len)` changed since the last send.
+type TranscriptStampMap = HashMap<u32, (PathBuf, Option<(SystemTime, u64)>)>;
+
 fn details(
     db: &Board, feed: &mut Feed, opened: &[u32], version_changed: bool,
     sent: &mut HashMap<u32, Value>, readers: &mut HashMap<u32, TranscriptCursor>,
-    transcript_stamps: &mut HashMap<u32, (PathBuf, Option<(SystemTime, u64)>)>,
+    transcript_stamps: &mut TranscriptStampMap,
 ) -> io::Result<()> {
     readers.retain(|id, _| opened.contains(id));
     transcript_stamps.retain(|id, _| opened.contains(id));

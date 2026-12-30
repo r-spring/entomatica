@@ -12,9 +12,44 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
+function isExecutableFile(file) {
+  try {
+    if (!fs.statSync(file).isFile()) return false;
+    fs.accessSync(file, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function unwrapElectronBinary(candidate) {
+  try {
+    const real = fs.realpathSync(candidate);
+    // Package-manager installs put a shell wrapper at <dir>/bin/codium and the Electron binary at <dir>/codium.
+    if (path.basename(path.dirname(real)) === 'bin') {
+      const electron = path.join(path.dirname(path.dirname(real)), path.basename(real));
+      if (isExecutableFile(electron)) return electron;
+    }
+    return real;
+  } catch {
+    return candidate;
+  }
+}
+
+function resolveCodium() {
+  if (process.env.VSCODIUM) return process.env.VSCODIUM;
+  const cloudBin = '/opt/vscodium/codium';
+  if (fs.existsSync(cloudBin)) return cloudBin;
+  for (const dir of String(process.env.PATH || '').split(path.delimiter).filter(Boolean)) {
+    const candidate = path.join(dir, 'codium');
+    if (isExecutableFile(candidate)) return unwrapElectronBinary(candidate);
+  }
+  return cloudBin;
+}
+
 const root = path.join(__dirname, '..', '..');
 const command = process.env.ENTOMATICA_BIN || path.join(root, 'target', 'debug', 'entomatica');
-const codium = process.env.VSCODIUM || '/opt/vscodium/codium';
+const codium = resolveCodium();
 const driver = process.env.PLAYWRIGHT_CORE || '/opt/entomatica-tools/node_modules/playwright-core';
 const TASKS = ['Try the board in the cloud', 'A second queued task'];
 
@@ -34,10 +69,17 @@ async function main() {
   }
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'ento-editor-'));
   const [home, project, user, shots] = [path.join(base, 'home'), path.join(base, 'project'), path.join(base, 'user'), path.join(root, '.scratch', 'editor')];
-  for (const dir of [home, project, path.join(user, 'User'), shots]) fs.mkdirSync(dir, { recursive: true });
+  const [xdgConfig, xdgData, xdgCache] = [path.join(base, 'xdg-config'), path.join(base, 'xdg-data'), path.join(base, 'xdg-cache')];
+  for (const dir of [home, project, path.join(user, 'User'), shots, xdgConfig, xdgData, xdgCache]) fs.mkdirSync(dir, { recursive: true });
   // A home of its own, and nothing of a board this may itself be run from.
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('ENTOMATICA_')));
-  Object.assign(env, { HOME: home, ENTOMATICA_HOME: path.join(home, '.entomatica') });
+  Object.assign(env, {
+    HOME: home,
+    ENTOMATICA_HOME: path.join(home, '.entomatica'),
+    XDG_CONFIG_HOME: xdgConfig,
+    XDG_DATA_HOME: xdgData,
+    XDG_CACHE_HOME: xdgCache,
+  });
   delete env.ELECTRON_RUN_AS_NODE;
   const cli = (...args) => execFileSync(command, ['--project', project, ...args], { env, encoding: 'utf8' });
   execFileSync('git', ['init', '-q', project], { env });

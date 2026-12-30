@@ -7,11 +7,11 @@
 use crate::board::{Board, Run, Task};
 use crate::limits;
 use crate::usage::{self, Reading, Window};
-use crate::util::{fsx::{atomic_write, read_capped, read_tail_bytes, read_tail_lines}, path::is_symlink_or_reparse, text::clip_chars, time::{format_local, local_day_bounds, parse_local_secs}};
+use crate::util::{fsx::{read_capped, read_tail_bytes, read_tail_lines}, path::is_symlink_or_reparse, text::clip_chars, time::{format_local, local_day_bounds, parse_local_secs}};
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::{BTreeMap, HashMap, HashSet}, fs::{self, OpenOptions}, io::Write, path::PathBuf, sync::{Arc, Mutex}, time::SystemTime};
+use std::{collections::{BTreeMap, HashMap, HashSet}, fs, io::Write, path::PathBuf, sync::{Arc, Mutex}, time::SystemTime};
 
 const REPEAT_AFTER: u64 = 15 * 60;
 const COMPACT_BYTES: u64 = 1 << 20;
@@ -39,13 +39,13 @@ pub fn record(reading: &Reading) -> Result<()> {
     let path = file(&reading.provider, &reading.dir)?;
     ensure!(!is_symlink_or_reparse(&path), "Refusing to write symlinked history file {}", path.display());
     fs::create_dir_all(usage::folder()?)?;
-    let lock = OpenOptions::new().create(true).write(true).truncate(false).open(path.with_extension("lock"))?;
+    let lock = crate::util::fsx::open_private_options().create(true).read(true).write(true).truncate(false).open(path.with_extension("lock"))?;
     lock.lock()?;
     let line = Line { provider: reading.provider.clone(), dir: reading.dir.clone(), email: reading.email.clone(), at: reading.at, windows: reading.windows.clone() };
     if let Some(last) = read_tail_lines(&path, 8192).ok().and_then(|ls| ls.into_iter().rev().find_map(|l| serde_json::from_str::<Line>(&l).ok())) {
         if (line.at < last.at && last.at <= crate::review::now()) || (last.email == line.email && last.windows == line.windows && line.at - last.at < REPEAT_AFTER) { return Ok(()); }
     }
-    OpenOptions::new().create(true).append(true).open(&path)?.write_all(format!("{}\n", serde_json::to_string(&line)?).as_bytes())?;
+    crate::util::fsx::open_private_options().create(true).append(true).open(&path)?.write_all(format!("{}\n", serde_json::to_string(&line)?).as_bytes())?;
     if fs::symlink_metadata(&path)?.len() > COMPACT_BYTES {
         let (bytes, on_boundary) = read_tail_bytes(&path, MAX_HISTORY_READ)?;
         let text = String::from_utf8_lossy(&bytes);
@@ -57,7 +57,7 @@ pub fn record(reading: &Reading) -> Result<()> {
         if size as u64 >= COMPACT_BYTES - 8 * 1024 {
             while kept.len() > 1 && size > COMPACT_TARGET_BYTES { size -= kept[0].len() + 1; kept = &kept[1..]; }
         }
-        atomic_write(&path, format!("{}\n", kept.join("\n")).as_bytes())?;
+        crate::util::fsx::atomic_write_private(&path, format!("{}\n", kept.join("\n")).as_bytes())?;
     }
     Ok(())
 }
@@ -208,7 +208,8 @@ pub fn fill(board: &Board, tasks: &mut [Task]) -> Result<()> {
     if tasks.is_empty() { return Ok(()); }
     let runs = if tasks.len() == 1 { board.runs_for(tasks[0].id)? } else { board.runs()? };
     if runs.is_empty() { return Ok(()); }
-    let (mut kept, mut by_task): (HashMap<(&str, &str), Arc<Vec<Line>>>, HashMap<u32, Vec<&Run>>) = (HashMap::new(), HashMap::new());
+    let mut kept: HashMap<(&str, &str), Arc<Vec<Line>>> = HashMap::new();
+    let mut by_task: HashMap<u32, Vec<&Run>> = HashMap::new();
     for r in &runs {
         kept.entry((r.provider.as_str(), r.dir.as_str())).or_insert_with(|| read(&r.provider, &r.dir));
         by_task.entry(r.task).or_default().push(r);
@@ -240,7 +241,8 @@ pub fn said(usage: &Value) -> Option<(String, String)> {
 
 fn concurrent_flags(runs: &[Run], now: u64) -> Vec<bool> {
     let mut flags = vec![false; runs.len()];
-    let mut groups: HashMap<(&str, &str), Vec<(u64, u8, usize)>> = HashMap::new();
+    type RunEvent = (u64, u8, usize);
+    let mut groups: HashMap<(&str, &str), Vec<RunEvent>> = HashMap::new();
     for (idx, r) in runs.iter().enumerate() {
         let end = r.ended.unwrap_or(now);
         if r.started < end { groups.entry((r.provider.as_str(), r.dir.as_str())).or_default().extend([(r.started, 1, idx), (end, 0, idx)]); }
@@ -262,11 +264,6 @@ fn concurrent_flags(runs: &[Run], now: u64) -> Vec<bool> {
     flags
 }
 
-pub fn daily(board: &Board, tasks: &[Task], days: u32, now: u64) -> Result<Value> {
-    let titles: HashMap<u32, &str> = tasks.iter().map(|t| (t.id, t.title.as_str())).collect();
-    daily_with_titles(board, &titles, days, now)
-}
-
 pub fn daily_with_titles(board: &Board, titles: &HashMap<u32, &str>, days: u32, now: u64) -> Result<Value> {
     let mut cache = DayCache::default();
     let (from_start, _, from) = cache.bounds(now.saturating_sub(u64::from(days.max(1) - 1) * 86_400));
@@ -280,7 +277,8 @@ pub fn daily_with_titles(board: &Board, titles: &HashMap<u32, &str>, days: u32, 
         if on >= from { by_day.entry(on).or_default().push((run, concurrent[idx], (run.started as i64) < s_day || (run.started as i64) >= e_day)); }
     }
     let out: Vec<Value> = by_day.into_iter().rev().map(|(on, list)| {
-        let mut sign_ins: Vec<((&str, &str), Vec<(&Run, bool, bool)>)> = Vec::new();
+        type DaySignIn<'a> = ((&'a str, &'a str), Vec<(&'a Run, bool, bool)>);
+        let mut sign_ins: Vec<DaySignIn<'_>> = Vec::new();
         for item in list {
             let k = (item.0.provider.as_str(), item.0.dir.as_str());
             match sign_ins.iter_mut().find(|(x, _)| *x == k) { Some((_, l)) => l.push(item), None => sign_ins.push((k, vec![item])) }

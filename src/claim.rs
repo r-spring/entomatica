@@ -71,10 +71,12 @@ pub fn owner_of(conn: &Connection, cards: &[Card], id: u32) -> Result<Option<u32
         None => Ok(find(cards, id)?.parent),
     }
 }
+#[allow(clippy::too_many_arguments)]
 fn log(conn: &Connection, card: u32, op: &str, via: &str, from: Option<u32>, to: Option<u32>, by: Option<u32>, reason: &str) -> Result<()> {
     conn.execute("INSERT INTO claim_log (at, card, op, via, from_owner, to_owner, by, reason) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)", params![now_i64(), card, op, via, from, to, by, reason])?;
     Ok(())
 }
+#[allow(clippy::too_many_arguments)]
 fn move_owner(conn: &Connection, card: u32, op: &str, via: &str, from: Option<u32>, to: Option<u32>, by: Option<u32>, reason: &str) -> Result<()> {
     conn.execute("INSERT INTO claim_owner (card, owner, at) VALUES (?1,?2,?3) ON CONFLICT(card) DO UPDATE SET owner=excluded.owner, at=excluded.at", params![card, to, now_i64()])?;
     log(conn, card, op, via, from, to, by, reason)

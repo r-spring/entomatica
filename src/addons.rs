@@ -155,11 +155,13 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let prev_home = std::env::var_os("ENTOMATICA_HOME");
+        let prev_task = std::env::var_os("ENTOMATICA_TASK");
         let tmp_home = tempfile::tempdir()?;
         let tmp_proj = tempfile::tempdir()?;
         let home_dir = tmp_home.path().canonicalize()?;
         let proj_dir = tmp_proj.path().canonicalize()?;
         std::env::set_var("ENTOMATICA_HOME", &home_dir);
+        std::env::remove_var("ENTOMATICA_TASK");
 
         let result = (|| -> Result<()> {
             // No bus.json present -> stop_via_control returns Ok(false).
@@ -392,6 +394,10 @@ mod tests {
         match prev_home {
             Some(v) => std::env::set_var("ENTOMATICA_HOME", v),
             None => std::env::remove_var("ENTOMATICA_HOME"),
+        }
+        match prev_task {
+            Some(v) => std::env::set_var("ENTOMATICA_TASK", v),
+            None => std::env::remove_var("ENTOMATICA_TASK"),
         }
         result
     }

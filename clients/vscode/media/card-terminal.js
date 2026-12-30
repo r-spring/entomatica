@@ -101,7 +101,7 @@
       }
       if (!document.hidden && c.raf === undefined) c.raf = frame(() => { c.raf = undefined; flushBuf(c); });
     };
-    const attach = (c) => { c.gen = ++gens; c.state = 'connecting'; c.buf.length = 0; c.bufBytes = 0; c.bufDropped = false; c.term.reset(); c.term.options.disableStdin = true; status(c, 'Connecting…'); send('cardTermOpen', { id: c.n, gen: c.gen }); };
+    const attach = (c) => { if (c.pasteTimer !== undefined) { clearTimeout(c.pasteTimer); c.pasteTimer = undefined; } c.pasteFallbackDone = false; c.gen = ++gens; c.state = 'connecting'; c.buf.length = 0; c.bufBytes = 0; c.bufDropped = false; c.term.reset(); c.term.options.disableStdin = true; status(c, 'Connecting…'); send('cardTermOpen', { id: c.n, gen: c.gen }); };
     const mount = (c) => {
       if (c.disposed || c.open || !c.term || !c.node.isConnected || !c.screen.clientWidth) return;
       const create = document.createElement;
@@ -127,21 +127,59 @@
       c.term = new globalThis.Terminal({ documentOverride: termDocument, ...initial, disableStdin: true, allowProposedApi: false, linkHandler });
       c.fit = new globalThis.FitAddon.FitAddon(); c.term.loadAddon(c.fit);
       c.term.onData((data) => { if (!c.disposed && live(c)) send('cardTermInput', { id: c.n, gen: c.gen, data }); });
+      const pasteFromClipboard = (c) => {
+        if (c.disposed || !live(c) || !c.term) return;
+        if (c.pasteTimer !== undefined) { clearTimeout(c.pasteTimer); c.pasteTimer = undefined; }
+        c.pasteFallbackDone = false;
+        send('cardTerminalPaste', { id: c.n, gen: c.gen });
+        if (typeof navigator !== 'undefined' && typeof navigator.clipboard?.readText === 'function') {
+          const waitGen = c.gen;
+          c.pasteTimer = setTimeout(() => {
+            c.pasteTimer = undefined;
+            if (c.disposed || c.gen !== waitGen || !live(c) || !c.term) return;
+            Promise.resolve(navigator.clipboard.readText()).then((text) => {
+              if (!c.disposed && c.gen === waitGen && live(c) && c.term && typeof text === 'string' && text) {
+                c.pasteFallbackDone = true;
+                c.term.paste(text);
+              }
+            }).catch(() => {});
+          }, 150);
+        }
+      };
       c.term.attachCustomKeyEventHandler((e) => {
         if (e.type !== 'keydown' || !(e.ctrlKey || e.metaKey) || e.altKey) return true;
         const k = String(e.key).toLowerCase();
-        if (k === 'v') return false;
-        if (k === 'c' && c.term?.hasSelection()) {
-          if (!c.disposed) {
-            const text = c.term.getSelection();
-            if (text.length > COPY_MAX) {
-              send('copyText', { text: text.slice(0, COPY_MAX) });
-              status(c, `Copied first ${COPY_MAX.toLocaleString()} characters (selection exceeded 1 MiB).`);
-              return false;
-            }
-            send('copyText', { text });
+        if (k === 'v') {
+          if (e.ctrlKey && e.shiftKey && !e.metaKey) {
+            e.preventDefault?.();
+            e.stopPropagation?.();
+            pasteFromClipboard(c);
+            return false;
           }
-          c.term.clearSelection(); return false;
+          if (e.metaKey) return false;
+        }
+        if (k === 'c') {
+          if (c.term?.hasSelection()) {
+            e.preventDefault?.();
+            e.stopPropagation?.();
+            if (!c.disposed) {
+              const text = c.term.getSelection();
+              if (text.length > COPY_MAX) {
+                send('copyText', { text: text.slice(0, COPY_MAX) });
+                status(c, `Copied first ${COPY_MAX.toLocaleString()} characters (selection exceeded 1 MiB).`);
+                c.term.clearSelection();
+                return false;
+              }
+              send('copyText', { text });
+            }
+            c.term.clearSelection();
+            return false;
+          }
+          if (e.ctrlKey && e.shiftKey && !e.metaKey) {
+            e.preventDefault?.();
+            e.stopPropagation?.();
+            return false;
+          }
         }
         return true;
       });
@@ -154,6 +192,7 @@
       if (leave && c.open && c.gen && c.state !== 'ended') send('cardTermClose', { id: c.n, gen: c.gen });
       if (c.raf !== undefined) unframe(c.raf);
       if (c.mountRaf !== undefined) unframe(c.mountRaf);
+      if (c.pasteTimer !== undefined) { clearTimeout(c.pasteTimer); c.pasteTimer = undefined; }
       c.observer?.disconnect(); try { c.term?.dispose(); } catch {}
       c.term = undefined; cards.delete(c.id);
       if (cardsByN.get(c.n) === c) cardsByN.delete(c.n);
@@ -181,6 +220,11 @@
       cardTermExit: (c, m) => { c.state = 'ended'; if (c.term) c.term.options.disableStdin = true; status(c, Number.isInteger(m.code) ? `The session ended with exit ${m.code}` : 'The session ended'); },
       cardTermClosed: (c, m) => { if (c.state !== 'ended') { c.state = 'ended'; status(c, m.error ? `Detached: ${m.error}` : 'Detached'); c.again.hidden = false; } if (c.term) c.term.options.disableStdin = true; },
       cardTermFallback: (c, m) => fallBack(c, typeof m.reason === 'string' ? m.reason : ''),
+      cardTerminalPasted: (c, m) => {
+        if (c.pasteTimer !== undefined) { clearTimeout(c.pasteTimer); c.pasteTimer = undefined; }
+        if (c.pasteFallbackDone) { c.pasteFallbackDone = false; return; }
+        if (!c.disposed && live(c) && c.term && typeof m.text === 'string' && m.text) c.term.paste(m.text);
+      },
     });
     const manager = {
       view(t, settings = {}) {
@@ -199,7 +243,11 @@
         }
         scheduleMount(card); return card.node;
       },
-      message(m) { const c = cardsByN.get(m.id); if (c && m.gen === c.gen && Object.hasOwn(MSG, m.type)) MSG[m.type](c, m); },
+      message(m) {
+        const c = cardsByN.get(m.id) || (typeof m.id === 'string' ? cardsByN.get(Number(m.id)) : undefined);
+        if (!c || !Object.hasOwn(MSG, m.type)) return;
+        if (m.type === 'cardTerminalPasted' ? (m.gen === undefined || m.gen === c.gen) : m.gen === c.gen) MSG[m.type](c, m);
+      },
       flush() { for (const c of cards.values()) flushBuf(c); },
       focus(id) { const c = cards.get(id); if (c?.term && c.open) c.term.focus(); },
       sweep() { if (document.hidden) return; for (const c of [...cards.values()]) { if (c.node.isConnected) c.away = 0; else if (++c.away >= 2) dispose(c); } },

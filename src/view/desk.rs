@@ -8,7 +8,33 @@ use ratatui::{
     layout::{Constraint::*, Layout, Rect}, style::{Color, Style, Stylize}, text::{Line, Span},
     widgets::{Block, Borders, List, ListItem, ListState, Padding, Paragraph, Wrap}, Frame,
 };
-use std::{env, fs, path::PathBuf, process::Command, time::{Duration, Instant}};
+use std::{env, fs, io, path::PathBuf, process::Command, time::{Duration, Instant}};
+#[cfg(unix)]
+use std::sync::atomic::{AtomicI32, Ordering};
+
+#[cfg(unix)]
+static TERM_SIG: AtomicI32 = AtomicI32::new(0);
+
+#[cfg(unix)]
+fn pending_term_signal() -> i32 { TERM_SIG.load(Ordering::SeqCst) }
+#[cfg(not(unix))]
+fn pending_term_signal() -> i32 { 0 }
+
+fn poll_event(timeout: Duration) -> io::Result<bool> {
+    match event::poll(timeout) {
+        Ok(ready) => Ok(ready),
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn read_event() -> io::Result<Option<Event>> {
+    match event::read() {
+        Ok(ev) => Ok(Some(ev)),
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(None),
+        Err(e) => Err(e),
+    }
+}
 
 const AGE_TICK: Duration = Duration::from_secs(30);
 
@@ -84,7 +110,16 @@ impl Desk {
                         Line::default(),
                     ])
                 });
-                let hl = if self.mono { Style::default().reversed() } else { Style::default().bg(Color::Rgb(29, 51, 67)).fg(Color::White) };
+                let hl = if self.mono {
+                    Style::default().reversed()
+                } else {
+                    let truecolor = env::var("COLORTERM").is_ok_and(|v| {
+                        let low = v.to_ascii_lowercase();
+                        low.contains("truecolor") || low.contains("24bit")
+                    }) || env::var("TERM").is_ok_and(|v| v.contains("-direct"));
+                    let bg = if truecolor { Color::Rgb(29, 51, 67) } else { Color::Blue };
+                    Style::default().bg(bg).fg(Color::White)
+                };
                 f.render_stateful_widget(List::new(items).highlight_symbol("▌ ").highlight_style(hl), left, &mut self.list);
             }
             if right.width > 0 {
@@ -155,7 +190,7 @@ fn inspector(db: &Board, t: &Task, desk: &Desk) -> Result<Vec<Line<'static>>> {
     Ok(lines)
 }
 
-enum Action { Quit, New, Command(&'static str, u32) }
+enum Action { Quit, Terminated(i32), New, Command(&'static str, u32) }
 
 pub(super) fn needs_live_poll(board: &Snapshot) -> bool {
     board.tasks.iter().any(|t| {
@@ -175,23 +210,28 @@ impl Drop for TempPromptFile {
 fn browse(db: &mut Board, desk: &mut Desk, term: &mut ratatui::DefaultTerminal) -> Result<Action> {
     let project = clean(&db.project.file_name().unwrap_or_default().to_string_lossy());
     let (mut board, mut data_ver, mut board_rev) = (db.snapshot()?, db.data_version().unwrap_or(0), 0u64);
-    let mut cache: Option<((u32, i64, i64, u64), Vec<Line<'static>>)> = None;
+    type DeskCacheKey = (u32, i64, i64, u64);
+    let mut cache: Option<(DeskCacheKey, Vec<Line<'static>>)> = None;
     desk.lh_badge = crate::horizon::badge_text(db);
-    fn handle_text_key(buf: &mut String, code: Key, dirty: &mut bool) -> bool {
+    fn handle_text_key(buf: &mut String, code: Key, modifiers: KeyModifiers, dirty: &mut bool) -> bool {
         match code {
             Key::Backspace => { if buf.pop().is_some() { *dirty = true; } true }
-            Key::Char(c) if !c.is_control() => { buf.push(c); *dirty = true; true }
+            Key::Char(c) if !c.is_control() && !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => { buf.push(c); *dirty = true; true }
             _ => false,
         }
     }
     let (mut refreshed, mut last_draw, mut dirty, mut size) = (Instant::now(), Instant::now(), true, Rect::default());
     loop {
+        let sig = pending_term_signal();
+        if sig != 0 { return Ok(Action::Terminated(sig)); }
         if desk.composing {
             if dirty { term.draw(|f| desk.draw_compose(f))?; (dirty, last_draw) = (false, Instant::now()); }
-            match event::read()? {
+            if !poll_event(Duration::from_millis(250))? { continue; }
+            let Some(ev) = read_event()? else { continue };
+            match ev {
                 Event::Resize(_, _) => dirty = true,
                 Event::Paste(txt) => { desk.draft.push_str(&txt.lines().map(clean).collect::<Vec<_>>().join("\n")); dirty = true; }
-                Event::Key(k) if k.kind != KeyEventKind::Release && !handle_text_key(&mut desk.draft, k.code, &mut dirty) => match k.code {
+                Event::Key(k) if k.kind != KeyEventKind::Release && !handle_text_key(&mut desk.draft, k.code, k.modifiers, &mut dirty) => match k.code {
                     Key::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return Ok(Action::Quit),
                     Key::Esc => { (desk.composing, dirty) = (false, true); }
                     Key::Tab => { (desk.provider, dirty) = ((desk.provider + 1) % AGENTS.len(), true); }
@@ -219,14 +259,15 @@ fn browse(db: &mut Board, desk: &mut Desk, term: &mut ratatui::DefaultTerminal) 
             size = term.draw(|f| desk.draw(f, &board, &project, &rows, detail))?.area;
             (dirty, last_draw) = (false, Instant::now());
         }
-        if event::poll(Duration::from_millis(750))? {
-            match event::read()? {
+        if poll_event(Duration::from_millis(250))? {
+            let Some(ev) = read_event()? else { continue };
+            match ev {
                 Event::Resize(_, _) => dirty = true,
                 Event::Paste(txt) if desk.typing => { desk.query.push_str(&clean(&txt)); dirty = true; }
                 Event::Key(k) if k.kind != KeyEventKind::Release => {
                     if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == Key::Char('c') { return Ok(Action::Quit); }
                     if desk.typing {
-                        if !handle_text_key(&mut desk.query, k.code, &mut dirty) {
+                        if !handle_text_key(&mut desk.query, k.code, k.modifiers, &mut dirty) {
                             match k.code {
                                 Key::Esc => { desk.query.clear(); (desk.typing, dirty) = (false, true); }
                                 Key::Enter => { (desk.typing, dirty) = (false, true); }
@@ -235,22 +276,27 @@ fn browse(db: &mut Board, desk: &mut Desk, term: &mut ratatui::DefaultTerminal) 
                         }
                     } else {
                         let page = size.height.saturating_sub(7).max(1);
+                        let plain_mod = !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
                         match k.code {
-                            Key::Char('q') => return Ok(Action::Quit),
+                            Key::Char('q') if plain_mod => return Ok(Action::Quit),
                             Key::Esc if desk.expanded => { (desk.expanded, dirty) = (false, true); }
                             Key::Esc => { desk.query.clear(); (desk.lane, dirty) = (0, true); }
-                            Key::Char('/') => { (desk.typing, desk.expanded, dirty) = (true, false, true); }
-                            Key::Char('n') => { (desk.composing, dirty) = (true, true); }
-                            Key::Char(c @ ('v' | 'd' | 'a' | 's')) if desk.id.is_some() => return Ok(Action::Command(match c { 'v' => "show", 'd' => "changes", 'a' => "attach", _ => "start" }, desk.id.unwrap())),
+                            Key::Char('/') if plain_mod => { (desk.typing, desk.expanded, dirty) = (true, false, true); }
+                            Key::Char('n') if plain_mod => { (desk.composing, dirty) = (true, true); }
+                            Key::Char(c @ ('v' | 'd' | 'a' | 's')) if plain_mod && desk.id.is_some() => return Ok(Action::Command(match c { 'v' => "show", 'd' => "changes", 'a' => "attach", _ => "start" }, desk.id.unwrap())),
                             Key::Enter if desk.id.is_some() => { (desk.expanded, dirty) = (!desk.expanded, true); }
                             Key::Left | Key::Right | Key::Tab | Key::BackTab => {
                                 desk.lane = (desk.lane + if matches!(k.code, Key::Left | Key::BackTab) { LANES.len() - 1 } else { 1 }) % LANES.len();
                                 (desk.expanded, dirty) = (false, true);
                             }
-                            Key::Up | Key::Char('k') if desk.expanded => { (desk.scroll, dirty) = (desk.scroll.saturating_sub(1), true); }
-                            Key::Down | Key::Char('j') if desk.expanded => { (desk.scroll, dirty) = (desk.scroll.saturating_add(1), true); }
-                            Key::Up | Key::Char('k') => { let rows = desk.rows(&board); desk.select(&rows, -1); dirty = true; }
-                            Key::Down | Key::Char('j') => { let rows = desk.rows(&board); desk.select(&rows, 1); dirty = true; }
+                            Key::Up if desk.expanded => { (desk.scroll, dirty) = (desk.scroll.saturating_sub(1), true); }
+                            Key::Down if desk.expanded => { (desk.scroll, dirty) = (desk.scroll.saturating_add(1), true); }
+                            Key::Up => { let rows = desk.rows(&board); desk.select(&rows, -1); dirty = true; }
+                            Key::Down => { let rows = desk.rows(&board); desk.select(&rows, 1); dirty = true; }
+                            Key::Char('k') if plain_mod && desk.expanded => { (desk.scroll, dirty) = (desk.scroll.saturating_sub(1), true); }
+                            Key::Char('j') if plain_mod && desk.expanded => { (desk.scroll, dirty) = (desk.scroll.saturating_add(1), true); }
+                            Key::Char('k') if plain_mod => { let rows = desk.rows(&board); desk.select(&rows, -1); dirty = true; }
+                            Key::Char('j') if plain_mod => { let rows = desk.rows(&board); desk.select(&rows, 1); dirty = true; }
                             Key::PageUp => { (desk.scroll, dirty) = (desk.scroll.saturating_sub(page), true); }
                             Key::PageDown => { (desk.scroll, dirty) = (desk.scroll.saturating_add(page), true); }
                             _ => {}
@@ -276,13 +322,67 @@ fn browse(db: &mut Board, desk: &mut Desk, term: &mut ratatui::DefaultTerminal) 
 pub(super) fn open(db: &mut Board) -> Result<()> {
     use ratatui::crossterm::{event::{DisableBracketedPaste, EnableBracketedPaste}, execute};
     use std::io::{stdin, stdout, Write};
-    let mut desk = Desk { mono: env::var_os("NO_COLOR").is_some(), ..Desk::default() };
+    struct PasteGuard(bool);
+    impl Drop for PasteGuard {
+        fn drop(&mut self) {
+            if self.0 { let _ = execute!(stdout(), DisableBracketedPaste); }
+            let _ = ratatui::try_restore();
+        }
+    }
+    #[cfg(unix)]
+    struct SigRestore(Option<libc::sigaction>);
+    #[cfg(unix)]
+    impl Drop for SigRestore {
+        fn drop(&mut self) {
+            if let Some(prev) = self.0 {
+                // SAFETY: restores previously captured SIGINT action.
+                unsafe { libc::sigaction(libc::SIGINT, &prev, std::ptr::null_mut()); }
+            }
+        }
+    }
+    #[cfg(unix)]
+    struct TermSigGuard {
+        prev_term: Option<libc::sigaction>,
+        prev_hup: Option<libc::sigaction>,
+    }
+    #[cfg(unix)]
+    impl Drop for TermSigGuard {
+        fn drop(&mut self) {
+            // SAFETY: restores previously captured signal actions.
+            unsafe {
+                if let Some(p) = self.prev_term { libc::sigaction(libc::SIGTERM, &p, std::ptr::null_mut()); }
+                if let Some(p) = self.prev_hup { libc::sigaction(libc::SIGHUP, &p, std::ptr::null_mut()); }
+            }
+        }
+    }
+    #[cfg(unix)]
+    extern "C" fn on_term_signal(sig: libc::c_int) {
+        TERM_SIG.store(sig, Ordering::SeqCst);
+    }
+    #[cfg(unix)]
+    extern "C" fn ignore_sigint(_: libc::c_int) {}
+    let mut desk = Desk { mono: env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()), ..Desk::default() };
     loop {
+        #[cfg(unix)]
+        TERM_SIG.store(0, Ordering::SeqCst);
         let mut term = ratatui::try_init()?;
         let paste = execute!(stdout(), EnableBracketedPaste).is_ok();
+        let paste_guard = PasteGuard(paste);
+        #[cfg(unix)]
+        let _term_sig = unsafe {
+            let (mut pt, mut ph): (libc::sigaction, libc::sigaction) = (std::mem::zeroed(), std::mem::zeroed());
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = on_term_signal as *const () as usize;
+            sa.sa_flags = 0;
+            libc::sigemptyset(&mut sa.sa_mask);
+            let ot = (libc::sigaction(libc::SIGTERM, &sa, &mut pt) == 0).then_some(pt);
+            let oh = (libc::sigaction(libc::SIGHUP, &sa, &mut ph) == 0).then_some(ph);
+            TermSigGuard { prev_term: ot, prev_hup: oh }
+        };
         let action = browse(db, &mut desk, &mut term);
-        if paste { let _ = execute!(stdout(), DisableBracketedPaste); }
-        ratatui::try_restore()?;
+        #[cfg(unix)]
+        drop(_term_sig);
+        drop(paste_guard);
         drop(term);
         let mut cmd = Command::new(env::current_exe()?);
         cmd.arg("--project").arg(&db.project);
@@ -290,6 +390,10 @@ pub(super) fn open(db: &mut Board) -> Result<()> {
         let mut prompt_guard: Option<TempPromptFile> = None;
         match action? {
             Action::Quit => return Ok(()),
+            Action::Terminated(sig) => {
+                let _ = stdout().flush();
+                std::process::exit(128 + sig);
+            }
             Action::New => {
                 let prompt_file = db.state_dir().join("tmp").join(format!(".desk-prompt-{}-{}.txt", std::process::id(), hash::random_hex(8)?));
                 fsx::atomic_write_private(&prompt_file, desk.draft.trim().as_bytes())?;
@@ -309,7 +413,25 @@ pub(super) fn open(db: &mut Board) -> Result<()> {
                 cmd.arg(name).arg(id.to_string());
             }
         }
+        // Use a caught no-op SIGINT handler (not SIG_IGN) so the child automatically receives
+        // SIG_DFL across execve, and defensively reset SIGINT in pre_exec as well.
+        #[cfg(unix)]
+        let _sigint_guard = {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: signal(SIGINT, SIG_DFL) is async-signal-safe and touches only the child.
+            unsafe { cmd.pre_exec(|| { libc::signal(libc::SIGINT, libc::SIG_DFL); Ok(()) }); }
+            unsafe {
+                let mut prev: libc::sigaction = std::mem::zeroed();
+                let mut sa: libc::sigaction = std::mem::zeroed();
+                sa.sa_sigaction = ignore_sigint as *const () as usize;
+                sa.sa_flags = libc::SA_RESTART;
+                libc::sigemptyset(&mut sa.sa_mask);
+                SigRestore((libc::sigaction(libc::SIGINT, &sa, &mut prev) == 0).then_some(prev))
+            }
+        };
         let status = cmd.status();
+        #[cfg(unix)]
+        drop(_sigint_guard);
         drop(prompt_guard);
         if status?.success() && desk.composing { (desk.draft, desk.composing) = (String::new(), false); }
         print!("Enter to return to the board ");

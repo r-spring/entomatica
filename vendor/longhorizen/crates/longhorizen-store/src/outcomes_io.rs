@@ -102,8 +102,15 @@ pub fn write_once(path: &Path, bytes: &[u8]) -> Result<bool> {
     match link_res {
         Ok(()) => Ok(true),
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-        Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
-            match OpenOptions::new().write(true).create_new(true).open(path) {
+        Err(err) if matches!(err.kind(), std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied) => {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(path) {
                 Ok(mut f) => {
                     if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
                         drop(f);

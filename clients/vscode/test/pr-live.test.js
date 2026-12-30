@@ -12,7 +12,21 @@ const Module = require('module');
 const { EventEmitter } = require('events');
 
 const WINDOWS = process.platform === 'win32';
-const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'entomatica-pr-live-'));
+function execTmpRoot() {
+  if (process.platform === 'win32') return os.tmpdir();
+  for (const base of [os.tmpdir(), '/var/tmp', __dirname]) {
+    const probe = path.join(base, `.ento-x-${process.pid}-${Date.now()}`);
+    try {
+      fs.writeFileSync(probe, '', { mode: 0o755 });
+      let ok = true;
+      try { fs.accessSync(probe, fs.constants.X_OK); } catch { ok = false; }
+      fs.rmSync(probe, { force: true });
+      if (ok) return base;
+    } catch { /* try next */ }
+  }
+  return os.tmpdir();
+}
+const scratch = fs.mkdtempSync(path.join(execTmpRoot(), 'entomatica-pr-live-'));
 process.env.ENTOMATICA_HOME = path.join(scratch, 'home');
 const cliFile = path.join(scratch, 'bin', 'entomatica' + (WINDOWS ? '.exe' : ''));
 fs.mkdirSync(path.dirname(cliFile), { recursive: true });

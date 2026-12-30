@@ -46,7 +46,7 @@ fn machine(at: &Path, checks: &mut Vec<Value>) {
         });
     }
     let wrapper = if cfg!(windows) { "entomatica-claude.exe" } else { "entomatica-claude" };
-    checks.push(match std::env::current_exe().ok().map(|me| me.with_file_name(wrapper)).filter(|p| p.is_file()) {
+    checks.push(match std::env::current_exe().ok().map(|me| me.with_file_name(wrapper)).filter(|p| path::is_executable_file(p)) {
         Some(p) => item("panel", "Claude's panel wrapper", "ok", shown(&p)),
         None => item("panel", "Claude's panel wrapper", "missing", format!("{wrapper} is not beside this command, so Claude's editor panel cannot be connected")),
     });

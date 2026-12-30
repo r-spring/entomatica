@@ -12,7 +12,21 @@ const { EventEmitter } = require('events');
 const helpers = require('../host/helpers.js');
 
 const WINDOWS = process.platform === 'win32';
-const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'entomatica-reload-adopt-'));
+function execTmpRoot() {
+  if (WINDOWS) return os.tmpdir();
+  for (const base of [os.tmpdir(), '/var/tmp', __dirname]) {
+    const probe = path.join(base, `.ento-x-${process.pid}-${Date.now()}`);
+    try {
+      fs.writeFileSync(probe, '', { mode: 0o755 });
+      let ok = true;
+      try { fs.accessSync(probe, fs.constants.X_OK); } catch { ok = false; }
+      fs.rmSync(probe, { force: true });
+      if (ok) return base;
+    } catch { /* try next */ }
+  }
+  return os.tmpdir();
+}
+const scratch = fs.mkdtempSync(path.join(execTmpRoot(), 'entomatica-reload-adopt-'));
 process.env.ENTOMATICA_HOME = path.join(scratch, 'home');
 test.after(() => fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
 
@@ -176,7 +190,7 @@ function makeHarness(t, { root, wsData = new Map(), gsData = new Map(), tasks = 
       workspaceFolders: [{ uri: { scheme: 'file', fsPath: proj } }],
       getConfiguration: (sec) => ({
         get: (k, fb) => (sec === 'entomatica' && k === 'path' ? cliFile : fb),
-        inspect: () => ({}),
+        inspect: (k) => (sec === 'entomatica' && k === 'path' ? { globalValue: cliFile } : {}),
         update: async () => {},
       }),
       onDidChangeWorkspaceFolders: () => ({ dispose() {} }),
@@ -274,7 +288,7 @@ test('matchesWorkspaceFolder and selectActiveAgyConversations filter workspace a
 
 test('syncActiveTabs adopts untracked running Antigravity tabs and reactivates done tasks without archiving running tabs', async (t) => {
   const proj = fs.mkdtempSync(path.join(scratch, 'sync-'));
-  const normProj = proj.replace(/\\/g, '/').toLowerCase();
+  const normProj = WINDOWS ? proj.replace(/\\/g, '/').toLowerCase() : proj.replace(/\\/g, '/');
   const normWt112 = `${normProj}/.entomatica/worktrees/112`;
   const agyMap = new Map([
     ['conv-112', { running: true, waiting: false, killed: false, folders: [normWt112], title: 'Fix sub agent cards' }],
@@ -309,7 +323,7 @@ test('syncActiveTabs adopts untracked running Antigravity tabs and reactivates d
 
 test('window reload detaches owners cleanly, keeps Antigravity tabs open, and auto-reattaches/resumes after reload', async (t) => {
   const proj = fs.mkdtempSync(path.join(scratch, 'reload-'));
-  const normProj = proj.replace(/\\/g, '/').toLowerCase();
+  const normProj = WINDOWS ? proj.replace(/\\/g, '/').toLowerCase() : proj.replace(/\\/g, '/');
   const wsData = new Map();
   const gsData = new Map([['antigravityPanelAgreed', true]]);
   const agyMap = new Map([

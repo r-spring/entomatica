@@ -23,7 +23,7 @@ const SETTINGS_HERE = require('../package.json').contributes.configuration.prope
 const agy = require('../antigravity.js');
 const grokPanel = require('../grok-panel.js');
 const {
-  atLeast, compareVersions, isFile, isObj, isPosInt, isUncPath, parseJson, parseVersion,
+  atLeast, compareVersions, isFile, isLinuxZombie, isObj, isPosInt, isUncPath, parseJson, parseVersion,
   readJson, readJsonc, reason, samePath, stripErr, writeAtomicAsync,
 } = require('../host-util.js');
 
@@ -188,7 +188,12 @@ function readGlobalSetting(config, key, fallback) {
   if (!config) return fallback;
   if (typeof config.inspect === 'function') {
     const info = config.inspect(key);
-    if (info && typeof info === 'object') return info.globalValue !== undefined ? info.globalValue : (info.defaultValue !== undefined ? info.defaultValue : fallback);
+    if (info && typeof info === 'object') {
+      if (info.globalValue !== undefined) return info.globalValue;
+      if (info.globalRemoteValue !== undefined) return info.globalRemoteValue;
+      if (info.defaultValue !== undefined) return info.defaultValue;
+      return fallback;
+    }
   }
   return config.get(key, fallback);
 }
@@ -206,11 +211,87 @@ function policyPrefArgs(config) {
   });
 }
 
-function which(name, env = process.env, kinds = RUNNABLE) {
-  if (!name || isUncPath(name)) return undefined;
-  const hasFolder = /[\\/]/.test(name), exts = !WINDOWS || kinds.includes(path.extname(name).toLowerCase()) ? [''] : kinds;
-  for (const folder of hasFolder ? [''] : String(env.PATH || env.Path || '').split(path.delimiter).filter(Boolean)) {
-    for (const ext of exts) { const cand = hasFolder ? path.resolve(name + ext) : path.join(folder, name + ext); if (isExec(cand)) return cand; }
+function userHome(env = process.env) {
+  const raw = WINDOWS ? (env && env.USERPROFILE) : (env && env.HOME);
+  return typeof raw === 'string' && raw && path.isAbsolute(raw) ? raw : os.homedir();
+}
+
+function expandHome(value, env = process.env) {
+  if (typeof value !== 'string') return value;
+  const home = userHome(env);
+  if (value === '~') return home;
+  if (value.startsWith('~/') || (WINDOWS && value.startsWith('~\\'))) return path.join(home, value.slice(2));
+  return value;
+}
+
+function sortedVersionBins(parentDir, suffixParts) {
+  let entries;
+  try { entries = fs.readdirSync(parentDir, { withFileTypes: true }); } catch { return []; }
+  const dirs = entries
+    .filter((e) => e.isDirectory() || e.isSymbolicLink())
+    .map((e) => e.name)
+    .sort((a, b) => compareVersions(b, a) || b.localeCompare(a));
+  return dirs.slice(0, 16).map((name) => path.join(parentDir, name, ...suffixParts));
+}
+
+function linuxUserBinDirs(env = process.env) {
+  if (WINDOWS) return [];
+  const home = userHome(env);
+  const dirs = [
+    path.join(home, '.local', 'bin'),
+    path.join(home, '.cargo', 'bin'),
+    path.join(home, '.npm-global', 'bin'),
+    path.join(home, '.volta', 'bin'),
+    path.join(home, '.bun', 'bin'),
+    path.join(home, '.claude', 'local'),
+    path.join(home, '.gemini', 'antigravity-cli', 'bin'),
+    path.join(home, '.local', 'share', 'pnpm'),
+    path.join(home, '.local', 'share', 'mise', 'shims'),
+    path.join(home, '.asdf', 'shims'),
+    path.join(home, '.nix-profile', 'bin'),
+  ];
+  const nvmBin = env && typeof env.NVM_BIN === 'string' && path.isAbsolute(env.NVM_BIN) ? env.NVM_BIN : '';
+  if (nvmBin) dirs.push(nvmBin);
+  const nvmDir = env && typeof env.NVM_DIR === 'string' && path.isAbsolute(env.NVM_DIR) ? env.NVM_DIR : path.join(home, '.nvm');
+  dirs.push(path.join(nvmDir, 'current', 'bin'));
+  dirs.push(...sortedVersionBins(path.join(nvmDir, 'versions', 'node'), ['bin']));
+  const fnmRoots = [
+    ...(env && typeof env.FNM_DIR === 'string' && path.isAbsolute(env.FNM_DIR) ? [env.FNM_DIR] : []),
+    path.join(home, '.local', 'share', 'fnm'),
+    path.join(home, '.fnm'),
+  ];
+  for (const fnmRoot of [...new Set(fnmRoots)]) {
+    dirs.push(path.join(fnmRoot, 'aliases', 'default', 'bin'));
+    dirs.push(path.join(fnmRoot, 'current', 'bin'));
+    dirs.push(...sortedVersionBins(path.join(fnmRoot, 'node-versions'), ['installation', 'bin']));
+  }
+  dirs.push(path.posix.join('/', 'home', 'linuxbrew', '.linuxbrew', 'bin'), '/snap/bin', '/usr/local/bin');
+  return [...new Set(dirs)];
+}
+
+function which(name, env = process.env, kinds = RUNNABLE, opts = {}) {
+  if (!name) return undefined;
+  const expanded = expandHome(name, env);
+  if (isUncPath(expanded)) return undefined;
+  const hasFolder = /[\\/]/.test(expanded), exts = !WINDOWS || kinds.includes(path.extname(expanded).toLowerCase()) ? [''] : kinds;
+  if (hasFolder) {
+    if (!path.isAbsolute(expanded)) {
+      const base = opts && typeof opts.cwd === 'string' && opts.cwd && path.isAbsolute(opts.cwd) ? opts.cwd : '';
+      if (!base) return undefined;
+      for (const ext of exts) { const cand = path.resolve(base, expanded + ext); if (isExec(cand)) return cand; }
+      return undefined;
+    }
+    for (const ext of exts) { const cand = path.resolve(expanded + ext); if (isExec(cand)) return cand; }
+    return undefined;
+  }
+  const pathDirs = String((env && (env.PATH || env.Path)) || '').split(path.delimiter).filter(Boolean);
+  const useFallbacks = !WINDOWS && (!opts || opts.fallbacks !== false) && (env === process.env || Boolean(env && typeof env.HOME === 'string' && env.HOME));
+  const extraDirs = useFallbacks ? linuxUserBinDirs(env) : [];
+  const seen = new Set();
+  for (const folder of [...pathDirs, ...extraDirs]) {
+    if (seen.has(folder)) continue;
+    seen.add(folder);
+    for (const ext of exts) { const cand = path.join(folder, expanded + ext); if (isExec(cand)) return cand; }
   }
   return undefined;
 }
@@ -295,12 +376,34 @@ async function dropCodexLeftover(storage) {
   } catch { return 'stuck'; }
 }
 
-// One extension can carry Codex for several computers: the folder named for this one comes first.
+function codexTargetMatches(dirName, platform = process.platform, arch = process.arch) {
+  const d = String(dirName || '').toLowerCase();
+  if (platform === 'linux') {
+    if (arch === 'x64') return /x86_64.*linux|linux.*(?:x64|x86_64)/.test(d);
+    if (arch === 'arm64') return /aarch64.*linux|linux.*(?:arm64|aarch64)/.test(d);
+    return d.includes('linux');
+  }
+  if (platform === 'darwin') {
+    if (arch === 'arm64') return /(?:aarch64|arm64).*(?:darwin|apple)|(?:darwin|apple).*(?:arm64|aarch64)/.test(d);
+    if (arch === 'x64') return /(?:x86_64|x64).*(?:darwin|apple)|(?:darwin|apple).*(?:x86_64|x64)/.test(d);
+    return /darwin|apple/.test(d);
+  }
+  if (platform === 'win32') return /windows|win32/.test(d);
+  return d.includes(platform);
+}
+
+// One extension can carry Codex for several computers: only folders matching this platform and arch count.
 function bundledCodex(extPath, platform = process.platform, arch = process.arch) {
   if (!extPath) return undefined;
-  const system = { win32: /^win/i, darwin: /mac|darwin|apple/i }[platform] || /linux/i, cpu = arch === 'arm64' ? /arm64|aarch64/i : /x64|x86_64|amd64/i;
-  const misses = (d) => (system.test(d) ? 0 : 2) + (cpu.test(d) ? 0 : 1);
-  try { for (const d of fs.readdirSync(path.join(extPath, 'bin')).sort((a, b) => misses(a) - misses(b) || (a < b ? -1 : 1))) { const f = path.join(extPath, 'bin', d, WINDOWS ? 'codex.exe' : 'codex'); if (isExec(f)) return f; } } catch { /* no bin */ }
+  const binName = platform === 'win32' ? 'codex.exe' : 'codex';
+  try {
+    const dirs = fs.readdirSync(path.join(extPath, 'bin')).sort();
+    for (const d of dirs) {
+      if (!codexTargetMatches(d, platform, arch)) continue;
+      const f = path.join(extPath, 'bin', d, binName);
+      if (isExec(f)) return f;
+    }
+  } catch { /* no bin */ }
   return undefined;
 }
 
@@ -352,17 +455,79 @@ function streamCommand(file, args, cwd, onLine) {
 
 function pidAlive(pid) {
   if (!positive(pid)) return false;
-  try { process.kill(pid, 0); return true; } catch (e) { return Boolean(e && e.code === 'EPERM'); }
+  try { process.kill(pid, 0); } catch (e) { return Boolean(WINDOWS && e && e.code === 'EPERM'); }
+  return !isLinuxZombie(pid);
+}
+
+function linuxIsPgidLeader(pid) {
+  if (process.platform !== 'linux' || !positive(pid)) return false;
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const idx = stat.lastIndexOf(')');
+    if (idx < 0) return false;
+    const fields = stat.slice(idx + 1).trim().split(/\s+/);
+    const state = fields[0], pgrp = Number(fields[2]);
+    return state !== 'Z' && state !== 'X' && pgrp === pid;
+  } catch { return false; }
+}
+
+function linuxDescendants(rootPid) {
+  const children = new Map();
+  let entries;
+  try { entries = fs.readdirSync('/proc'); } catch { return []; }
+  for (const name of entries) {
+    if (!/^\d+$/.test(name)) continue;
+    try {
+      const stat = fs.readFileSync(`/proc/${name}/stat`, 'utf8');
+      const idx = stat.lastIndexOf(')');
+      if (idx < 0) continue;
+      const fields = stat.slice(idx + 1).trim().split(/\s+/);
+      const state = fields[0], ppid = Number(fields[1]);
+      if (state === 'Z' || state === 'X' || !Number.isInteger(ppid)) continue;
+      if (!children.has(ppid)) children.set(ppid, []);
+      children.get(ppid).push(Number(name));
+    } catch { /* exited */ }
+  }
+  const out = [], stack = [rootPid], seen = new Set([rootPid]);
+  while (stack.length) {
+    const cur = stack.pop();
+    for (const c of children.get(cur) || []) {
+      if (!seen.has(c)) { seen.add(c); out.push(c); stack.push(c); }
+    }
+  }
+  return out;
 }
 
 function killPidTree(pid) {
-  if (!positive(pid) || pid === process.pid) return Promise.resolve(false);
+  if (!positive(pid) || pid <= 1 || pid === process.pid) return Promise.resolve(false);
   return new Promise((resolve) => {
     if (WINDOWS) {
       return cp.execFile(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe'), ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 5000 }, (e) => resolve(!e));
     }
-    try { process.kill(-pid, 'SIGKILL'); resolve(true); }
-    catch { try { process.kill(pid, 'SIGKILL'); resolve(true); } catch { resolve(false); } }
+    const isLinux = process.platform === 'linux';
+    const pgidLeader = isLinux ? linuxIsPgidLeader(pid) : false;
+    const desc = isLinux ? linuxDescendants(pid) : [];
+    const targets = [...desc.reverse(), pid];
+    let hit = false;
+    for (const t of targets) {
+      try { process.kill(t, 'SIGTERM'); hit = true; } catch { /* gone */ }
+    }
+    if (pgidLeader || !hit) {
+      try { process.kill(-pid, 'SIGTERM'); hit = true; } catch { /* gone */ }
+    }
+    if (!hit) return resolve(false);
+    const timer = setTimeout(() => {
+      const fresh = isLinux ? linuxDescendants(pid) : [];
+      const killTargets = [...new Set([...fresh.reverse(), ...targets])];
+      for (const t of killTargets) {
+        try { process.kill(t, 0); process.kill(t, 'SIGKILL'); } catch { /* gone */ }
+      }
+      if (pgidLeader || !isLinux) {
+        try { process.kill(-pid, 'SIGKILL'); } catch { /* gone */ }
+      }
+      resolve(true);
+    }, 200);
+    if (timer && typeof timer.unref === 'function') timer.unref();
   });
 }
 
@@ -581,6 +746,12 @@ async function versionInAsync(dir) {
   } catch { return ''; }
 }
 
+async function isDirEntryAsync(parent, e) {
+  if (e.isDirectory()) return true;
+  if (!e.isSymbolicLink()) return false;
+  return fs.promises.stat(path.join(parent, e.name)).then((s) => s.isDirectory(), () => false);
+}
+
 async function newerInstalledAsync(running, folder, id) {
   let best = exactSemver(running), found = '';
   if (!best || !folder || !id) return '';
@@ -589,8 +760,14 @@ async function newerInstalledAsync(running, folder, id) {
   try { entries = await fs.promises.readdir(parent, { withFileTypes: true }); } catch { return ''; }
   let removed = {};
   try { removed = parseJson(await fs.promises.readFile(path.join(parent, '.obsolete'), 'utf8'), {}) || {}; } catch { /* none */ }
-  const dirs = entries.filter((e) => e.isDirectory() && e.name.toLowerCase().startsWith(prefix) && removed[e.name] !== true)
-    .map((e) => path.join(parent, e.name)).filter((other) => !samePath(other, folder));
+  const cand = entries.filter((e) => e.name.toLowerCase().startsWith(prefix) && removed[e.name] !== true);
+  const dirs = [];
+  for (const e of cand) {
+    if (await isDirEntryAsync(parent, e)) {
+      const other = path.join(parent, e.name);
+      if (!samePath(other, folder)) dirs.push(other);
+    }
+  }
   const versions = await Promise.all(dirs.map((d) => versionInAsync(d)));
   for (const v of versions) {
     const parts = exactSemver(v);
@@ -630,18 +807,25 @@ function createRuntime({ vscode, defaultRoot, gradePart = 'msg.grade' }) {
     if (!isFile(main)) return undefined;
     if (!win && !chmodDone.has(dir)) {
       chmodDone.add(dir);
-      for (const name of BUNDLED_BINS) { const bin = path.join(dir, name); if (isFile(bin)) try { if ((fs.statSync(bin).mode & 0o111) === 0) fs.chmodSync(bin, 0o755); } catch { /* read-only */ } }
+      for (const name of BUNDLED_BINS) { const bin = path.join(dir, name); if (isFile(bin) && !isExec(bin)) try { fs.chmodSync(bin, 0o755); } catch { /* read-only */ } }
     }
+    if (!win && platform === process.platform && !isExec(main)) return undefined;
     return main;
   }
 
   function cliPath() {
-    const chosen = String(globalSetting('entomatica', 'path', '') || '').trim();
+    const chosen = expandHome(String(globalSetting('entomatica', 'path', '') || '').trim());
     if (chosen && isUncPath(chosen)) return undefined;
     if (cliCache && cliCache.chosen === chosen && (cliCache.path || Date.now() - cliCache.at < CLI_NEG_CACHE_MS)) return cliCache.path;
     // It is started without a shell, and Windows starts no .cmd or .bat that way: one of those is passed over.
     const find = (name) => which(name, process.env, SHELL_FREE);
-    const resolved = chosen ? find(chosen) : bundledCliPath() || find('entomatica') || find(path.join(os.homedir(), '.cargo', 'bin', 'entomatica'));
+    const home = userHome(process.env);
+    const resolved = chosen
+      ? find(chosen)
+      : bundledCliPath()
+        || find('entomatica')
+        || find(path.join(home, '.cargo', 'bin', 'entomatica'))
+        || undefined;
     cliCache = { chosen, path: resolved, at: Date.now() };
     return resolved;
   }
@@ -765,7 +949,7 @@ module.exports = {
   saysOpen, laneOf, isExec, positive, checkCount, idValidator, short, providerName, word, stable,
   numbered, deliveryTurns, turnsWords, validProfileName, validNonFlag, baseMatches, isOurCommand,
   isOurWrapper, isOurRelay, isEntomaticalRelay, firstLine, exactSemver, versionIn, installed,
-  readGlobalSetting, homeDir, policyPrefArgs, which, splitCommand, findTopLevelJsoncKeySpan,
+  readGlobalSetting, expandHome, homeDir, linuxUserBinDirs, policyPrefArgs, which, splitCommand, findTopLevelJsoncKeySpan,
   dropCodexLeftover, bundledCodex, gitRead, exec, streamCommand, pidAlive, killPidTree,
   finishFixPromptText, cleanAgyOrchestrator, peerDraftFields, normalizePlanPresets, planSetup,
   safeAttachName, decodeAttachment, attachmentsFolderAsync, writeAttachmentAsync, taskList,

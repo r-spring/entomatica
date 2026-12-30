@@ -71,7 +71,7 @@ pub fn receipt_gate(event: &Value, roles: &[Role]) -> Option<Value> {
     let valid = all.iter().position(|l| !l.trim().is_empty())
         .zip(all.iter().rposition(|l| !l.trim().is_empty()))
         .is_some_and(|(first, last)| {
-            all[first].trim_end_matches('\r').starts_with(&role.prefix) && last - first + 1 <= role.max_lines
+            all[first].trim_end_matches('\r').starts_with(&role.prefix) && last - first < role.max_lines
         });
     if valid { return None; }
     Some(json!({
@@ -142,6 +142,21 @@ fn matches_global(path: &Path, home: &Path) -> bool {
     let h = h_raw.trim_end_matches('/');
     if GLOBAL_PROVIDER_DIRS.iter().chain(EXTRA_GLOBAL_PROVIDER_DIRS.iter()).any(|d| inside_dir(&p, &format!("{h}/{d}"))) {
         return true;
+    }
+    #[cfg(unix)]
+    {
+        let xdg = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|d| d.is_absolute())
+            .unwrap_or_else(|| home.join(".config"));
+        let xdg_l = lower(&xdg);
+        let xdg_r = lower(&resolved(&xdg));
+        for base in [xdg_l.as_str(), xdg_r.as_str()] {
+            if ["claude", "codex", "gemini", "grok"].iter().any(|name| inside_dir(&p, &format!("{}/{name}", base.trim_end_matches('/')))) {
+                return true;
+            }
+        }
     }
     PROVIDER_CONFIG_ENVS.iter().filter_map(std::env::var_os).filter(|v| !v.is_empty()).any(|env_dir| {
         let env_path = PathBuf::from(env_dir);

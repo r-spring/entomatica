@@ -73,26 +73,52 @@ pub(crate) mod closing {
 
     #[cfg(unix)]
     mod os {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{atomic::{AtomicBool, Ordering}, Mutex};
         static HUNG: AtomicBool = AtomicBool::new(false);
+        static PREV: Mutex<Option<(libc::sigaction, libc::sigaction)>> = Mutex::new(None);
         extern "C" fn on_hangup(_: libc::c_int) { HUNG.store(true, Ordering::SeqCst); }
         pub(super) fn watch() {
             HUNG.store(false, Ordering::SeqCst);
+            // SAFETY: installs async-signal-safe handler storing to AtomicBool and saves prior actions.
             unsafe {
-                let mut was: libc::sigaction = std::mem::zeroed();
-                if libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut was) != 0 || was.sa_sigaction == libc::SIG_IGN { return; }
+                let mut prev_hup: libc::sigaction = std::mem::zeroed();
+                let mut prev_term: libc::sigaction = std::mem::zeroed();
+                let hup_ok = libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut prev_hup) == 0;
+                let term_ok = libc::sigaction(libc::SIGTERM, std::ptr::null(), &mut prev_term) == 0;
                 let mut now: libc::sigaction = std::mem::zeroed();
-                now.sa_sigaction = on_hangup as extern "C" fn(libc::c_int) as libc::sighandler_t;
+                now.sa_sigaction = on_hangup as *const () as usize;
                 now.sa_flags = libc::SA_RESTART;
                 libc::sigemptyset(&mut now.sa_mask);
-                libc::sigaction(libc::SIGHUP, &now, std::ptr::null_mut());
+                if hup_ok && prev_hup.sa_sigaction != libc::SIG_IGN {
+                    libc::sigaction(libc::SIGHUP, &now, std::ptr::null_mut());
+                }
+                if term_ok && prev_term.sa_sigaction != libc::SIG_IGN {
+                    libc::sigaction(libc::SIGTERM, &now, std::ptr::null_mut());
+                }
+                if hup_ok && term_ok {
+                    if let Ok(mut g) = PREV.lock() { *g = Some((prev_hup, prev_term)); }
+                }
             }
         }
         pub(super) fn closed() -> bool {
             if HUNG.load(Ordering::SeqCst) { return true; }
             let mut pfd = libc::pollfd { fd: 0, events: 0, revents: 0 };
-            unsafe { libc::poll(&mut pfd, 1, 0) == 1 && (pfd.revents & libc::POLLHUP) != 0 }
+            // SAFETY: polls fd 0 with zero timeout.
+            unsafe {
+                libc::poll(&mut pfd, 1, 0) == 1
+                    && (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+            }
         }
-        pub(super) fn done() {}
+        pub(super) fn done() {
+            if let Ok(mut g) = PREV.lock() {
+                if let Some((prev_hup, prev_term)) = g.take() {
+                    // SAFETY: restores previously captured sigaction structs.
+                    unsafe {
+                        libc::sigaction(libc::SIGHUP, &prev_hup, std::ptr::null_mut());
+                        libc::sigaction(libc::SIGTERM, &prev_term, std::ptr::null_mut());
+                    }
+                }
+            }
+        }
     }
 }
