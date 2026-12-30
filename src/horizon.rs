@@ -802,10 +802,17 @@ fn fold_grades(episodes: Vec<TelemetryEpisode>) -> Vec<TelemetryEpisode> {
 }
 fn read_telemetry_file_counted(path: &Path) -> (Vec<TelemetryEpisode>, u64) {
     let Ok(file) = fs::File::open(path) else { return (Vec::new(), 0) };
-    let (mut out, mut lines) = (Vec::new(), 0u64);
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
-        let t = line.trim();
-        if !t.is_empty() { lines += 1; if let Ok(ep) = serde_json::from_str::<TelemetryEpisode>(t) { out.push(ep); } }
+    let (mut reader, mut buf, mut out, mut lines) = (BufReader::new(file), Vec::new(), Vec::new(), 0u64);
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let Ok(line) = std::str::from_utf8(&buf) else { continue };
+                let t = line.trim();
+                if !t.is_empty() { lines += 1; if let Ok(ep) = serde_json::from_str::<TelemetryEpisode>(t) { out.push(ep); } }
+            }
+        }
     }
     (fold_grades(out), lines)
 }
@@ -1385,5 +1392,24 @@ mod tests {
         std::os::unix::fs::symlink(&decoy, &rotated).unwrap();
         assert!(append_telemetry_episode(&dir, &project, &ep).is_err());
         assert_eq!(fs::read(&decoy).unwrap(), b"secret\n");
+    }
+
+    #[test]
+    fn read_telemetry_file_counted_skips_invalid_utf8_lines_and_keeps_reading() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("telemetry.jsonl");
+        let ep1 = TelemetryEpisode { event_kind: EV_SETTLED.into(), task_id: 1, resolution: "finished".into(), ..Default::default() };
+        let ep2 = TelemetryEpisode { event_kind: EV_SETTLED.into(), task_id: 2, resolution: "finished".into(), ..Default::default() };
+        let mut raw = Vec::new();
+        raw.extend_from_slice(serde_json::to_string(&ep1).unwrap().as_bytes());
+        raw.extend_from_slice(b"\n\xff\xfe\n{not json\n");
+        raw.extend_from_slice(serde_json::to_string(&ep2).unwrap().as_bytes());
+        raw.push(b'\n');
+        fs::write(&path, raw).unwrap();
+
+        let (eps, lines) = read_telemetry_file_counted(&path);
+        let ids: Vec<u32> = eps.into_iter().map(|e| e.task_id).collect();
+        assert_eq!(ids, vec![1, 2]);
+        assert_eq!(lines, 3);
     }
 }
