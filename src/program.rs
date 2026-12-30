@@ -36,23 +36,32 @@ pub fn find(name: &OsStr) -> Result<PathBuf> {
     bail!("{} was not found on PATH. Install it or give its full path", given.display())
 }
 
-#[cfg(windows)]
-fn resolve_npm_cmd_shim(program: &Path, args: &[String]) -> Option<(String, Vec<String>)> {
-    let parent = program.parent()?;
-    let content = std::fs::read_to_string(program).ok()?;
-    let rel = content.lines().find_map(|line| {
+#[cfg(any(windows, test))]
+fn npm_shim_script_rel(content: &str) -> Option<String> {
+    content.lines().find_map(|line| {
         let lower = line.to_ascii_lowercase();
         if !lower.contains("%dp0%") || !lower.contains("node_modules") { return None; }
         for part in line.split('"') {
             let trimmed = part.trim();
-            let after = trimmed.strip_prefix("%dp0%\\").or_else(|| trimmed.strip_prefix("%dp0%/"))?;
-            let ext = Path::new(after).extension().and_then(OsStr::to_str)?;
+            let Some(after) = trimmed.strip_prefix("%dp0%\\").or_else(|| trimmed.strip_prefix("%dp0%/")) else {
+                continue;
+            };
+            let Some(ext) = Path::new(after).extension().and_then(OsStr::to_str) else {
+                continue;
+            };
             if matches!(ext.to_ascii_lowercase().as_str(), "js" | "cjs" | "mjs") && !after.contains("..") {
                 return Some(after.replace('\\', "/"));
             }
         }
         None
-    })?;
+    })
+}
+
+#[cfg(windows)]
+fn resolve_npm_cmd_shim(program: &Path, args: &[String]) -> Option<(String, Vec<String>)> {
+    let parent = program.parent()?;
+    let content = std::fs::read_to_string(program).ok()?;
+    let rel = npm_shim_script_rel(&content)?;
     let script = parent.join(&rel);
     if crate::util::path::is_symlink_or_reparse(&script) || !script.is_file() { return None; }
     let canon_parent = parent.canonicalize().ok()?;
@@ -535,5 +544,15 @@ mod tests {
         let start = std::time::Instant::now();
         let _ = end_patiently(&mut child, std::time::Duration::from_secs(2));
         assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn npm_shim_script_rel_extracts_quoted_entry_and_rejects_traversal() {
+        let std_npm = "@ECHO off\r\nSETLOCAL\r\nSET \"dp0=%~dp0\"\r\n\"%_prog%\"  \"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\r\n";
+        assert_eq!(npm_shim_script_rel(std_npm).as_deref(), Some("node_modules/@openai/codex/bin/codex.js"));
+        let explicit_node = "@ECHO off\r\nSET \"dp0=%~dp0\"\r\n\"C:\\Program Files\\nodejs\\node.exe\" \"%dp0%\\node_modules\\stand-in\\codex.js\" %*\r\n";
+        assert_eq!(npm_shim_script_rel(explicit_node).as_deref(), Some("node_modules/stand-in/codex.js"));
+        let traversal = "\"node\" \"%dp0%\\node_modules\\..\\evil.js\" %*\r\n";
+        assert_eq!(npm_shim_script_rel(traversal), None);
     }
 }

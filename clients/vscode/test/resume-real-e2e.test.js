@@ -831,30 +831,28 @@ test('real compiled binaries + real VS Code Client execute Resume end-to-end acr
   await expectAgySend('conv-ticket');
 
   // 5. CLI held & terminal across all 4 providers.
-  await client.handle({ type: 'resume', id: cxHeld }, webview);
-  await client.handle({ type: 'resume', id: cxTerm }, webview);
-  await client.handle({ type: 'resume', id: gkHeld }, webview);
-  await client.handle({ type: 'resume', id: gkTerm }, webview);
-  await client.handle({ type: 'resume', id: agHeld }, webview);
-  await client.handle({ type: 'resume', id: agTerm }, webview);
-  await client.handle({ type: 'resume', id: clHeld }, webview);
-  await client.handle({ type: 'resume', id: clTerm }, webview);
+  // On headless Windows there is no Python `pty.fork()` bridge for `place = 'terminal'` (so `session::run`
+  // refuses redirected stdio); Windows still exercises all 12 panel cases + all 4 `place = 'held'` real ConPTY cases.
+  const cliCases = (held, term) => (WINDOWS ? [held] : [held, term]);
+  for (const id of [...cliCases(cxHeld, cxTerm), ...cliCases(gkHeld, gkTerm), ...cliCases(agHeld, agTerm), ...cliCases(clHeld, clTerm)]) {
+    await client.handle({ type: 'resume', id }, webview);
+  }
 
   const step5Until = (what, fn) => until(what, fn).catch((e) => {
     throw new Error(`${e.message}\nshown=${JSON.stringify(shown)}\n${dumpStderr()}`);
   });
-  for (const [id, sess] of [[cxHeld, 'cx-held-sess'], [cxTerm, 'cx-term-sess']]) {
+  for (const [id, sess] of cliCases([cxHeld, 'cx-held-sess'], [cxTerm, 'cx-term-sess'])) {
     const started = await step5Until(`codex CLI #${id} launched`, () => readJsonSafe(path.join(record, `codex-start-${id}.json`)));
     assert.equal(started.args[0], 'resume', JSON.stringify(started.args));
     assert.deepEqual(started.args.slice(-3), ['--', sess, 'Resume. ']);
   }
-  for (const [id, sess] of [[gkHeld, 'gk-held-sess'], [gkTerm, 'gk-term-sess']]) {
+  for (const [id, sess] of cliCases([gkHeld, 'gk-held-sess'], [gkTerm, 'gk-term-sess'])) {
     const started = await step5Until(`grok CLI #${id} launched`, () => readJsonSafe(path.join(record, `grok-start-${id}.json`)));
     const idx = started.args.indexOf('--resume');
     assert.ok(idx >= 0 && started.args[idx + 1] === sess, JSON.stringify(started.args));
     assert.deepEqual(started.args.slice(-2), ['--', 'Resume. ']);
   }
-  for (const [id, sess] of [[agHeld, 'ag-held-sess'], [agTerm, 'ag-term-sess']]) {
+  for (const [id, sess] of cliCases([agHeld, 'ag-held-sess'], [agTerm, 'ag-term-sess'])) {
     const started = await step5Until(`agy CLI #${id} launched`, () => readJsonSafe(path.join(record, `agy-start-${id}.json`)));
     assert.ok(started.args.includes(`--conversation=${sess}`), JSON.stringify(started.args));
     assert.ok(started.args.includes('--prompt-interactive=Resume.'), JSON.stringify(started.args));
@@ -864,12 +862,14 @@ test('real compiled binaries + real VS Code Client execute Resume end-to-end acr
     readJsonSafe(path.join(record, `claude-start-${clHeld}.json`))?.args?.includes('--resume')
     && readJsonl(path.join(record, `claude-typed-${clHeld}.jsonl`)).includes('Resume.')
   ));
-  await step5Until('claude term #clTerm resumed and sent Resume.', () => (
-    readJsonSafe(path.join(record, `claude-start-${clTerm}.json`))?.args?.includes('--resume')
-    && readJsonl(path.join(record, `claude-typed-${clTerm}.jsonl`)).includes('Resume.')
-  ));
   assert.ok((termByTask.get(clHeld)?.shows || 0) >= 1, 'claude held terminal must be focused');
-  assert.ok((termByTask.get(clTerm)?.shows || 0) >= 1, 'claude terminal must be focused');
+  if (!WINDOWS) {
+    await step5Until('claude term #clTerm resumed and sent Resume.', () => (
+      readJsonSafe(path.join(record, `claude-start-${clTerm}.json`))?.args?.includes('--resume')
+      && readJsonl(path.join(record, `claude-typed-${clTerm}.jsonl`)).includes('Resume.')
+    ));
+    assert.ok((termByTask.get(clTerm)?.shows || 0) >= 1, 'claude terminal must be focused');
+  }
 
   // Verify no unexpected errors from Client.
   assert.deepEqual(shown.errors, [], `unexpected client errors: ${shown.errors.join(' | ')}`);

@@ -322,6 +322,10 @@ fn peek_line_left(db: &Board, id: u32, attempt: u32) -> Option<String> {
 }
 
 fn adopted_run(real: &OsStr, args: &[OsString], mut adopted: Adopted) -> Result<ExitCode> {
+    // Register wrapper capabilities before spawning so a fast SessionStart hook can never race
+    // ahead of `stop.listens` / `line.taker` when the board immediately sends a Resume line.
+    if let Err(e) = adopted.db.listens(&adopted.claim, "claude") { say("entomatica-claude", &format!("the board cannot be told that this conversation takes a stop. {e:#}")); }
+    if let Err(e) = adopted.db.takes_lines(&adopted.claim) { say("entomatica-claude", &format!("the board cannot be told that this conversation takes a line. {e:#}")); }
     let started = (|| -> Result<Child> {
         let (set, unset) = provider::environment(&adopted.db, &adopted.task)?;
         let (settings, model) = provider::claude_panel_settings(&adopted.db, &adopted.task)?;
@@ -343,8 +347,6 @@ fn adopted_run(real: &OsStr, args: &[OsString], mut adopted: Adopted) -> Result<
     if let Err(e) = adopted.db.running(&adopted.claim, child.id(), true) { say("entomatica-claude", &format!("could not record the process. {e:#}")); }
     crate::session::record_pid_start(&adopted.db, adopted.claim.id, adopted.claim.attempt, child.id());
     let _watching = crate::procs::watch(&adopted.db, adopted.claim.id, adopted.claim.attempt, child.id(), false);
-    if let Err(e) = adopted.db.listens(&adopted.claim, "claude") { say("entomatica-claude", &format!("the board cannot be told that this conversation takes a stop. {e:#}")); }
-    if let Err(e) = adopted.db.takes_lines(&adopted.claim) { say("entomatica-claude", &format!("the board cannot be told that this conversation takes a line. {e:#}")); }
     let Some(to) = child.stdin.take() else {
         let st = wait(child);
         let _ = adopted.db.finished(&adopted.claim, st);
