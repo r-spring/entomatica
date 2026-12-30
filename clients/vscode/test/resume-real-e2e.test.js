@@ -84,17 +84,32 @@ function argValue(flag) {
   return i >= 0 ? args[i + 1] : undefined;
 }
 
+function splitHookCommand(raw) {
+  const s = String(raw || '').trim();
+  const m = /^(?:"([^"]+)"|'([^']+)'|(\S+))(?:\s+(.*))?$/.exec(s);
+  if (!m) return null;
+  const exe = m[1] ?? m[2] ?? m[3];
+  const rest = (m[4] || '').trim();
+  const restArgs = rest ? (rest.match(/"[^"]*"|'[^']*'|\S+/g) || []).map((t) => t.replace(/^["']|["']$/g, '')) : [];
+  return { exe, args: restArgs };
+}
+
 function runClaudeHook(event) {
   const settingsFile = argValue('--settings');
   if (!settingsFile) return;
   const settings = JSON.parse(fs.readFileSync(settingsFile, 'utf8'));
   const entry = settings?.hooks?.[event.hook_event_name]?.[0]?.hooks?.[0];
   if (!entry) return;
-  const res = Array.isArray(entry.args)
-    ? cp.spawnSync(entry.command, entry.args, { input: JSON.stringify(event), encoding: 'utf8', windowsHide: true })
-    : process.platform === 'win32'
-      ? cp.spawnSync(entry.command, { shell: true, input: JSON.stringify(event), encoding: 'utf8', windowsHide: true })
-      : cp.spawnSync('/bin/sh', ['-c', entry.command], { input: JSON.stringify(event), encoding: 'utf8' });
+  let res;
+  if (Array.isArray(entry.args)) {
+    res = cp.spawnSync(entry.command, entry.args, { input: JSON.stringify(event), encoding: 'utf8', windowsHide: true });
+  } else if (process.platform === 'win32') {
+    const parsed = splitHookCommand(entry.command);
+    if (!parsed) return;
+    res = cp.spawnSync(parsed.exe, parsed.args, { input: JSON.stringify(event), encoding: 'utf8', windowsHide: true });
+  } else {
+    res = cp.spawnSync('/bin/sh', ['-c', entry.command], { input: JSON.stringify(event), encoding: 'utf8' });
+  }
   if (res.status !== 0) process.stderr.write(res.stderr || '');
 }
 
@@ -311,17 +326,26 @@ test('real compiled binaries + real VS Code Client execute Resume end-to-end acr
   fs.writeFileSync(path.join(home, 'grok-program'), standIns.grok + '\n', 'utf8');
 
   const prevEnv = { ...process.env };
-  const cleanEnv = {
-    ...process.env,
-    PATH: standInDir + path.delimiter + path.dirname(bins.cli) + path.delimiter + path.dirname(process.execPath) + path.delimiter + (process.env.PATH || ''),
-    HOME: user,
-    USERPROFILE: user,
-    ENTOMATICA_HOME: home,
-    ENTOMATICA_AGY_HOME: agyEmpty,
-    ENTOMATICA_HORIZON_DIR: path.join(scratch, 'horizon'),
-    E2E_RECORD: record,
-  };
-  for (const k of ['ENTOMATICA_TASK', 'ENTOMATICA_ATTEMPT', 'ENTOMATICA_PROJECT', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'GROK_HOME']) delete cleanEnv[k];
+  const ENV_MANAGED = new Set([
+    'PATH', 'HOME', 'USERPROFILE', 'ENTOMATICA_HOME', 'ENTOMATICA_AGY_HOME',
+    'ENTOMATICA_HORIZON_DIR', 'E2E_RECORD', 'ENTOMATICA_TASK', 'ENTOMATICA_ATTEMPT',
+    'ENTOMATICA_PROJECT', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'GROK_HOME',
+  ]);
+  const basePath = process.env.PATH || process.env.Path || '';
+  const cleanEnv = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (!ENV_MANAGED.has(k.toUpperCase()) && v !== undefined) cleanEnv[k] = v;
+  }
+  cleanEnv.PATH = standInDir + path.delimiter + path.dirname(bins.cli) + path.delimiter + path.dirname(process.execPath) + path.delimiter + basePath;
+  cleanEnv.HOME = user;
+  cleanEnv.USERPROFILE = user;
+  cleanEnv.ENTOMATICA_HOME = home;
+  cleanEnv.ENTOMATICA_AGY_HOME = agyEmpty;
+  cleanEnv.ENTOMATICA_HORIZON_DIR = path.join(scratch, 'horizon');
+  cleanEnv.E2E_RECORD = record;
+  for (const k of Object.keys(process.env)) {
+    if (ENV_MANAGED.has(k.toUpperCase())) delete process.env[k];
+  }
   Object.assign(process.env, cleanEnv);
 
   const spawnedProcs = [];
@@ -602,8 +626,11 @@ test('real compiled binaries + real VS Code Client execute Resume end-to-end acr
         };
         const termEnv = { ...cleanEnv };
         for (const [k, v] of Object.entries(options.env || {})) {
-          if (v === null || v === undefined) delete termEnv[k];
-          else termEnv[k] = String(v);
+          const up = k.toUpperCase();
+          for (const existing of Object.keys(termEnv)) {
+            if (existing.toUpperCase() === up) delete termEnv[existing];
+          }
+          if (v !== null && v !== undefined) termEnv[k] = String(v);
         }
         const ptyBridge = (!WINDOWS && options.shellArgs.includes('start'))
           ? [
@@ -813,28 +840,31 @@ test('real compiled binaries + real VS Code Client execute Resume end-to-end acr
   await client.handle({ type: 'resume', id: clHeld }, webview);
   await client.handle({ type: 'resume', id: clTerm }, webview);
 
+  const step5Until = (what, fn) => until(what, fn).catch((e) => {
+    throw new Error(`${e.message}\nshown=${JSON.stringify(shown)}\n${dumpStderr()}`);
+  });
   for (const [id, sess] of [[cxHeld, 'cx-held-sess'], [cxTerm, 'cx-term-sess']]) {
-    const started = await until(`codex CLI #${id} launched`, () => readJsonSafe(path.join(record, `codex-start-${id}.json`)));
+    const started = await step5Until(`codex CLI #${id} launched`, () => readJsonSafe(path.join(record, `codex-start-${id}.json`)));
     assert.equal(started.args[0], 'resume', JSON.stringify(started.args));
     assert.deepEqual(started.args.slice(-3), ['--', sess, 'Resume. ']);
   }
   for (const [id, sess] of [[gkHeld, 'gk-held-sess'], [gkTerm, 'gk-term-sess']]) {
-    const started = await until(`grok CLI #${id} launched`, () => readJsonSafe(path.join(record, `grok-start-${id}.json`)));
+    const started = await step5Until(`grok CLI #${id} launched`, () => readJsonSafe(path.join(record, `grok-start-${id}.json`)));
     const idx = started.args.indexOf('--resume');
     assert.ok(idx >= 0 && started.args[idx + 1] === sess, JSON.stringify(started.args));
     assert.deepEqual(started.args.slice(-2), ['--', 'Resume. ']);
   }
   for (const [id, sess] of [[agHeld, 'ag-held-sess'], [agTerm, 'ag-term-sess']]) {
-    const started = await until(`agy CLI #${id} launched`, () => readJsonSafe(path.join(record, `agy-start-${id}.json`)));
+    const started = await step5Until(`agy CLI #${id} launched`, () => readJsonSafe(path.join(record, `agy-start-${id}.json`)));
     assert.ok(started.args.includes(`--conversation=${sess}`), JSON.stringify(started.args));
     assert.ok(started.args.includes('--prompt-interactive=Resume.'), JSON.stringify(started.args));
     assert.ok(!started.args.some((a) => a.includes('/goal') || a.includes('/swarm')), JSON.stringify(started.args));
   }
-  await until('claude held #clHeld resumed and typed Resume.', () => (
+  await step5Until('claude held #clHeld resumed and typed Resume.', () => (
     readJsonSafe(path.join(record, `claude-start-${clHeld}.json`))?.args?.includes('--resume')
     && readJsonl(path.join(record, `claude-typed-${clHeld}.jsonl`)).includes('Resume.')
   ));
-  await until('claude term #clTerm resumed and sent Resume.', () => (
+  await step5Until('claude term #clTerm resumed and sent Resume.', () => (
     readJsonSafe(path.join(record, `claude-start-${clTerm}.json`))?.args?.includes('--resume')
     && readJsonl(path.join(record, `claude-typed-${clTerm}.jsonl`)).includes('Resume.')
   ));

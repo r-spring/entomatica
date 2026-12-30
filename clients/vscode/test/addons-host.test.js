@@ -385,10 +385,16 @@ test('Phase 2 panel hosting: underscore panel IDs, deduplication, floating fallb
   // 5. Native export_file / import_file panel dialogs reply back to webview.
   p1.triggerMessage({ type: 'addonEvent', event: 'export_file', payload: { requestId: 'ex1', filename: 'demo.spatial-replay.json', content: '{"v":1}' } });
   p1.triggerMessage({ type: 'addonEvent', event: 'import_file', payload: { requestId: 'im1' } });
-  await new Promise((r) => setTimeout(r, 30));
-  assert.equal(fs.readFileSync(exportedPath, 'utf8'), '{"v":1}');
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    const hasExport = p1.sent.some((m) => m.type === 'addonPanelMessage' && m.message?.type === 'export-file-result');
+    const hasImport = p1.sent.some((m) => m.type === 'addonPanelMessage' && m.message?.type === 'import-file-result');
+    if (hasExport && hasImport) break;
+    await new Promise((r) => setTimeout(r, 15));
+  }
   assert.ok(p1.sent.some((m) => m.type === 'addonPanelMessage' && m.message.type === 'export-file-result' && m.message.ok === true));
   assert.ok(p1.sent.some((m) => m.type === 'addonPanelMessage' && m.message.type === 'import-file-result' && m.message.ok === true && m.message.content === '{"v":1,"records":[]}'));
+  assert.equal(fs.readFileSync(exportedPath, 'utf8'), '{"v":1}');
 
   // 6. Disposing panel cleans map and emits panel_closed.
   p1.dispose();
