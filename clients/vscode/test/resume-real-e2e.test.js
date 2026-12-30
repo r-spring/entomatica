@@ -390,7 +390,13 @@ test('real compiled binaries + real VS Code Client execute Resume end-to-end acr
   let client;
   let context;
   let db;
+  const heldIds = [];
   t.after(async () => {
+    for (const id of heldIds) {
+      try {
+        cp.spawnSync(bins.cli, ['--project', project, 'stop', String(id)], { env: cleanEnv, windowsHide: true, timeout: 5000 });
+      } catch { /* best-effort holder stop */ }
+    }
     for (const item of context?.subscriptions || []) item.dispose();
     for (const child of spawnedProcs) killProc(child);
     await new Promise((resolve) => setTimeout(resolve, 150));
@@ -399,7 +405,9 @@ test('real compiled binaries + real VS Code Client execute Resume end-to-end acr
     try { db?.close(); } catch { /* ignore */ }
     for (const k of Object.keys(process.env)) if (!(k in prevEnv)) delete process.env[k];
     Object.assign(process.env, prevEnv);
-    fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    try {
+      fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    } catch { /* Windows temp cleanup */ }
   });
 
   const cliRun = (...args) => {
@@ -451,6 +459,7 @@ test('real compiled binaries + real VS Code Client execute Resume end-to-end acr
   const agTerm = addTask(['--provider', 'antigravity', '--place', 'terminal', '--goal', '--swarm', '--prompt', 'Init', 'Agy term']);
   const clHeld = addTask(['--provider', 'claude', '--place', 'held', '--prompt', 'Init', 'Claude held']);
   const clTerm = addTask(['--provider', 'claude', '--place', 'terminal', '--prompt', 'Init', 'Claude term']);
+  heldIds.push(cxHeld, gkHeld, agHeld, clHeld);
 
   setTask(clRev, 'review', 1, 'cl-sess-rev');
   setTask(clDone, 'done', 1, 'cl-sess-done');
