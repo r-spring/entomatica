@@ -24,6 +24,7 @@ const { CardTerminalHost, readSettings: cardTerminalSettings } = require('./card
 const { createReviewEditor, COMMANDS: REVIEW_COMMANDS } = require('./review-editor.js');
 const { NotificationRingBuffer } = require('./media/board/notifications.js');
 const grokPanel = require('./grok-panel.js');
+const { AddonBusClient } = require('./addons-bus.js');
 const { atLeast, isChildDone, isObj, parseJson, reason, relaySetting, setTimer, terminalClearEnv } = require('./host-util.js');
 const {
   ATTACH_MAX_BYTES, BASE_SCHEME, CODEX_KEY, CODEX_SEC, DEFER_WHEN_HIDDEN, HORIZON_SETTING,
@@ -59,7 +60,7 @@ class Client {
       asked: undefined, panel: undefined, ending: new AbortController(), fileRuns: new Set(),
       dictation: undefined, dictationItem: undefined, dictatingShown: false, speechRecorder: undefined,
       agyHost: undefined, agyPanel: undefined, owners: new Map(), panelStarting: new Set(), agyTabs: new Map(), claudeTabs: new WeakMap(),
-      swarms: new Map(), foldedWorkers: new Set(),
+      swarms: new Map(), foldedWorkers: new Set(), codexGoals: new Map(),
       reconcilingPanels: false, agyReconcileWoke: false, syncingTabs: false, lastAgySyncAt: 0, lastDiscoverCliAt: 0,
       panelAttachUnsupported: false, reloadResumeChecked: false, reloadResumeQueue: null, reloadClaudeTimers: new Map(), reloadResumeStartedAt: Date.now(),
       finishLogs: new Map(), finishingIds: new Set(), gradeSkipped: new Set(), finishing: new Map(), finishQueue: Promise.resolve(), goingOn: new Set(),
@@ -69,8 +70,9 @@ class Client {
       contextShown: new Map(), postThrottle: new Map(), legacyChecking: false, historyCache: new Map(), speechKeepCache: undefined,
       folder: context.extension?.extensionUri?.fsPath || context.extensionUri?.fsPath || '',
       extensionId: context.extension?.id || 'r-spring.entomatica', newerSidebar: '', swapped: false,
-      addonPanels: new Map(), addonSlots: [], addonEventLog: [],
+      addonPanels: new Map(), addonSlots: [], addonEventLog: [], addonPlanProposals: [],
     });
+    this.addonBus = new AddonBusClient({ client: this, vscode, cliPath });
     this.running = String(context.extension?.packageJSON?.version || '') || versionIn(this.folder);
     this.bell = new NotificationRingBuffer({ onChange: () => this.post({ type: 'notifications', items: this.bell.list(), unread: this.bell.unreadCount() }) });
     this.cardTerminals = new CardTerminalHost({
@@ -92,8 +94,10 @@ class Client {
       vscode.window.onDidCloseTerminal((c) => this.onTerminalClosed(c)),
       vscode.workspace.onDidChangeWorkspaceFolders(() => { for (const v of this.views) v.title = this.boardName(); this.refresh(); }),
       vscode.workspace.onDidChangeConfiguration((e) => this.onConfigChanged(e)),
+      ...(vscode.window.onDidChangeActiveColorTheme ? [vscode.window.onDidChangeActiveColorTheme(() => { if (!this.gone) this.pushAddonThemeVars(); })] : []),
       ...(vscode.window.tabGroups?.onDidChangeTabs ? [vscode.window.tabGroups.onDidChangeTabs(() => { if (!this.gone) this.syncActiveTabs(); })] : []),
     );
+    this.addonBus.connectIfEnabled().catch(() => {});
   }
   get speechSetup() {
     if (!this._speechSetup) {
@@ -127,6 +131,7 @@ class Client {
       this.closeOwner(o);
     }
     if (this.owners) this.owners.clear();
+    if (this.codexGoals) this.codexGoals.clear();
     if (!detaching) {
       for (const tab of [...(this.agyTabs || new Map()).values()]) { try { tab.dispose(); } catch { /* closed */ } }
     }
@@ -154,6 +159,7 @@ class Client {
     if (this._speechSetup) this._speechSetup.dispose();
     if (this.themes) this.themes.dispose();
     if (this.panel) { const p = this.panel; this.panel = undefined; try { p.dispose(); } catch { /* closed */ } }
+    if (this.addonBus) { try { this.addonBus.dispose(); } catch { /* closed */ } }
     for (const p of [...(this.addonPanels || new Map()).values()]) { try { p.dispose?.(); } catch { /* closed */ } }
     if (this.addonPanels) this.addonPanels.clear();
     if (this.dictationItem) { this.dictationItem.dispose(); this.dictationItem = undefined; }
@@ -280,10 +286,11 @@ class Client {
     }
     return ch;
   }
-  openCliTerminal({ name, args, icon = 'layers', location, showPreserve }) {
+  openCliTerminal({ name, args, icon = 'layers', location, showPreserve, env }) {
     const root = this.root(), cli = cliPath();
     if (!root || !cli) return undefined;
-    const t = vscode.window.createTerminal({ name, shellPath: cli, shellArgs: ['--project', root, ...args], cwd: root, env: terminalClearEnv(), iconPath: new vscode.ThemeIcon(icon), isTransient: true, ...(location !== undefined ? { location } : {}) });
+    const mergedEnv = env && typeof env === 'object' ? { ...env, ...terminalClearEnv() } : terminalClearEnv();
+    const t = vscode.window.createTerminal({ name, shellPath: cli, shellArgs: ['--project', root, ...args], cwd: root, env: mergedEnv, iconPath: new vscode.ThemeIcon(icon), isTransient: true, ...(location !== undefined ? { location } : {}) });
     if (showPreserve !== undefined) t.show(showPreserve); else t.show();
     return t;
   }
@@ -420,6 +427,45 @@ class Client {
     }
     return sent;
   }
+  pushAddonThemeVars() {
+    if (!(this.addonPanels instanceof Map) || !this.addonPanels.size) return 0;
+    return require('./addons').pushThemeVarsToPanels(this, this.addonThemeVars());
+  }
+  async openAddonPanelCommand() {
+    if (!this.awake()) return undefined;
+    if (this.trusted !== true) return this.warn('Trust this board before opening an add-on panel.');
+    const { data } = await this.cliJson(['addons', 'list'], { quiet: true, timeout: 15000 });
+    const rawList = Array.isArray(data) ? data : (Array.isArray(data?.addons) ? data.addons : []);
+    const choices = [];
+    for (const a of rawList) {
+      if (!isObj(a) || a.enabled !== true || typeof a.id !== 'string') continue;
+      const panels = Array.isArray(a.panels) ? a.panels : (Array.isArray(a.ui?.panels) ? a.ui.panels : []);
+      for (const p of panels) {
+        if (!isObj(p) || typeof p.id !== 'string') continue;
+        const live = this.addonBus?.getLiveStatus?.(a.id);
+        choices.push({
+          label: String(p.title || a.name || a.id),
+          description: a.name && a.name !== p.title ? `${a.name} (${a.id})` : a.id,
+          detail: live?.state || a.state || 'enabled',
+          addonId: a.id,
+          panelId: p.id,
+        });
+      }
+    }
+    if (!choices.length) {
+      const pick = await vscode.window.showInformationMessage(
+        'No enabled add-ons with panels are installed.',
+        'Open Settings',
+      );
+      if (pick === 'Open Settings') return this.showSettings();
+      return undefined;
+    }
+    const chosen = choices.length === 1
+      ? choices[0]
+      : await vscode.window.showQuickPick(choices, { title: 'Open Add-on Panel', placeHolder: 'Choose an add-on panel to open' });
+    if (!chosen) return undefined;
+    return require('./addons').manage(this, vscode, cliPath, { action: 'open-panel', id: chosen.addonId, panelId: chosen.panelId });
+  }
   handleAddonEvent(source, ev) {
     try {
       if (!isObj(ev) || typeof ev.id !== 'string' || typeof ev.event !== 'string') return undefined;
@@ -446,8 +492,21 @@ class Client {
       }
       if (ev.event === 'refresh') return this.refresh();
       const taskId = positive(Number(record.payload.task_id ?? record.payload.taskId));
-      if (ev.event === 'verdict' && taskId && (record.payload.verdict === 'pass' || record.payload.verdict === 'miss')) {
-        return this.gradeTask(taskId, { verdict: record.payload.verdict });
+      const rawVerdict = record.payload.verdict;
+      if (ev.event === 'verdict' && taskId && ['pass', 'miss', 'partial', 'rejected', 'withdrawn'].includes(rawVerdict)) {
+        if (rawVerdict === 'pass' || rawVerdict === 'miss' || rawVerdict === 'rejected') {
+          this.gradeTask(taskId, { verdict: rawVerdict === 'pass' ? 'pass' : 'miss' });
+        }
+      }
+      if (this.addonBus && ev.event !== 'export_file' && ev.event !== 'import_file') {
+        this.addonBus.sendHostEvent({
+          addonId: ev.id,
+          source,
+          panelId: record.panelId,
+          slotId: record.slotId,
+          event: ev.event,
+          payload: record.payload,
+        }).catch(() => {});
       }
       this.panelLog('addons', 'Entomatica: Add-ons', `[${source}] ${ev.id}: ${ev.event}`);
     } catch { /* never throw from add-on event handling */ }
@@ -476,6 +535,7 @@ class Client {
     }
     if (typeof this.bell.keep === 'function') this.bell.keep(this.part('bell.keep'));
     this.showStatus();
+    this.pushAddonThemeVars();
   }
   notify(events) {
     if (!events.length) return;
@@ -680,7 +740,11 @@ const MESSAGE_HANDLERS = {
   grokConnect() { return this.toggleGrokPanel(true); },
   grokDisconnect() { return this.toggleGrokPanel(false); },
   pauseGoal(m) { return forwardGoal(this, m, 'pause'); },
-  resumeGoal(m) { return forwardGoal(this, m, 'resume'); },
+  resumeGoal(m) {
+    const id = positive(Number(m?.id));
+    if (!id) return undefined;
+    return this.resumeCodexGoal(id, { objective: typeof m?.objective === 'string' ? m.objective.slice(0, LIM.goalObj) : undefined });
+  },
   async cardTerminalPaste(m, w, id) {
     if (!id || !w || typeof w.postMessage !== 'function') return undefined;
     const gen = Number.isSafeInteger(m.gen) && m.gen >= 0 ? m.gen : undefined;
@@ -748,7 +812,7 @@ function activate(context) {
   const commands = [
     ...direct.map((n) => [n, () => client[n]()]),
     ['connectGrokPanel', () => client.toggleGrokPanel(true)], ['disconnectGrokPanel', () => client.toggleGrokPanel(false)],
-    ...[['startNext', 'start'], ['openBoard', 'openPanel'], ['openDesk', 'openDesk'], ['search', 'searchTasks'], ['openSettings', 'showSettings'], ['themeEditor', 'openThemeEditor']].map(([c, m]) => [c, () => client[m]()]),
+    ...[['startNext', 'start'], ['openBoard', 'openPanel'], ['openAddonPanel', 'openAddonPanelCommand'], ['openDesk', 'openDesk'], ['search', 'searchTasks'], ['openSettings', 'showSettings'], ['themeEditor', 'openThemeEditor']].map(([c, m]) => [c, () => client[m]()]),
     ...[['context.obsidian', 'obsidianContext'], ['context.obsidianScan', 'obsidianScan'], ['context.asana', 'asanaContext'], ['context.asanaRefresh', 'asanaRefresh'], ['issues.list', 'issuesList'], ['vault.upload', 'vaultUpload']].map(([c, k]) => [c, () => client.runIntegration(k)]),
     ...[['appearance', 'appearance'], ['manageProfileTemplates', 'profiles'], ['openPrs', 'prs']].map(([c, p]) => [c, () => client.pageDo(p)]),
     ['runPlan', () => client.pickPlan()],

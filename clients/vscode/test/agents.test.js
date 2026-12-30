@@ -237,3 +237,18 @@ test('swarm roster prioritizes attention and working workers, hides monitor/narr
   assert.deepEqual(sortSwarmPosts(detail.posts).map((p) => p.seq), [3, 2, 1]);
   assert.equal(sortSwarmPosts(detail.posts)[1].channel, 'ops');
 });
+
+test('summary-card agent strips do not cap height while open-card trees keep max-height', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const agentsCss = fs.readFileSync(path.join(__dirname, '..', 'media', 'board', 'agents.css'), 'utf8');
+  const lanesCss = fs.readFileSync(path.join(__dirname, '..', 'media', 'board', 'looks', 'lanes.css'), 'utf8');
+  const stripBlock = agentsCss.match(/\.ag-strip\s*\{[^}]*\}/)?.[0] || '';
+  assert.ok(stripBlock, 'expected .ag-strip rule in agents.css');
+  assert.doesNotMatch(stripBlock, /max-height\s*:/);
+  assert.doesNotMatch(agentsCss, /\.ag-strip\s*>\s*\.ag-rows\s*\{[^}]*max-height\s*:/);
+  assert.match(agentsCss, /\.ag-strip:not\(\.ag-whole\)\s*>\s*\.ag-rows\s*>\s*\.ag-row\s*\{[^}]*content-visibility:\s*visible/);
+  assert.match(agentsCss, /\.ag-tree\s*\{[^}]*max-height:\s*46vh/);
+  assert.match(agentsCss, /\.ag-whole\s*>\s*\.ag-rows\s*\{[^}]*max-height:\s*46vh/);
+  assert.doesNotMatch(lanesCss, /\.ag-strip\s*>\s*\.ag-rows\s*\{[^}]*max-height\s*:/);
+});

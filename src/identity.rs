@@ -118,6 +118,18 @@ fn last_auth_email_in_chunk(text: &str) -> Option<String> {
     found
 }
 
+pub fn parse_agy_status_email(printed: &str) -> Option<String> {
+    const NEEDLE: &[u8] = b"signed in as ";
+    for line in printed.lines() {
+        let bytes = line.as_bytes();
+        let Some(pos) = bytes.windows(NEEDLE.len()).position(|w| w.eq_ignore_ascii_case(NEEDLE)) else { continue };
+        let Some(token) = line[pos + NEEDLE.len()..].split_whitespace().next() else { continue };
+        let cleaned = token.trim_start_matches(['(', '[', '{', '\'', '"', '<']).trim_end_matches(['.', ',', ';', ':', ')', ']', '}', '\'', '"', '>']);
+        if let Some(email) = normalize_email(cleaned) { return Some(email); }
+    }
+    None
+}
+
 fn normalize_email(raw: &str) -> Option<String> {
     let s = raw.trim().to_ascii_lowercase();
     if s.is_empty() || s.len() > 254 || s.chars().any(char::is_control) { return None; }
@@ -125,4 +137,18 @@ fn normalize_email(raw: &str) -> Option<String> {
     let ok = !local.is_empty() && !domain.is_empty() && !domain.contains('@')
         && domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.');
     ok.then_some(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_agy_status_email_handles_status_variants() {
+        assert_eq!(parse_agy_status_email("Signed in as Alice@Example.com (Google OAuth).\n").as_deref(), Some("alice@example.com"));
+        assert_eq!(parse_agy_status_email("Not signed in.\n"), None);
+        assert_eq!(parse_agy_status_email("→ Status: signed in as bob@example.org.\n").as_deref(), Some("bob@example.org"));
+        assert_eq!(parse_agy_status_email("Signed in as not-an-email (OAuth).\n"), None);
+        assert_eq!(parse_agy_status_email(""), None);
+    }
 }

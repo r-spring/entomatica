@@ -7,7 +7,7 @@
 const { isObj, parseJson, reason, setTimer } = require('../host-util.js');
 const {
   CONTEXTS, LIM, MAX_MOVED, MAX_RUN_READS, MS, PROVIDERS, RE, VER,
-  exec, modelsOf, positive, promptOf, short, signInOf, sinkVisible, syncCoveredBy, word,
+  exec, isRemoteSignIn, modelsOf, positive, promptOf, short, signInOf, sinkVisible, syncCoveredBy, word,
 } = require('./helpers.js');
 
 function createUsageAccountsMethods(rt) {
@@ -135,7 +135,13 @@ function createUsageAccountsMethods(rt) {
     },
 
     signInTerminal(provider, account, out) {
-      const t = this.openCliTerminal({ name: `${out ? 'Sign out' : 'Sign in'}: ${PROVIDERS[provider]}${account ? ' ' + account : ''}`, args: ['account', out ? 'logout' : 'login', '--provider', provider, ...(account ? ['--account', account] : []), '--pause'], icon: 'account' });
+      const remote = !out && isRemoteSignIn(vscode.env?.remoteName);
+      const t = this.openCliTerminal({
+        name: `${out ? 'Sign out' : 'Sign in'}: ${PROVIDERS[provider]}${account ? ' ' + account : ''}`,
+        args: ['account', out ? 'logout' : 'login', '--provider', provider, ...(account ? ['--account', account] : []), '--pause'],
+        icon: 'account',
+        env: remote ? { ENTOMATICA_REMOTE_LOGIN: '1' } : undefined,
+      });
       if (t) this.signIns.set(t, { provider, account });
     },
 

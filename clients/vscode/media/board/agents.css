@@ -20,9 +20,10 @@
   :is(.ag-t, .ag-doing, .ag-facts, .ag-arg) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
   .ag-group .ag-t { font-weight: 600; } :is(.ag-doing, .ag-facts, .ag-took, .ag-word) { color: var(--muted); font-size: 11px; }
   .ag-facts { flex: 0 1 auto; max-width: 45%; } :is(.ag-took, .ag-word) { flex: none; font-variant-numeric: tabular-nums; }
-  .ag-strip { min-width: 0; display: flex; flex-direction: column; > .ag-rows { max-height: 300px; overflow-y: auto; } .ag-facts { max-width: 34%; }
+  .ag-strip { min-width: 0; display: flex; flex-direction: column; .ag-facts { max-width: 34%; }
     > .ag-head { align-self: flex-start; display: inline-flex; align-items: center; gap: 5px; max-width: 100%; min-height: 22px; padding: 1px 6px 1px 2px; border: 0; border-radius: 3px;
       background: none; color: var(--muted); font-size: 12px; &:hover { background: var(--sec); color: var(--fg); } .ic { width: 12px; height: 12px; flex: none; } } }
+  .ag-strip:not(.ag-whole) > .ag-rows > .ag-row { content-visibility: visible; }
   .ag-strip[hidden], .ag-rows[hidden], .ag-all[hidden] { display: none; }
   .ag-all { align-self: flex-start; margin-left: 18px; font-size: 11px; } .ag-whole > .ag-rows { max-height: 46vh; }
   .ag-crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 3px; min-width: 0; color: var(--muted); > .ic { width: 12px; height: 12px; flex: none; } }

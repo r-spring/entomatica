@@ -495,16 +495,21 @@ function createProvidersMethods(rt) {
         }
         // Until its first prompt is in, a rest or an ending the list still shows is not this turn's.
         owner.conversation = conv; owner.sending += 1; this.saveReloadState(); this.setState();
+        if (!createdNew && conv && (opts.unarchive || (await panel.conversations(true).catch(() => undefined))?.get(conv)?.archived === true)) {
+          await panel.unarchive(conv).catch(() => undefined);
+        }
         const unsent = async (why) => { owner.closing = true; await dropNew(true); return end('failed', why); };
-        try { await this.openAgyTab(conv, { folder: owner.folder, automatic }); } catch (e) { return createdNew ? unsent(`Its tab did not open: ${reason(e)}`) : end('failed', `Its tab did not open: ${reason(e)}`); }
+        let tab;
+        try { tab = await this.openAgyTab(conv, { folder: owner.folder, automatic }); } catch (e) { return createdNew ? unsent(`Its tab did not open: ${reason(e)}`) : end('failed', `Its tab did not open: ${reason(e)}`); }
         const prompt = typeof r.prompt === 'string' ? r.prompt : '';
+        if (!automatic && !prompt) this.focusAgyTab(tab);
         if (prompt && !owner.closing && !owner.gone) {
           try { await panel.send(conv, prompt, { model: owner.model || undefined, effort: owner.effort || undefined, orchestrator: owner.orchestrator }); }
           catch (e) { return unsent(`Its first prompt was not sent: ${reason(e)}`); }
           owner.settle = Date.now() + MS.settle; owner.running = true; this.tellState(owner, 'running');
         }
         owner.sending -= 1;
-        this.followSoon(MS.followBusy);
+        this.followSoon(!prompt ? 0 : MS.followBusy);
       });
     },
 
@@ -561,7 +566,7 @@ function createProvidersMethods(rt) {
       }
     },
 
-    async attachAntigravityOwner(task, conv, { openTab = false, initialState = '', convs, diskActive, extraLinks, killedIds } = {}) {
+    async attachAntigravityOwner(task, conv, { openTab = false, initialState = '', automatic = true, convs, diskActive, extraLinks, killedIds } = {}) {
       const id = task?.id, root = this.root(), cli = cliPath();
       if (this.gone || !this.trusted || !this.on() || !positive(id) || !conv || !root || !cli) return false;
       if (!this.has('panelAttach') || this.panelAttachUnsupported) return false;
@@ -571,7 +576,7 @@ function createProvidersMethods(rt) {
       try {
         const owner = this.spawnOwner(id, root, cli, 'antigravity', true);
         if (owner.error) return false;
-        owner.automatic = true; owner.quiet = true;
+        owner.automatic = automatic; owner.quiet = true;
         this.owners.set(id, owner);
         const first = await owner.first;
         if (!first || !isObj(first.ready)) {
@@ -598,8 +603,9 @@ function createProvidersMethods(rt) {
           return false;
         }
         owner.conversation = conv;
-        if (openTab && !this.agyTabs.has(conv) && this.context.globalState.get('antigravityPanelAgreed') === true && vscode.extensions.getExtension(agy.EXTENSION)) {
-          await this.openAgyTab(conv, { folder: owner.folder, automatic: true }).catch(() => undefined);
+        if (openTab && (!this.agyTabs.has(conv) || !automatic) && this.context.globalState.get('antigravityPanelAgreed') === true && vscode.extensions.getExtension(agy.EXTENSION)) {
+          const tab = await this.openAgyTab(conv, { folder: owner.folder, automatic }).catch(() => undefined);
+          if (!automatic && tab) await this.focusAgyTab(tab);
         }
         let nextState = initialState;
         if (nextState === 'idle') {
@@ -619,7 +625,7 @@ function createProvidersMethods(rt) {
       }
     },
 
-    async attachRelayPanel(kind, task) {
+    async attachRelayPanel(kind, task, opts = {}) {
       const id = task?.id, root = this.root(), cli = cliPath();
       if (this.gone || !this.trusted || !this.on() || !positive(id) || !root || !cli) return false;
       if (!this.has(kind) || !this.has('panelAttach') || this.panelAttachUnsupported) return false;
@@ -631,7 +637,7 @@ function createProvidersMethods(rt) {
       try {
         const owner = this.spawnOwner(id, root, cli, kind, true);
         if (owner.error) return false;
-        owner.automatic = true; owner.quiet = true;
+        owner.automatic = opts.automatic !== false; owner.quiet = true;
         this.owners.set(id, owner);
         const first = await owner.first;
         if (!first || !isObj(first.ready)) {
@@ -956,19 +962,27 @@ function createProvidersMethods(rt) {
       return { name, text };
     },
 
+    async focusAgyTab(tab) {
+      try { if (tab && await this.until(() => tab.active, 1000)) { await new Promise((r) => setTimeout(r, 100)); if (tab.active) await tab.webview.postMessage({ type: 'agyFocus' }); } } catch { /* closed */ }
+    },
+
     async showInAntigravity(task) {
       const id = task.id, owner = this.owners.get(id), conv = owner?.conversation || task.session;
       if (!conv) return void this.info(`#${id} ${short(task.title)} has no conversation in Antigravity\u2019s panel yet.`);
       if (!this.agyTabs.has(conv)) { if (!vscode.extensions.getExtension(agy.EXTENSION)) return void this.err(agy.NOT_INSTALLED); if (!(await this.agreePanel('antigravity'))) return; }
       let tab;
       try { tab = await this.openAgyTab(conv, { folder: owner ? owner.folder : '' }); } catch (e) { return void this.err(`the conversation of #${id} did not open. ${reason(e)}`); }
-      try { if (await this.until(() => tab.active, 1000)) { await new Promise((r) => setTimeout(r, 100)); if (tab.active) await tab.webview.postMessage({ type: 'agyFocus' }); } } catch { /* closed */ }
+      await this.focusAgyTab(tab);
     },
 
     async sendInAntigravity(task, m) {
       const v = this.validatePanelSend('Antigravity', task, m, 'Press keys in its tab.');
       if (!v) return false;
-      const owner = this.owners.get(task.id);
+      let owner = this.owners.get(task.id);
+      if ((!owner || !owner.conversation || owner.closing || owner.gone) && task.state === 'running' && task.session && vscode.extensions.getExtension(agy.EXTENSION) && this.has('panelAttach') && !this.panelAttachUnsupported) {
+        await this.attachAntigravityOwner(task, task.session, { openTab: true, initialState: 'idle', automatic: false });
+        owner = this.owners.get(task.id);
+      }
       if (!owner || !owner.conversation || owner.closing || owner.gone) { this.warn(`${v.name} is not open in Antigravity\u2019s panel in this window. A line from its card goes only through the window that opened it: type it in its tab there.`); return false; }
       owner.sending += 1;
       try { await this.antigravity().send(owner.conversation, v.text, { model: owner.model || undefined, effort: owner.effort || undefined, orchestrator: owner.orchestrator }); owner.settle = Date.now() + MS.settle; }
@@ -1298,12 +1312,20 @@ function createProvidersMethods(rt) {
           owner.session = session; this.setState();
           Promise.resolve(vscode.commands.executeCommand('grok.open')).then(() => (m.open.resume === true ? vscode.commands.executeCommand('grok.newSession') : undefined)).catch((e) => this.err(`Grok\u2019s panel did not open the conversation of #${owner.id} (${reason(e)}). Open the Grok panel manually to view it.`));
         }
+      } else if (m.seen === true) {
+        owner.seen = true;
+        this.wakeWaiters();
       } else if (isObj(m.sent)) this.codexLog(`${spec.logPrefix}#${owner.id}: a line was sent${kind === 'codex' ? (typeof m.sent.turn === 'string' ? ', turn ' + m.sent.turn : '') : (typeof m.sent.id === 'string' ? ', id ' + m.sent.id : '')}`);
       else if (typeof m.error === 'string') {
         this.codexLog(`${spec.logPrefix}#${owner.id}: ${m.error}`);
         if (m.about === 'goal_set') this.warn(`the goal of #${owner.id} ${short(owner.title || '')} was not changed. ${m.error}`);
-      } else if (kind === 'codex' && (m.goal === null || isObj(m.goal))) this.post({ type: 'codexGoal', id: owner.id, goal: m.goal });
-      else if (isObj(m.ended)) {
+      } else if (kind === 'codex' && (m.goal === null || isObj(m.goal))) {
+        owner.goal = m.goal;
+        if (m.goal === null) this.codexGoals?.delete(owner.id);
+        else this.codexGoals?.set(owner.id, m.goal);
+        this.wakeWaiters();
+        this.post({ type: 'codexGoal', id: owner.id, goal: m.goal });
+      } else if (isObj(m.ended)) {
         owner.closing = true; owner.ended = m.ended;
         const st = m.ended.state === 'failed' ? 'failed' : 'review', why = typeof m.ended.why === 'string' ? m.ended.why.trim() : '';
         this.codexLog(`${spec.logPrefix}#${owner.id}: ended (${m.ended.how}${why ? ': ' + why : ''}), now ${st}`);
@@ -1329,10 +1351,41 @@ function createProvidersMethods(rt) {
       catch (e) { this.err(`the conversation of #${task.id} did not open in ${spec.label}\u2019s panel. ${reason(e)}`); }
     },
 
+    resumableCodexGoal(id) {
+      const owner = this.owners.get(id);
+      const raw = owner && owner.goal !== undefined ? owner.goal : (this.codexGoals?.has(id) ? this.codexGoals.get(id) : this.details.get(id)?.goal);
+      const g = typeof raw === 'string' ? parseJson(raw, null) : raw;
+      return isObj(g) && ['paused', 'blocked', 'stalled'].includes(g.status) ? g : null;
+    },
+
+    async resumeCodexGoal(id, opts = {}) {
+      const task = this.task(id);
+      if (!task || !this.awake()) return false;
+      if (['review', 'failed', 'done'].includes(task.state)) { await this.resumeTask(id); return true; }
+      await this.showInRelayPanel('codex', task);
+      let owner = this.owners.get(id);
+      if ((!owner || owner.kind !== 'codex' || owner.closing || owner.gone) && task.session && this.codexAnnounced() && this.has('panelAttach') && !this.panelAttachUnsupported) {
+        await this.attachRelayPanel('codex', task, { automatic: false });
+        owner = this.owners.get(id);
+        if (owner && !owner.gone && !owner.closing) await this.until(() => this.gone || owner.gone || owner.closing || (owner.thread && (owner.seen || owner.goal !== undefined)), MS.ready);
+      }
+      if (!owner || owner.kind !== 'codex' || owner.closing || owner.gone) {
+        this.warn(`#${id} is not open in Codex\u2019s panel in this window, so its goal was not changed. Use the window that opened it.`);
+        return false;
+      }
+      this.tellOwner(owner, { goal: 'resume', ...(typeof opts.objective === 'string' && opts.objective ? { objective: opts.objective.slice(0, LIM.goalObj) } : {}) });
+      return true;
+    },
+
     async sendInRelayPanel(kind, task, m) {
       const spec = PANEL_SPECS[kind], v = this.validatePanelSend(spec.label, task, m, 'Press keys in the panel itself.');
       if (!v) return false;
-      const owner = this.owners.get(task.id);
+      let owner = this.owners.get(task.id);
+      if ((!owner || owner.kind !== kind || owner.closing || owner.gone) && task.state === 'running' && task.session && this.has('panelAttach') && !this.panelAttachUnsupported && (kind === 'codex' ? this.codexAnnounced() : this.grokAnnounced())) {
+        await this.attachRelayPanel(kind, task, { automatic: false });
+        owner = this.owners.get(task.id);
+        if (owner && !owner.gone && !owner.closing) await this.until(() => this.gone || owner.gone || owner.closing || owner.seen, MS.ready);
+      }
       if (!owner || owner.kind !== kind || owner.closing || owner.gone) { this.warn(`${v.name} is not open in ${spec.label}\u2019s panel in this window. A line from its card goes only through the window that opened it: type it in ${spec.label}\u2019s panel there.`); return false; }
       const answered = this.ownerAnswer(owner, (x) => isObj(x.sent) || (typeof x.error === 'string' && !x.about), MS.codexSend);
       this.tellOwner(owner, { send: v.text });

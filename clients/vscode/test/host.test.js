@@ -3391,7 +3391,7 @@ test('Resume says “Resume.” to a session that waits at its prompt, wherever 
   assert.deepEqual(s.fake.calls.filter(([verb]) => ['requeue', 'start'].includes(verb)), []);
 });
 
-test('Resume on a session that ended opens it again and says “Resume.” once it waits at its prompt, and nothing to one at work, in a new conversation or resumed from Done', async (t) => {
+test('Resume on a session that ended opens and focuses it again and says “Resume.” once it waits at its prompt (including Done), and nothing to one at work or in a new conversation', async (t) => {
   const s = await open(t, true, { command: '0.29.0' });
   s.installed.add('anthropic.claude-code');
   s.config.claudeCode = { claudeProcessWrapper: wrapperFile };
@@ -3404,14 +3404,19 @@ test('Resume on a session that ended opens it again and says “Resume.” once 
     Object.assign(task, { state, group: state, attempt: 1, attention: '', session: 'session-7', ticket: false });
     await s.say({ type: 'refresh' });
     const before = s.fake.typed.length;
+    const opensBefore = s.executed.filter(([name]) => name === OPEN_PANEL).length;
     await s.say({ type: 'resume', id: 1 });
     await wait(100);
     assert.equal(s.fake.typed.length, before, 'nothing is sent before it says that it is open');
     Object.assign(task, { state: 'running', group: 'review', ticket: false, attempt: 2, ...back });
     await s.say({ type: 'refresh' });
-    for (let i = 0; i < 100 && s.fake.typed.length === before && back.attention === 'idle' && state !== 'done' && !back.session; i += 1) await wait(20);
+    for (let i = 0; i < 100 && s.fake.typed.length === before && back.attention === 'idle' && !back.session; i += 1) await wait(20);
     await wait(200);
     assert.equal(s.client.goingOn.size, 0);
+    const opensAfter = s.executed.filter(([name]) => name === OPEN_PANEL).length;
+    if (back.attention === 'idle' && !back.session) {
+      assert.ok(opensAfter >= opensBefore + 2, `expected panel open + focus before sending Resume. (before=${opensBefore}, after=${opensAfter})`);
+    }
     return s.fake.typed.length - before;
   };
   assert.equal(await resumed('review', { attention: 'idle' }), 1);
@@ -3419,7 +3424,7 @@ test('Resume on a session that ended opens it again and says “Resume.” once 
   assert.equal(await resumed('failed', { attention: 'idle' }), 1);
   assert.equal(await resumed('review', { attention: 'working' }), 0);
   assert.equal(await resumed('review', { attention: 'idle', session: 'session-8' }), 0);
-  assert.equal(await resumed('done', { attention: 'idle' }), 0);
+  assert.equal(await resumed('done', { attention: 'idle' }), 1);
   assert.equal(s.fake.sent('requeue').length, 5);
 });
 
@@ -4724,4 +4729,312 @@ test('Antigravity followPanels and reconcileInterruptedPanels hold running for d
   s.client.followSoon = origFollowSoon;
   clearTimeout(s.client.agyFollow);
   clearTimeout(s.client.reconcileTimer);
+});
+
+test('Resume focuses and resumes work across Antigravity, Codex (including Goal mode), Grok, CLI held/terminal (0.35.0 vs 0.30.0), and ticketed panels', async (t) => {
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  const until = async (what, fn) => {
+    for (let i = 0; i < 200 && !fn(); i += 1) await wait(10);
+    assert.ok(fn(), what);
+  };
+  const home = process.env.ENTOMATICA_HOME;
+  const codexAnn = path.join(home, 'codex-relay', `${process.pid}.json`);
+  const grokAnn = path.join(home, 'grok-relay', `${process.pid}.json`);
+  fs.mkdirSync(path.dirname(codexAnn), { recursive: true });
+  fs.mkdirSync(path.dirname(grokAnn), { recursive: true });
+  fs.writeFileSync(codexAnn, JSON.stringify({ relay: process.pid, window: process.pid, name: 'codex-stand-in', token: '0'.repeat(32) }));
+  fs.writeFileSync(grokAnn, JSON.stringify({ relay: process.pid, window: process.pid, name: 'grok-stand-in', token: '1'.repeat(32) }));
+  t.after(() => {
+    fs.rmSync(path.dirname(codexAnn), { recursive: true, force: true });
+    fs.rmSync(path.dirname(grokAnn), { recursive: true, force: true });
+  });
+
+  // 1. CLI held/terminal resume prompt gating: 0.35.0 passes --resume-prompt; 0.30.0 omits it.
+  {
+    const s = await open(t, true, { command: '0.35.0' });
+    const rows = [
+      { id: 1, title: 'Codex held', provider: 'codex', place: 'held', session: 'cx-1', state: 'review', group: 'review', attempt: 1, held: true, ready: true, needs: [] },
+      { id: 2, title: 'Codex term', provider: 'codex', place: 'terminal', session: 'cx-2', state: 'failed', group: 'needs-input', attempt: 1, held: false, ready: true, needs: [] },
+      { id: 3, title: 'Grok held', provider: 'grok', place: 'held', session: 'gk-1', state: 'done', group: 'done', attempt: 1, held: true, ready: true, needs: [] },
+      { id: 4, title: 'Grok term', provider: 'grok', place: 'terminal', session: 'gk-2', state: 'review', group: 'review', attempt: 1, held: false, ready: true, needs: [] },
+      { id: 5, title: 'Agy held', provider: 'antigravity', place: 'held', session: 'ag-1', state: 'done', group: 'done', attempt: 1, held: true, ready: true, needs: [] },
+      { id: 6, title: 'Agy term', provider: 'antigravity', place: 'terminal', session: 'ag-2', state: 'review', group: 'review', attempt: 1, held: false, ready: true, needs: [] },
+    ];
+    s.fake.board.tasks.push(...rows);
+    await s.say({ type: 'refresh' });
+    for (const r of rows) await s.say({ type: 'resume', id: r.id });
+    assert.deepEqual(
+      s.terminals.map((term) => term.options.shellArgs.slice(2)),
+      rows.map((r) => ['start', String(r.id), '--resume-prompt', 'Resume.']),
+    );
+
+    const old = await open(t, true, { command: '0.30.0' });
+    old.fake.board.tasks.push({ id: 1, title: 'Codex old', provider: 'codex', place: 'held', session: 'cx-old', state: 'review', group: 'review', attempt: 1, held: true, ready: true, needs: [] });
+    await old.say({ type: 'refresh' });
+    await old.say({ type: 'resume', id: 1 });
+    assert.deepEqual(old.terminals.map((term) => term.options.shellArgs.slice(2)), [['start', '1']]);
+  }
+
+  // 2. Antigravity panel: done unarchives + opens tab + focuses + sends "Resume."; running+idle without owner auto-attaches.
+  {
+    const s = await open(t, true, { command: '0.35.0' });
+    s.installed.add('google.google-antigravity');
+    await s.context.globalState.update('antigravityPanelAgreed', true);
+    const hubPosts = [];
+    const fileUri = (p) => 'file:///' + p.replace(/\\/g, '/').replace(/^\//, '');
+    const summaries = {
+      'conv-done': { status: 'CASCADE_RUN_STATUS_IDLE', annotations: { archived: true }, workspaces: [{ workspaceFolderAbsoluteUri: fileUri(s.root) }], trajectoryMetadata: { projectId: 'p1' } },
+      'conv-live': { status: 'CASCADE_RUN_STATUS_IDLE', workspaces: [{ workspaceFolderAbsoluteUri: fileUri(s.root) }], trajectoryMetadata: { projectId: 'p1' } },
+    };
+    s.client.agyHost = {
+      installed: (id) => s.installed.has(id),
+      activate: async () => ({ port: 4100, csrfToken: 'tok' }),
+      exportsIfActive: () => ({ port: 4100, csrfToken: 'tok' }),
+      fileUri,
+      sleep: async () => {},
+      post: async (_url, _headers, body) => {
+        const op = _url.split('/').pop();
+        const req = JSON.parse(body);
+        hubPosts.push({ op, req });
+        if (op === 'GetAllCascadeTrajectories') return { status: 200, body: JSON.stringify({ trajectorySummaries: summaries }) };
+        if (op === 'GetCascadeModelConfigData') return { status: 200, body: JSON.stringify({ clientModelConfigs: [{ modelId: 'gemini-4-neon-high', modelOrAlias: { model: 'NEON_HIGH' } }] }) };
+        if (op === 'mint') return { status: 200, body: JSON.stringify({ bootstrapToken: 'bt-1' }) };
+        return { status: 200, body: '{}' };
+      },
+    };
+    const tabs = [];
+    s.vscode.window.createWebviewPanel = (viewType, title, show, options) => {
+      const tab = { viewType, title, show, options, active: true, revealed: 0, gone: [], told: [], webview: { html: '', postMessage: async (m) => void tab.told.push(m), onDidReceiveMessage: () => ({ dispose() {} }) } };
+      tab.reveal = () => { tab.revealed += 1; tab.active = true; };
+      tab.onDidDispose = (fn) => void tab.gone.push(fn);
+      tab.dispose = () => tab.gone.forEach((fn) => fn());
+      tabs.push(tab);
+      return tab;
+    };
+    const agyDone = { id: 1, title: 'Agy done', provider: 'antigravity', place: 'panel', session: 'conv-done', state: 'done', group: 'done', attempt: 1, ready: true, needs: [] };
+    const agyLive = { id: 2, title: 'Agy live', provider: 'antigravity', place: 'panel', session: 'conv-live', state: 'running', group: 'review', attention: 'idle', attempt: 1, ready: true, needs: [] };
+    s.fake.board.tasks.push(agyDone, agyLive);
+    await s.say({ type: 'refresh' });
+
+    const pushBoard = () => s.fake.feeds[0]?.say({ type: 'board', trusted: true, board: JSON.parse(JSON.stringify(s.fake.board)) });
+    const origFollow = s.fake.follow;
+    const spawned = [];
+    s.fake.follow = (args) => {
+      if (!args.includes('panel')) return origFollow(args);
+      const id = Number(args[args.indexOf('panel') + 1]);
+      const task = s.fake.board.tasks.find((x) => x.id === id);
+      const attach = args.includes('--attach');
+      const child = fakeChild((line, me) => {
+        if (line.conversation) {
+          Object.assign(task, { state: 'running', group: 'review', ticket: false, session: line.conversation, attempt: attach ? task.attempt : task.attempt + 1 });
+          me.say({ recorded: line.conversation });
+          pushBoard();
+        }
+        if (line.state === 'idle' && task) { task.attention = 'idle'; pushBoard(); }
+      });
+      child.args = args;
+      spawned.push(child);
+      setImmediate(() => child.say({ ready: { task: id, attempt: attach ? task.attempt : task.attempt + 1, title: task.title, folder: s.root, project: s.root, prompt: '', conversation: task.session, permission_note: '' } }));
+      return child;
+    };
+
+    await s.say({ type: 'resume', id: 1 });
+    await until('agy done resumed and sent Resume.', () => hubPosts.some((p) => p.op === 'SendUserCascadeMessage' && p.req.cascadeId === 'conv-done'));
+    assert.ok(hubPosts.some((p) => p.op === 'UpdateConversationAnnotations' && p.req.cascadeId === 'conv-done' && p.req.annotations.archived === false), 'archived Antigravity conversation must be unarchived on resume');
+    assert.ok(tabs[0]?.told.some((m) => m.type === 'agyFocus'), 'Antigravity tab must be focused on resume');
+    assert.equal(hubPosts.find((p) => p.op === 'SendUserCascadeMessage' && p.req.cascadeId === 'conv-done').req.items[0].text, 'Resume.');
+
+    // Live running+idle task without a local owner auto-attaches, focuses, and sends "Resume.".
+    assert.equal(s.client.owners.has(2), false);
+    await s.say({ type: 'resume', id: 2 });
+    await until('agy live auto-attached and sent Resume.', () => hubPosts.some((p) => p.op === 'SendUserCascadeMessage' && p.req.cascadeId === 'conv-live'));
+    assert.ok(spawned.some((c) => c.args.includes('--attach') && c.args.includes('2')), 'running Antigravity panel without owner must auto-attach');
+    assert.ok(tabs[1]?.told.some((m) => m.type === 'agyFocus'), 'attached Antigravity tab must be focused before sending');
+    assert.equal(hubPosts.find((p) => p.op === 'SendUserCascadeMessage' && p.req.cascadeId === 'conv-live').req.items[0].text, 'Resume.');
+  }
+
+  // 3. Codex panel: done reopen focuses + sends Resume.; live without owner auto-attaches; Goal resume triggers { goal: 'resume' }.
+  {
+    const s = await open(t, true, { command: '0.35.0' });
+    s.installed.add('openai.chatgpt');
+    await s.context.globalState.update('codexPanelAgreed', true);
+    s.config.chatgpt = { cliExecutable: path.join(home, 'entomatica-codex' + exe) };
+    const cxDone = { id: 1, title: 'Codex done', provider: 'codex', place: 'panel', session: 'thr-done', state: 'done', group: 'done', attempt: 1, ready: true, needs: [] };
+    const cxLive = { id: 2, title: 'Codex live', provider: 'codex', place: 'panel', session: 'thr-live', state: 'running', group: 'review', attention: 'idle', attempt: 1, ready: true, needs: [] };
+    const cxGoal = { id: 3, title: 'Codex goal', provider: 'codex', place: 'panel', session: 'thr-goal', state: 'running', group: 'needs-input', attention: 'asked', attempt: 1, goal_mode: true, ready: true, needs: [] };
+    const cxGoalReopen = { id: 4, title: 'Codex goal reopen', provider: 'codex', place: 'panel', session: 'thr-goal-2', state: 'review', group: 'review', attention: '', attempt: 1, goal_mode: true, ready: true, needs: [] };
+    s.fake.board.tasks.push(cxDone, cxLive, cxGoal, cxGoalReopen);
+    await s.say({ type: 'refresh' });
+
+    const pushBoard = () => s.fake.feeds[0]?.say({ type: 'board', trusted: true, board: JSON.parse(JSON.stringify(s.fake.board)) });
+    const origFollow = s.fake.follow;
+    const ownersById = new Map();
+    s.fake.follow = (args) => {
+      if (!args.includes('panel')) return origFollow(args);
+      const id = Number(args[args.indexOf('panel') + 1]);
+      const task = s.fake.board.tasks.find((x) => x.id === id);
+      const attach = args.includes('--attach');
+      const child = fakeChild((line, me) => {
+        if (typeof line.send === 'string') {
+          task.attention = 'working';
+          pushBoard();
+          setImmediate(() => me.say({ sent: { turn: 't-res' } }));
+        }
+      });
+      child.args = args;
+      ownersById.set(id, child);
+      setImmediate(() => {
+        const nextAtt = attach ? task.attempt : task.attempt + 1;
+        Object.assign(task, { state: 'running', group: 'review', ticket: false, attempt: nextAtt, attention: id === 3 ? 'asked' : 'idle' });
+        pushBoard();
+        child.say({ ready: { task: id, attempt: nextAtt, title: task.title, folder: s.root, project: s.root, prompt: '', conversation: task.session, permission_note: '' } });
+        child.say({ open: { uri: `openai-codex://route/local/${task.session}`, editor: 'chatgpt.conversationEditor', thread: task.session } });
+        if (id === 4) child.say({ goal: { status: 'paused', objective: 'Finish migration' } });
+        child.say({ seen: true });
+      });
+      return child;
+    };
+
+    const opensFor = (thr) => s.executed.filter(([name, uri]) => name === 'vscode.openWith' && uri?.path === `/local/${thr}`).length;
+    await s.say({ type: 'resume', id: 1 });
+    await until('codex done reopened and sent Resume.', () => ownersById.get(1)?.asked.some((m) => m.send === 'Resume.'));
+    assert.ok(opensFor('thr-done') >= 2, 'Codex done conversation must be opened and focused before sending Resume.');
+
+    await s.say({ type: 'resume', id: 2 });
+    await until('codex live auto-attached and sent Resume.', () => ownersById.get(2)?.asked.some((m) => m.send === 'Resume.'));
+    assert.ok(ownersById.get(2).args.includes('--attach'));
+    assert.ok(opensFor('thr-live') >= 1);
+
+    // Goal badge resumeGoal on running paused goal without local owner auto-attaches + focuses + sends { goal: 'resume' }.
+    s.client.codexGoals.set(3, { status: 'paused', objective: 'Ship it' });
+    await s.say({ type: 'resumeGoal', id: 3, objective: 'Ship it' });
+    await until('codex goal auto-attached and received resume', () => ownersById.get(3)?.asked.some((m) => m.goal === 'resume'));
+    assert.ok(opensFor('thr-goal') >= 1);
+
+    // Card Resume on running paused goal triggers { goal: 'resume' } instead of sending "Resume.".
+    ownersById.get(3).asked.length = 0;
+    await s.say({ type: 'resume', id: 3 });
+    assert.deepEqual(ownersById.get(3).asked, [{ goal: 'resume' }]);
+
+    // Reopening a Codex Goal task whose goal comes back paused triggers { goal: 'resume' }.
+    await s.say({ type: 'resume', id: 4 });
+    await until('codex goal reopen received { goal: resume }', () => ownersById.get(4)?.asked.some((m) => m.goal === 'resume'));
+    assert.ok(!ownersById.get(4).asked.some((m) => m.send === 'Resume.'));
+  }
+
+  // 4. Grok panel: done reopen focuses + sends Resume.; live without owner auto-attaches; ticketed card sends once open.
+  {
+    const s = await open(t, true, { command: '0.35.0' });
+    s.installed.add('pawelhuryn.grok-vscode-phuryn');
+    s.config.grok = { cliPath: path.join(home, 'entomatica-grok' + exe) };
+    const gkDone = { id: 1, title: 'Grok done', provider: 'grok', place: 'panel', session: 'gk-done', state: 'done', group: 'done', attempt: 1, ready: true, needs: [] };
+    const gkLive = { id: 2, title: 'Grok live', provider: 'grok', place: 'panel', session: 'gk-live', state: 'running', group: 'review', attention: 'idle', attempt: 1, ready: true, needs: [] };
+    const gkTicket = { id: 3, title: 'Grok ticket', provider: 'grok', place: 'panel', session: 'gk-ticket', state: 'starting', group: 'running', attention: '', attempt: 1, ticket: true, ready: true, needs: [] };
+    s.fake.board.tasks.push(gkDone, gkLive, gkTicket);
+    await s.say({ type: 'refresh' });
+
+    const pushBoard = () => s.fake.feeds[0]?.say({ type: 'board', trusted: true, board: JSON.parse(JSON.stringify(s.fake.board)) });
+    const origFollow = s.fake.follow;
+    const ownersById = new Map();
+    s.fake.follow = (args) => {
+      if (!args.includes('panel')) return origFollow(args);
+      const id = Number(args[args.indexOf('panel') + 1]);
+      const task = s.fake.board.tasks.find((x) => x.id === id);
+      const attach = args.includes('--attach');
+      const child = fakeChild((line, me) => {
+        if (typeof line.send === 'string') {
+          task.attention = 'working';
+          pushBoard();
+          setImmediate(() => me.say({ sent: { session: task.session, id: 'ento-1' } }));
+        }
+      });
+      child.args = args;
+      ownersById.set(id, child);
+      setImmediate(() => {
+        const nextAtt = attach || id === 3 ? task.attempt : task.attempt + 1;
+        Object.assign(task, { state: 'running', group: 'review', ticket: false, attempt: nextAtt, attention: 'idle' });
+        pushBoard();
+        child.say({ ready: { task: id, attempt: nextAtt, title: task.title, folder: s.root, project: s.root, prompt: '', conversation: task.session, permission_note: '' } });
+        child.say({ open: { session: task.session, resume: true } });
+        child.say({ seen: true });
+      });
+      return child;
+    };
+
+    const grokOpens = () => s.executed.filter(([name]) => name === 'grok.open').length;
+    await s.say({ type: 'resume', id: 1 });
+    await until('grok done reopened and sent Resume.', () => ownersById.get(1)?.asked.some((m) => m.send === 'Resume.'));
+    assert.ok(grokOpens() >= 2, 'Grok panel must open and focus before sending Resume.');
+
+    await s.say({ type: 'resume', id: 2 });
+    await until('grok live auto-attached and sent Resume.', () => ownersById.get(2)?.asked.some((m) => m.send === 'Resume.'));
+    assert.ok(ownersById.get(2).args.includes('--attach'));
+
+    await s.say({ type: 'resume', id: 3 });
+    await until('grok ticket opened and sent Resume.', () => ownersById.get(3)?.asked.some((m) => m.send === 'Resume.'));
+    assert.ok(grokOpens() >= 3);
+  }
+});
+
+test('accountLogin, accountAdd, and accountLogout set ENTOMATICA_REMOTE_LOGIN only for non-WSL remote logins and sync on close', async (t) => {
+  const s = await open(t, true, { command: '0.35.0' });
+  const page = s.page();
+  await page.tell({ type: 'ready' });
+  s.answers.push('work', 'Log out', 'Sign out');
+  const expectClear = (env) => {
+    assert.equal(env.ENTOMATICA_TASK, null);
+    assert.equal(env.ENTOMATICA_ATTEMPT, null);
+    assert.equal(env.ENTOMATICA_PROJECT, null);
+  };
+
+  // Local login (remoteName: undefined) omits ENTOMATICA_REMOTE_LOGIN.
+  s.vscode.env.remoteName = undefined;
+  await page.tell({ type: 'accountLogin', provider: 'codex' });
+  const localTerm = s.terminals.at(-1);
+  assert.deepEqual(localTerm.options.shellArgs.slice(-4), ['login', '--provider', 'codex', '--pause']);
+  assert.equal(localTerm.options.env.ENTOMATICA_REMOTE_LOGIN, undefined);
+  expectClear(localTerm.options.env);
+
+  // Remote-SSH login and Add Account pass ENTOMATICA_REMOTE_LOGIN='1'.
+  s.vscode.env.remoteName = 'ssh-remote';
+  await page.tell({ type: 'accountLogin', provider: 'antigravity' });
+  const sshTerm = s.terminals.at(-1);
+  assert.deepEqual(sshTerm.options.shellArgs.slice(-4), ['login', '--provider', 'antigravity', '--pause']);
+  assert.equal(sshTerm.options.env.ENTOMATICA_REMOTE_LOGIN, '1');
+  expectClear(sshTerm.options.env);
+
+  await page.tell({ type: 'accountAdd', provider: 'codex' });
+  const addTerm = s.terminals.at(-1);
+  assert.deepEqual(addTerm.options.shellArgs.slice(-6), ['login', '--provider', 'codex', '--account', 'work', '--pause']);
+  assert.equal(addTerm.options.env.ENTOMATICA_REMOTE_LOGIN, '1');
+  expectClear(addTerm.options.env);
+
+  // Tunnel remote also sets ENTOMATICA_REMOTE_LOGIN='1'.
+  s.vscode.env.remoteName = 'tunnel';
+  await page.tell({ type: 'accountLogin', provider: 'codex' });
+  const tunnelTerm = s.terminals.at(-1);
+  assert.equal(tunnelTerm.options.env.ENTOMATICA_REMOTE_LOGIN, '1');
+  expectClear(tunnelTerm.options.env);
+
+  // Logout never sets ENTOMATICA_REMOTE_LOGIN even on ssh-remote.
+  s.vscode.env.remoteName = 'ssh-remote';
+  s.answers.length = 0;
+  s.answers.push('Sign out');
+  await page.tell({ type: 'accountLogout', provider: 'codex' });
+  const outTerm = s.terminals.at(-1);
+  assert.deepEqual(outTerm.options.shellArgs.slice(-4), ['logout', '--provider', 'codex', '--pause']);
+  assert.equal(outTerm.options.env.ENTOMATICA_REMOTE_LOGIN, undefined);
+  expectClear(outTerm.options.env);
+
+  // WSL shares localhost with the host so it omits ENTOMATICA_REMOTE_LOGIN.
+  s.vscode.env.remoteName = 'wsl';
+  await page.tell({ type: 'accountLogin', provider: 'codex' });
+  const wslTerm = s.terminals.at(-1);
+  assert.equal(wslTerm.options.env.ENTOMATICA_REMOTE_LOGIN, undefined);
+  expectClear(wslTerm.options.env);
+
+  // Closing a sign-in terminal triggers account sync for that provider.
+  s.closeTerminal(sshTerm, 0);
+  await s.settle();
+  assert.deepEqual(s.fake.sent('account').filter((c) => c[1] === 'sync'), [['account', 'sync', '--provider', 'antigravity']]);
 });

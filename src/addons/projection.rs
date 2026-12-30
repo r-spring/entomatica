@@ -43,7 +43,6 @@ const USAGE_METRICS: &[&str] = &[
     "tool_wait_ms",
 ];
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Op {
@@ -191,7 +190,9 @@ fn project_metric(v: Option<&Value>, default_unit: &str) -> Value {
 }
 
 /// Routes a `src/measurement` record (nested under `body` or flattened) into a sanitized
-/// Tier-1 capability payload. Returns `Ok(None)` for host-only `host.*` records.
+/// Tier-1 capability payload. Projects `host.coverage`, `host.gap`, and `host.version` into
+/// `telemetry.usage` with `kind: "coverage"|"gap"|"version"`, and returns `Ok(None)` for
+/// private host-only records (`host.turn`, `host.run`, etc.).
 pub(crate) fn project_measurement_record(
     mapper: &ScopeMapper,
     raw: &Value,
@@ -211,7 +212,9 @@ pub(crate) fn project_measurement_record(
         ),
     };
 
-    if topic.starts_with("host.") {
+    if topic.starts_with("host.")
+        && !matches!(topic, "host.coverage" | "host.gap" | "host.version")
+    {
         return Ok(None);
     }
 
@@ -219,7 +222,9 @@ pub(crate) fn project_measurement_record(
         "task.lifecycle" | "telemetry.lifecycle" => Capability::TelemetryLifecycle,
         "task.shape" | "telemetry.shape" => Capability::TelemetryShape,
         "run.model" | "telemetry.model" => Capability::TelemetryModel,
-        "turn.usage" | "telemetry.usage" => Capability::TelemetryUsage,
+        "turn.usage" | "telemetry.usage" | "host.coverage" | "host.gap" | "host.version" => {
+            Capability::TelemetryUsage
+        }
         "task.outcome" | "telemetry.outcome" => Capability::TelemetryOutcome,
         _ => return Err(anyhow!("Unsupported measurement topic")),
     };
@@ -230,91 +235,21 @@ pub(crate) fn project_measurement_record(
     ensure!(revision >= 1, "Measurement revision must be >= 1");
 
     let mut rec = Map::new();
-    match cap {
-        Capability::TelemetryLifecycle => {
-            let state = req_str(payload, "state")?;
-            ensure!(LIFECYCLE_STATES.contains(&state), "Unsupported task state");
-            let elapsed_ms = bounded_u64(payload, "elapsed_ms")?;
-            rec.insert("state".into(), Value::String(state.to_owned()));
-            rec.insert("elapsed_ms".into(), Value::from(elapsed_ms));
-        }
-        Capability::TelemetryShape => {
-            rec.insert("family".into(), opt_str_or_null(payload, "family"));
-            rec.insert("operation".into(), opt_str_or_null(payload, "operation"));
-            for score_key in ["complexity", "difficulty"] {
-                let score = payload
-                    .get(score_key)
-                    .and_then(Value::as_u64)
-                    .filter(|n| (1..=5).contains(n))
-                    .map_or(Value::Null, Value::from);
-                rec.insert(score_key.into(), score);
-            }
-            rec.insert("ambiguity".into(), opt_str_or_null(payload, "ambiguity"));
-            rec.insert(
-                "classifier_version".into(),
-                opt_str_or_null(payload, "classifier_version"),
-            );
-            rec.insert("role".into(), opt_str_or_null(payload, "role"));
-            rec.insert(
-                "parent_id".into(),
-                opt_scoped_or_null(mapper, "task", payload, "parent_id"),
-            );
-        }
-        Capability::TelemetryModel => {
-            rec.insert(
-                "run_id".into(),
-                opt_scoped_or_null(mapper, "run", payload, "run_id"),
-            );
-            rec.insert("provider".into(), opt_str_or_null(payload, "provider"));
-            rec.insert(
-                "requested_model".into(),
-                opt_str_or_null(payload, "requested_model"),
-            );
-            rec.insert(
-                "served_model".into(),
-                opt_str_or_null(payload, "served_model"),
-            );
-            rec.insert(
-                "requested_effort".into(),
-                opt_str_or_null(payload, "requested_effort"),
-            );
-            rec.insert(
-                "served_effort".into(),
-                opt_str_or_null(payload, "served_effort"),
-            );
-            rec.insert(
-                "permission_class".into(),
-                opt_str_or_null(payload, "permission_class"),
-            );
-        }
-        Capability::TelemetryUsage => {
-            rec.insert(
-                "run_id".into(),
-                opt_scoped_or_null(mapper, "run", payload, "run_id"),
-            );
-            rec.insert(
-                "prompt_id".into(),
-                opt_scoped_or_null(mapper, "prompt", payload, "prompt_id"),
-            );
-            rec.insert(
-                "turn_id".into(),
-                opt_scoped_or_null(mapper, "turn", payload, "turn_id"),
-            );
-            rec.insert(
-                "call_id".into(),
-                opt_scoped_or_null(mapper, "call", payload, "call_id"),
-            );
-            for metric in USAGE_METRICS {
-                let default_unit = if metric.ends_with("_ms") { "ms" } else { "tokens" };
-                rec.insert(
-                    (*metric).into(),
-                    project_metric(payload.get(*metric), default_unit),
-                );
-            }
-        }
-        Capability::TelemetryOutcome => {
-            rec.insert("verdict".into(), opt_str_or_null(payload, "verdict"));
-            for key in ["check_pass_count", "check_fail_count", "correction_count"] {
+    match topic {
+        "host.coverage" => {
+            rec.insert("kind".into(), Value::String("coverage".into()));
+            let elig = payload
+                .get("eligible_starts")
+                .and_then(Value::as_u64)
+                .filter(|&n| n <= MAX_COUNT)
+                .map_or(Value::Null, Value::from);
+            rec.insert("eligible_starts".into(), elig);
+            for key in [
+                "observed_starts",
+                "repeated_readings",
+                "unrecognized_labels",
+                "pauses",
+            ] {
                 let n = payload
                     .get(key)
                     .and_then(Value::as_u64)
@@ -322,16 +257,149 @@ pub(crate) fn project_measurement_record(
                     .unwrap_or(0);
                 rec.insert(key.into(), Value::from(n));
             }
+            let mut dropped_map = Map::new();
+            if let Some(d) = payload.get("dropped").and_then(Value::as_object) {
+                for (k, v) in d {
+                    if !is_forbidden_tier1_key(k) {
+                        if let Some(n) = v.as_u64().filter(|&n| n <= MAX_COUNT) {
+                            dropped_map.insert(k.clone(), Value::from(n));
+                        }
+                    }
+                }
+            }
+            rec.insert("dropped".into(), Value::Object(dropped_map));
             rec.insert(
-                "interruption_class".into(),
-                opt_str_or_null(payload, "interruption_class"),
-            );
-            rec.insert(
-                "evidence_kind".into(),
-                opt_str_or_null(payload, "evidence_kind"),
+                "has_ended".into(),
+                Value::Bool(payload.get("has_ended").and_then(Value::as_bool).unwrap_or(false)),
             );
         }
-        _ => return Err(anyhow!("Unexpected non-Tier-1 capability")),
+        "host.gap" => {
+            rec.insert("kind".into(), Value::String("gap".into()));
+            rec.insert("reason".into(), opt_str_or_null(payload, "reason"));
+        }
+        "host.version" => {
+            rec.insert("kind".into(), Value::String("version".into()));
+            rec.insert("provider".into(), opt_str_or_null(payload, "provider"));
+            let ver = payload
+                .get("version")
+                .and_then(Value::as_array)
+                .filter(|arr| arr.len() == 3 && arr.iter().all(|x| x.as_u64().is_some()))
+                .cloned()
+                .map_or(Value::Null, Value::Array);
+            rec.insert("version".into(), ver);
+            rec.insert(
+                "is_reviewed".into(),
+                Value::Bool(
+                    payload
+                        .get("is_reviewed")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                ),
+            );
+        }
+        _ => match cap {
+            Capability::TelemetryLifecycle => {
+                let state = req_str(payload, "state")?;
+                ensure!(LIFECYCLE_STATES.contains(&state), "Unsupported task state");
+                let elapsed_ms = bounded_u64(payload, "elapsed_ms")?;
+                rec.insert("state".into(), Value::String(state.to_owned()));
+                rec.insert("elapsed_ms".into(), Value::from(elapsed_ms));
+            }
+            Capability::TelemetryShape => {
+                rec.insert("family".into(), opt_str_or_null(payload, "family"));
+                rec.insert("operation".into(), opt_str_or_null(payload, "operation"));
+                for score_key in ["complexity", "difficulty"] {
+                    let score = payload
+                        .get(score_key)
+                        .and_then(Value::as_u64)
+                        .filter(|n| (1..=5).contains(n))
+                        .map_or(Value::Null, Value::from);
+                    rec.insert(score_key.into(), score);
+                }
+                rec.insert("ambiguity".into(), opt_str_or_null(payload, "ambiguity"));
+                rec.insert(
+                    "classifier_version".into(),
+                    opt_str_or_null(payload, "classifier_version"),
+                );
+                rec.insert("role".into(), opt_str_or_null(payload, "role"));
+                rec.insert(
+                    "parent_id".into(),
+                    opt_scoped_or_null(mapper, "task", payload, "parent_id"),
+                );
+            }
+            Capability::TelemetryModel => {
+                rec.insert(
+                    "run_id".into(),
+                    opt_scoped_or_null(mapper, "run", payload, "run_id"),
+                );
+                rec.insert("provider".into(), opt_str_or_null(payload, "provider"));
+                rec.insert(
+                    "requested_model".into(),
+                    opt_str_or_null(payload, "requested_model"),
+                );
+                rec.insert(
+                    "served_model".into(),
+                    opt_str_or_null(payload, "served_model"),
+                );
+                rec.insert(
+                    "requested_effort".into(),
+                    opt_str_or_null(payload, "requested_effort"),
+                );
+                rec.insert(
+                    "served_effort".into(),
+                    opt_str_or_null(payload, "served_effort"),
+                );
+                rec.insert(
+                    "permission_class".into(),
+                    opt_str_or_null(payload, "permission_class"),
+                );
+            }
+            Capability::TelemetryUsage => {
+                rec.insert(
+                    "run_id".into(),
+                    opt_scoped_or_null(mapper, "run", payload, "run_id"),
+                );
+                rec.insert(
+                    "prompt_id".into(),
+                    opt_scoped_or_null(mapper, "prompt", payload, "prompt_id"),
+                );
+                rec.insert(
+                    "turn_id".into(),
+                    opt_scoped_or_null(mapper, "turn", payload, "turn_id"),
+                );
+                rec.insert(
+                    "call_id".into(),
+                    opt_scoped_or_null(mapper, "call", payload, "call_id"),
+                );
+                for metric in USAGE_METRICS {
+                    let default_unit = if metric.ends_with("_ms") { "ms" } else { "tokens" };
+                    rec.insert(
+                        (*metric).into(),
+                        project_metric(payload.get(*metric), default_unit),
+                    );
+                }
+            }
+            Capability::TelemetryOutcome => {
+                rec.insert("verdict".into(), opt_str_or_null(payload, "verdict"));
+                for key in ["check_pass_count", "check_fail_count", "correction_count"] {
+                    let n = payload
+                        .get(key)
+                        .and_then(Value::as_u64)
+                        .filter(|&v| v <= MAX_COUNT)
+                        .unwrap_or(0);
+                    rec.insert(key.into(), Value::from(n));
+                }
+                rec.insert(
+                    "interruption_class".into(),
+                    opt_str_or_null(payload, "interruption_class"),
+                );
+                rec.insert(
+                    "evidence_kind".into(),
+                    opt_str_or_null(payload, "evidence_kind"),
+                );
+            }
+            _ => return Err(anyhow!("Unexpected non-Tier-1 capability")),
+        },
     }
 
     let mut out = Map::new();
@@ -363,10 +431,34 @@ pub(crate) fn project_measurement_record(
     Ok(Some((cap, value)))
 }
 
+/// Optional live context/wait enrichments for `board.tasks`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TaskEnrichment<'a> {
+    pub(crate) board_id: Option<&'a str>,
+    pub(crate) cwd_label: Option<&'a str>,
+    pub(crate) wait_why: Option<&'a str>,
+    pub(crate) wait_tool: Option<&'a str>,
+    pub(crate) context_tokens: Option<u64>,
+    pub(crate) context_limit: Option<u64>,
+    pub(crate) context_percent: Option<u8>,
+}
+
 /// Projects a Tier-2 `board.tasks` `TaskView` without raw prompts, accounts, or IPC tokens.
+#[cfg_attr(not(test), allow(dead_code))]
 #[must_use]
 pub(crate) fn project_task_view(task: &crate::board::Task, worktree: &str, branch: &str) -> Value {
-    json!({
+    project_task_view_enriched(task, worktree, branch, &TaskEnrichment::default())
+}
+
+/// Projects an enriched Tier-2 `board.tasks` `TaskView` with runtime group, wait, and context metadata.
+#[must_use]
+pub(crate) fn project_task_view_enriched(
+    task: &crate::board::Task,
+    worktree: &str,
+    branch: &str,
+    extra: &TaskEnrichment<'_>,
+) -> Value {
+    let mut obj = json!({
         "id": task.id,
         "title": task.title,
         "state": task.state,
@@ -392,10 +484,30 @@ pub(crate) fn project_task_view(task: &crate::board::Task, worktree: &str, branc
         "goal_mode": task.goal_mode,
         "swarm_mode": task.swarm_mode,
         "swarm": task.swarm,
-    })
+        "group": task.group,
+        "running_via": task.running_via,
+        "said": task.said.as_deref().map(redact_text),
+        "pid": task.pid,
+        "held": task.held,
+        "open_todos": task.open_todos,
+        "unread": task.unread,
+        "ready": task.ready,
+        "session": task.session,
+        "cwd_label": extra.cwd_label,
+        "wait_why": extra.wait_why,
+        "wait_tool": extra.wait_tool,
+        "context_tokens": extra.context_tokens,
+        "context_limit": extra.context_limit,
+        "context_percent": extra.context_percent,
+    });
+    if let (Some(bid), Some(map)) = (extra.board_id, obj.as_object_mut()) {
+        map.insert("board_id".into(), Value::String(bid.to_owned()));
+    }
+    obj
 }
 
 /// Projects a Tier-2 `board.processes` event with secret redaction on command and doing text.
+#[cfg_attr(not(test), allow(dead_code))]
 #[must_use]
 pub(crate) fn project_proc_event(
     task_id: u32,
@@ -404,7 +516,19 @@ pub(crate) fn project_proc_event(
     shared: bool,
     proc: &crate::procs::Proc,
 ) -> Value {
-    json!({
+    project_proc_event_for_board(None, task_id, attempt, watched, shared, proc)
+}
+
+#[must_use]
+pub(crate) fn project_proc_event_for_board(
+    board_id: Option<&str>,
+    task_id: u32,
+    attempt: u32,
+    watched: bool,
+    shared: bool,
+    proc: &crate::procs::Proc,
+) -> Value {
+    let mut obj = json!({
         "task_id": task_id,
         "attempt": attempt,
         "watched": watched,
@@ -420,15 +544,20 @@ pub(crate) fn project_proc_event(
         "started": proc.started,
         "ended": proc.ended,
         "exit": proc.exit,
-    })
+    });
+    if let (Some(bid), Some(map)) = (board_id, obj.as_object_mut()) {
+        map.insert("board_id".into(), Value::String(bid.to_owned()));
+    }
+    obj
 }
 
 /// Projects a Tier-2 `board.activity` `"agent"` variant.
 #[must_use]
-pub(crate) fn project_activity_agent(task_id: u32, agent: &Value) -> Value {
+pub(crate) fn project_activity_agent(board_id: &str, task_id: u32, agent: &Value) -> Value {
     let field = |k: &str| agent.get(k).cloned().unwrap_or(Value::Null);
     json!({
         "type": "agent",
+        "board_id": board_id,
         "task_id": task_id,
         "id": field("id"),
         "parent": field("parent"),
@@ -452,22 +581,127 @@ pub(crate) fn project_activity_agent(task_id: u32, agent: &Value) -> Value {
     })
 }
 
+/// Projects a Tier-2 `board.activity` `"call"` variant.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub(crate) fn project_activity_call(
+    board_id: &str,
+    task_id: u32,
+    agent_id: Option<&str>,
+    call_id: &str,
+    tool: &str,
+    class: &str,
+    mcp_server: Option<&str>,
+    mcp_tool: Option<&str>,
+    state: &str,
+    ok: bool,
+    error: Option<&str>,
+    duration_ms: Option<u64>,
+    by_subagent: bool,
+    turn: Option<u64>,
+    at: u64,
+) -> Value {
+    json!({
+        "type": "call",
+        "board_id": board_id,
+        "task_id": task_id,
+        "agent_id": agent_id,
+        "call_id": call_id,
+        "tool": tool,
+        "class": class,
+        "mcp_server": mcp_server,
+        "mcp_tool": mcp_tool,
+        "state": state,
+        "ok": ok,
+        "error": error.map(redact_text),
+        "duration_ms": duration_ms,
+        "by_subagent": by_subagent,
+        "turn": turn,
+        "at": at,
+    })
+}
+
+/// Projects a Tier-2 `board.activity` `"resource"` variant.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub(crate) fn project_activity_resource(
+    board_id: &str,
+    task_id: u32,
+    agent_id: Option<&str>,
+    call_id: Option<&str>,
+    kind: &str,
+    op: &str,
+    path: Option<&str>,
+    url: Option<&str>,
+    outside: bool,
+    server: Option<&str>,
+    at: u64,
+) -> Value {
+    json!({
+        "type": "resource",
+        "board_id": board_id,
+        "task_id": task_id,
+        "agent_id": agent_id,
+        "call_id": call_id,
+        "kind": kind,
+        "op": op,
+        "path": path,
+        "url": url,
+        "outside": outside,
+        "server": server,
+        "at": at,
+    })
+}
+
+/// Projects a Tier-2 `board.activity` `"clash"` variant.
+#[must_use]
+pub(crate) fn project_activity_clash(
+    board_id: &str,
+    task_id: u32,
+    other_task_id: Option<u32>,
+    path: &str,
+    kind: &str,
+    at: u64,
+) -> Value {
+    json!({
+        "type": "clash",
+        "board_id": board_id,
+        "task_id": task_id,
+        "other_task_id": other_task_id,
+        "path": path,
+        "kind": kind,
+        "at": at,
+    })
+}
+
 /// Projects a Tier-2 `board.activity` `"context"` variant.
-#[cfg_attr(not(test), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
 #[must_use]
 pub(crate) fn project_activity_context(
+    board_id: &str,
     task_id: u32,
     agent_id: &str,
     summary: &crate::activity::ContextSummary,
+    handoff_suggested: bool,
+    wait_why: Option<&str>,
+    wait_tool: Option<&str>,
+    model: Option<&str>,
+    effort: Option<&str>,
 ) -> Value {
     json!({
         "type": "context",
+        "board_id": board_id,
         "task_id": task_id,
         "agent_id": agent_id,
         "used_tokens": summary.used_tokens,
         "limit_tokens": summary.limit_tokens,
         "percent": summary.percent,
         "cue": summary.cue,
+        "handoff_suggested": handoff_suggested,
+        "wait_why": wait_why,
+        "wait_tool": wait_tool,
+        "model": model,
+        "effort": effort,
     })
 }
 
@@ -521,6 +755,49 @@ mod tests {
             "body": { "topic": "host.turn", "record": { "prompt": "secret" } }
         });
         assert!(project_measurement_record(&mapper, &host_rec)?.is_none());
+
+        // host.coverage, host.gap, host.version are projected safely into TelemetryUsage!
+        let cov_rec = json!({
+            "task_id": "t1", "event_id": "e_cov", "revision": 1,
+            "body": {
+                "topic": "host.coverage",
+                "record": {
+                    "eligible_starts": 5,
+                    "observed_starts": 4,
+                    "repeated_readings": 1,
+                    "unrecognized_labels": 0,
+                    "dropped": { "quarantined": 1 },
+                    "pauses": 0,
+                    "has_ended": true
+                }
+            }
+        });
+        let (cov_cap, cov_val) = project_measurement_record(&mapper, &cov_rec)?
+            .ok_or_else(|| anyhow!("expected host.coverage projection"))?;
+        assert_eq!(cov_cap, Capability::TelemetryUsage);
+        assert_eq!(cov_val["record"]["kind"], "coverage");
+        assert_eq!(cov_val["record"]["observed_starts"], 4);
+        assert!(is_tier1_safe_record(cov_cap, &cov_val));
+
+        let gap_rec = json!({
+            "task_id": "t1", "event_id": "e_gap", "revision": 1,
+            "body": { "topic": "host.gap", "record": { "reason": "reset" } }
+        });
+        let (gap_cap, gap_val) = project_measurement_record(&mapper, &gap_rec)?
+            .ok_or_else(|| anyhow!("expected host.gap projection"))?;
+        assert_eq!(gap_cap, Capability::TelemetryUsage);
+        assert_eq!(gap_val["record"]["kind"], "gap");
+        assert_eq!(gap_val["record"]["reason"], "reset");
+
+        let ver_rec = json!({
+            "task_id": "t1", "event_id": "e_ver", "revision": 1,
+            "body": { "topic": "host.version", "record": { "provider": "codex", "version": [0, 150, 0], "is_reviewed": true } }
+        });
+        let (ver_cap, ver_val) = project_measurement_record(&mapper, &ver_rec)?
+            .ok_or_else(|| anyhow!("expected host.version projection"))?;
+        assert_eq!(ver_cap, Capability::TelemetryUsage);
+        assert_eq!(ver_val["record"]["kind"], "version");
+        assert_eq!(ver_val["record"]["provider"], "codex");
 
         let raw = json!({
             "task_id": "raw-task",
@@ -604,9 +881,37 @@ mod tests {
             percent: Some(25),
             cue: "normal".into(),
         };
-        let ce = project_activity_context(12, "a1", &ctx);
+        let ce = project_activity_context(
+            "b1",
+            12,
+            "a1",
+            &ctx,
+            false,
+            Some("permission"),
+            Some("Bash"),
+            Some("claude-sonnet"),
+            Some("high"),
+        );
         assert_eq!(ce["type"], "context");
+        assert_eq!(ce["board_id"], "b1");
         assert_eq!(ce["percent"], 25);
+        assert_eq!(ce["wait_why"], "permission");
+
+        let call = project_activity_call(
+            "b1", 12, Some("sub-1"), "c1", "Edit", "edit", None, None, "end", true, None, Some(42), true, Some(2), 1000,
+        );
+        assert_eq!(call["type"], "call");
+        assert_eq!(call["tool"], "Edit");
+
+        let res = project_activity_resource(
+            "b1", 12, None, Some("c1"), "file", "write", Some("src/main.rs"), None, false, None, 1000,
+        );
+        assert_eq!(res["type"], "resource");
+        assert_eq!(res["path"], "src/main.rs");
+
+        let clash = project_activity_clash("b1", 12, Some(15), "src/lib.rs", "git", 1000);
+        assert_eq!(clash["type"], "clash");
+        assert_eq!(clash["other_task_id"], 15);
         Ok(())
     }
 }

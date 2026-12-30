@@ -36,7 +36,7 @@ fn main() {
         std::process::exit(Command::new(next).args(env::args_os().skip(1)).status().unwrap().code().unwrap_or(1));
     }
     let wanted: Vec<String> = env::args().skip(1).filter(|a| !a.starts_with('-')).collect();
-    let checks: [(&str, fn()); 29] = [
+    let checks: [(&str, fn()); 31] = [
         ("migration", migration),
         ("held", held),
         ("frames", frames),
@@ -55,6 +55,7 @@ fn main() {
         ("heard", heard),
         ("models", models),
         ("accounts", accounts),
+        ("account_login_over_ssh_and_remote_uses_headless_provider_flows", account_login_over_ssh_and_remote_uses_headless_provider_flows),
         ("moving", moving),
         ("records", records),
         ("scheduling", scheduling),
@@ -65,6 +66,7 @@ fn main() {
         ("delegation", delegation),
         ("consult", consult),
         ("background", background),
+        ("resume_prompt", resume_prompt),
         ("consoles", consoles),
     ];
     // One that fails does not hide what the ones after it would say.
@@ -676,7 +678,7 @@ fn lists_models(name: &str, args: &[String]) -> Option<i32> {
         // The provider's own sign-in and sign-out. What it was started with is kept apart, since
         // the asking that follows starts the program again, and a folder that was signed out
         // says so from then on.
-        _ if matches!(args.iter().map(String::as_str).collect::<Vec<_>>()[..], ["auth", "login", ..] | ["auth", "logout"] | ["login"] | ["logout"]) => {
+        _ if matches!(args.iter().map(String::as_str).collect::<Vec<_>>()[..], ["auth", "login", ..] | ["auth", "logout"] | ["login"] | ["login", "--device-auth" | "--no-browser"] | ["logout"]) => {
             let record = PathBuf::from(env::var_os("STAND_IN_RECORD").unwrap());
             fs::copy(record.join(format!("{name}.json")), record.join(format!("{name}-signing.json"))).unwrap();
             let out = args.last().is_some_and(|word| word == "logout");
@@ -689,6 +691,14 @@ fn lists_models(name: &str, args: &[String]) -> Option<i32> {
                 }
             }
             println!("{name} signed {}", if out { "out" } else { "in" });
+        }
+        "agy" if args == ["login", "--status"] => {
+            let record = PathBuf::from(env::var_os("STAND_IN_RECORD").unwrap());
+            if let Ok(status) = fs::read_to_string(record.join("agy.status")) {
+                print!("{status}");
+                return Some(0);
+            }
+            return Some(1);
         }
         "claude" if args == ["auth", "status"] => {
             let folder = env::var("CLAUDE_CONFIG_DIR").unwrap_or_default();
@@ -879,6 +889,9 @@ impl Bench {
             .stdin(Stdio::null());
         // The sign-in this test itself runs on is none of the stand-ins'.
         for name in ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "GROK_HOME"] {
+            command.env_remove(name);
+        }
+        for name in ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "ENTOMATICA_REMOTE_LOGIN", "CODESPACES", "REMOTE_CONTAINERS"] {
             command.env_remove(name);
         }
         command
@@ -5235,4 +5248,294 @@ fn consoles() {
     run(&["type", "1", "--text", "quit", "--enter"]);
     until("the session to end", || bench.task(1)["state"] == "review");
     assert_eq!(console, json!({ "window": false, "visible": false }));
+}
+
+fn resume_prompt() {
+    let bench = Bench::new("resume-prompt-");
+    bench.ok(&["init", "6"]);
+    bench.ok(&["add", "--provider", "codex", "--place", "held", "--prompt", "Initial", "Codex held"]);
+    bench.ok(&["add", "--provider", "claude", "--place", "panel", "--prompt", "Initial", "Claude panel"]);
+    bench.ok(&["add", "--provider", "claude", "--place", "held", "--prompt", "Initial", "Claude held"]);
+    bench.ok(&["add", "--provider", "grok", "--place", "held", "--prompt", "Initial", "Grok held"]);
+    bench.ok(&["add", "--provider", "antigravity", "--place", "held", "--goal", "--swarm", "--prompt", "Initial", "Agy held"]);
+
+    // Panel task refuses --resume-prompt.
+    let bad_panel = bench.command(CLI).args(["start", "2", "--resume-prompt", "Resume."]).output().unwrap();
+    assert!(!bad_panel.status.success());
+    assert!(String::from_utf8_lossy(&bad_panel.stderr).contains("opens in a panel"), "{}", String::from_utf8_lossy(&bad_panel.stderr));
+
+    // Session identity cannot pass --resume-prompt.
+    let bad_task = bench.command(CLI).env("ENTOMATICA_TASK", "1").args(["start", "1", "--resume-prompt", "Resume."]).output().unwrap();
+    assert!(!bad_task.status.success());
+    assert!(String::from_utf8_lossy(&bad_task.stderr).contains("Only the user"), "{}", String::from_utf8_lossy(&bad_task.stderr));
+
+    // Unwrapped Claude panel task returns a clear panel message instead of "not held".
+    let db_path = bench.dir.join(".entomatica").join("board.sqlite3");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute("UPDATE tasks SET state='running', attempt=1, attention='idle', session='sess-unwrapped' WHERE id=2", []).unwrap();
+    conn.execute("UPDATE tasks SET state='review', attempt=1, session='codex-sess-99' WHERE id=1", []).unwrap();
+    conn.execute("UPDATE tasks SET state='review', attempt=1, session='claude-sess-99' WHERE id=3", []).unwrap();
+    conn.execute("UPDATE tasks SET state='review', attempt=1, session='grok-sess-99' WHERE id=4", []).unwrap();
+    conn.execute("UPDATE tasks SET state='review', attempt=1, session='agy-sess-99' WHERE id=5", []).unwrap();
+    drop(conn);
+    let unwrapped = bench.command(CLI).args(["type", "2", "--text", "Resume.", "--enter"]).output().unwrap();
+    assert!(!unwrapped.status.success());
+    assert!(String::from_utf8_lossy(&unwrapped.stderr).contains("without Entomatica's wrapper"), "{}", String::from_utf8_lossy(&unwrapped.stderr));
+
+    // Plain `start` without --resume-prompt does NOT pass a resume prompt (check codex).
+    bench.ok(&["requeue", "1"]);
+    let _ = fs::remove_file(bench.record.join("codex.json"));
+    bench.ok(&["start", "1", "--detach"]);
+    let plain_cx = words(&bench.started("codex"));
+    assert_eq!(plain_cx.last().map(String::as_str), Some("codex-sess-99"), "{plain_cx:?}");
+    assert!(!plain_cx.iter().any(|a| a == "--"), "{plain_cx:?}");
+    bench.quit(1);
+
+    // Held Codex resumed with --resume-prompt passes `resume ... -- <session> <prompt>`.
+    let codex_sess = bench.task(1)["session"].as_str().unwrap().to_owned();
+    bench.ok(&["requeue", "1"]);
+    let _ = fs::remove_file(bench.record.join("codex.json"));
+    bench.ok(&["start", "1", "--detach", "--resume-prompt", "Resume."]);
+    let args = words(&bench.started("codex"));
+    assert_eq!(args.first().map(String::as_str), Some("resume"), "{args:?}");
+    assert_eq!(&args[args.len() - 3..], &["--", codex_sess.as_str(), "Resume. "], "{args:?}");
+    bench.quit(1);
+
+    // Held Claude resumed with --resume-prompt passes `--resume <session> ... -- <prompt>`.
+    bench.ok(&["requeue", "3"]);
+    let _ = fs::remove_file(bench.record.join("claude.json"));
+    bench.ok(&["start", "3", "--detach", "--resume-prompt", "Resume."]);
+    let c_args = words(&bench.started("claude"));
+    assert!(has(&c_args, &["--resume", "claude-sess-99"]), "{c_args:?}");
+    assert_eq!(&c_args[c_args.len() - 2..], &["--", "Resume. "], "{c_args:?}");
+    bench.quit(3);
+
+    // Held Grok resumed with --resume-prompt passes `--resume <session> ... -- <prompt>`.
+    bench.ok(&["requeue", "4"]);
+    let _ = fs::remove_file(bench.record.join("grok.json"));
+    bench.ok(&["start", "4", "--detach", "--resume-prompt", "Resume."]);
+    let g_args = words(&bench.started("grok"));
+    assert!(has(&g_args, &["--resume", "grok-sess-99"]), "{g_args:?}");
+    assert_eq!(&g_args[g_args.len() - 2..], &["--", "Resume. "], "{g_args:?}");
+    bench.quit(4);
+
+    // Held Antigravity (with goal+swarm) resumed with --resume-prompt passes --conversation and --prompt-interactive without duplicating /goal or /swarm.
+    bench.ok(&["requeue", "5"]);
+    let _ = fs::remove_file(bench.record.join("agy.json"));
+    bench.ok(&["start", "5", "--detach", "--resume-prompt", "Resume."]);
+    let a_args = words(&bench.started("agy"));
+    assert!(a_args.contains(&"--conversation=agy-sess-99".to_owned()), "{a_args:?}");
+    assert!(a_args.contains(&"--prompt-interactive=Resume.".to_owned()), "{a_args:?}");
+    assert!(!a_args.iter().any(|a| a.contains("/goal") || a.contains("/swarm")), "{a_args:?}");
+    bench.quit(5);
+
+    // --resume-prompt-file forwards the file contents to `codex resume`.
+    let prompt_file = bench.temp.path().join("resume-prompt.txt");
+    fs::write(&prompt_file, "Resume from file.").unwrap();
+    bench.ok(&["requeue", "1"]);
+    let _ = fs::remove_file(bench.record.join("codex.json"));
+    bench.ok(&["start", "1", "--detach", "--resume-prompt-file", prompt_file.to_str().unwrap()]);
+    let file_args = words(&bench.started("codex"));
+    assert_eq!(file_args.first().map(String::as_str), Some("resume"), "{file_args:?}");
+    assert_eq!(&file_args[file_args.len() - 3..], &["--", codex_sess.as_str(), "Resume from file."], "{file_args:?}");
+    bench.quit(1);
+
+    // Real `codex` SessionStart hook: `startup` leaves attention empty, `resume` sets attention="idle".
+    // Start task #1 for real so the holder owns its lock and `settle()` does not move it to Review between hooks.
+    let run_codex_hook = |task_id: u32, attempt: u32, event: Value| {
+        let mut child = bench
+            .command(CLI)
+            .args(["hook", "codex", "--task", &task_id.to_string(), "--attempt", &attempt.to_string()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(event.to_string().as_bytes()).unwrap();
+        assert!(child.wait().unwrap().success());
+    };
+    bench.ok(&["requeue", "1"]);
+    bench.ok(&["start", "1", "--detach"]);
+    until("codex task 1 running for SessionStart hook check", || bench.task(1)["state"] == "running");
+    let live_att = bench.task(1)["attempt"].as_u64().unwrap() as u32;
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute("UPDATE tasks SET attention='' WHERE id=1", []).unwrap();
+    drop(conn);
+    run_codex_hook(1, live_att, json!({ "hook_event_name": "SessionStart", "source": "startup", "session_id": codex_sess }));
+    assert_eq!(bench.task(1)["attention"], "", "codex startup must not set attention=idle");
+    run_codex_hook(1, live_att, json!({ "hook_event_name": "SessionStart", "source": "resume", "session_id": codex_sess }));
+    assert_eq!(bench.task(1)["attention"], "idle", "codex resume must set attention=idle");
+    bench.quit(1);
+
+    // Non-held terminal (`Shown::Terminal`) resume with --resume-prompt across codex, grok, and antigravity.
+    bench.ok(&["add", "--provider", "codex", "--place", "terminal", "--prompt", "Init", "Codex term"]);
+    bench.ok(&["add", "--provider", "grok", "--place", "terminal", "--prompt", "Init", "Grok term"]);
+    bench.ok(&["add", "--provider", "antigravity", "--place", "terminal", "--goal", "--swarm", "--prompt", "Init", "Agy term"]);
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute("UPDATE tasks SET state='review', attempt=1, session='codex-term-sess' WHERE id=6", []).unwrap();
+    conn.execute("UPDATE tasks SET state='review', attempt=1, session='grok-term-sess' WHERE id=7", []).unwrap();
+    conn.execute("UPDATE tasks SET state='review', attempt=1, session='agy-term-sess' WHERE id=8", []).unwrap();
+    drop(conn);
+
+    for (id, name, ready) in [("6", "codex", "codex-ready"), ("7", "grok", "grok-ready"), ("8", "agy", "agy-ready")] {
+        bench.ok(&["requeue", id]);
+        let _ = fs::remove_file(bench.record.join(format!("{name}.json")));
+        let (code, out) = in_terminal(&bench, &["start", id, "--resume-prompt", "Resume."], ready, "quit\r");
+        assert_eq!(code, 0, "{name} terminal resume failed: {out:?}");
+        let args = words(&bench.started(name));
+        match name {
+            "codex" => {
+                assert_eq!(args.first().map(String::as_str), Some("resume"), "{args:?}");
+                assert_eq!(&args[args.len() - 3..], &["--", "codex-term-sess", "Resume. "], "{args:?}");
+            }
+            "grok" => {
+                assert!(has(&args, &["--resume", "grok-term-sess"]), "{args:?}");
+                assert_eq!(&args[args.len() - 2..], &["--", "Resume. "], "{args:?}");
+            }
+            "agy" => {
+                assert!(args.contains(&"--conversation=agy-term-sess".to_owned()), "{args:?}");
+                assert!(args.contains(&"--prompt-interactive=Resume.".to_owned()), "{args:?}");
+                assert!(!args.iter().any(|a| a.contains("/goal") || a.contains("/swarm")), "{args:?}");
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    // Real Antigravity transcript tracking (`heard.rs`) on resume with --conversation + --prompt-interactive.
+    let detail = |id: usize| -> Value {
+        let shown: Value = serde_json::from_str(&bench.ok(&["show", &id.to_string(), "--json"])).unwrap();
+        shown["detail"].clone()
+    };
+    let tools = |id: usize| detail(id)["activity"]["tools"]["run_command"].as_u64().unwrap_or(0);
+    bench.ok(&["add", "--start", "--provider", "antigravity", "--place", "held", "--goal", "--swarm", "--prompt", "Build shed", "Agy heard resume"]);
+    until("agy task 9 turn 1 started", || bench.task(9)["attention"] == "working" && tools(9) == 1);
+    until("agy task 9 screen ready", || bench.ok(&["screen", "9"]).contains("agy-ready"));
+    bench.ok(&["type", "9", "--text", "finish", "--enter"]);
+    until("agy task 9 turn 1 idle", || bench.task(9)["attention"] == "idle");
+    bench.quit(9);
+    let agy_heard_sess = bench.task(9)["session"].as_str().unwrap().to_owned();
+    assert!(!agy_heard_sess.is_empty(), "expected recorded agy session");
+    bench.ok(&["requeue", "9"]);
+    let _ = fs::remove_file(bench.record.join("agy.json"));
+    bench.ok(&["start", "9", "--detach", "--resume-prompt", "Resume."]);
+    let ar_args = words(&bench.started("agy"));
+    assert!(ar_args.contains(&format!("--conversation={agy_heard_sess}")), "{ar_args:?}");
+    assert!(ar_args.contains(&"--prompt-interactive=Resume.".to_owned()), "{ar_args:?}");
+    assert!(!ar_args.iter().any(|a| a.contains("/goal") || a.contains("/swarm")), "{ar_args:?}");
+    until("agy task 9 resumed turn tracked", || bench.task(9)["attention"] == "working" && tools(9) == 2);
+    until("agy task 9 resume screen ready", || bench.ok(&["screen", "9"]).contains("agy-ready"));
+    bench.ok(&["type", "9", "--text", "finish", "--enter"]);
+    until("agy task 9 resumed turn idle", || bench.task(9)["attention"] == "idle");
+    let agy_detail = detail(9);
+    assert_eq!(agy_detail["activity"]["prompts"], 2, "{agy_detail}");
+    bench.quit(9);
+
+    // Real Claude panel (`entomatica-claude` wrapper) reopen + SessionStart(resume) + `entomatica type`.
+    bench.ok(&["requeue", "2"]);
+    let _ = fs::remove_file(bench.record.join("claude.stdin"));
+    bench.ok(&["start", "2"]);
+    let mut open = bench
+        .command(WRAPPER)
+        .arg(bench.bin.join(program("claude")))
+        .args(["--output-format", "stream-json", "--input-format", "stream-json", "--resume", "sess-unwrapped"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut editor = open.stdin.take().unwrap();
+    editor.write_all(b"{\"type\":\"control_request\"}\n").unwrap();
+    until("claude panel task 2 running", || bench.task(2)["state"] == "running");
+    let attempt2 = bench.task(2)["attempt"].as_u64().unwrap() as u32;
+    bench.hook(2, attempt2, json!({ "hook_event_name": "SessionStart", "source": "resume", "session_id": "sess-unwrapped" }));
+    assert_eq!(bench.task(2)["attention"], "idle");
+    assert_eq!(bench.task(2)["group"], "review");
+    bench.ok(&["type", "2", "--text", "Resume.", "--enter"]);
+    drop(editor);
+    assert!(open.wait().unwrap().success());
+    let said = bench.seen("claude.stdin").unwrap();
+    let lines: Vec<Value> = said.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let expected_prompt = json!({ "type": "user", "origin": { "kind": "human" }, "message": { "role": "user", "content": "Resume." } });
+    assert_eq!(lines, [json!({ "type": "control_request" }), expected_prompt], "{said}");
+}
+
+fn account_login_over_ssh_and_remote_uses_headless_provider_flows() {
+    let bench = Bench::new("remote-login-");
+    let run_env = |args: &[&str], envs: &[(&str, &str)]| {
+        let mut cmd = bench.command(CLI);
+        cmd.args(args);
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        cmd.output().unwrap()
+    };
+    let ok_env = |args: &[&str], envs: &[(&str, &str)]| -> String {
+        let out = run_env(args, envs);
+        assert!(out.status.success(), "{args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let read = |text: String| -> Value { serde_json::from_str(&text).unwrap() };
+    fn sign_bin(provider: &str) -> &str {
+        match provider { "antigravity" => "agy", other => other }
+    }
+    let check_login = |provider: &str, extra: &[&str], envs: &[(&str, &str)], expected: Value| -> Value {
+        let mut args = vec!["account", "login", "--provider", provider];
+        args.extend_from_slice(extra);
+        let bin = sign_bin(provider);
+        let _ = fs::remove_file(bench.record.join(format!("{bin}-signing.json")));
+        ok_env(&args, envs);
+        let recorded = bench.started(&format!("{bin}-signing"));
+        assert_eq!(recorded["args"], expected, "{provider} {extra:?} {envs:?}: {recorded}");
+        recorded
+    };
+
+    // Local login (no SSH/remote env) keeps the default browser callback flags.
+    for provider in ["codex", "antigravity", "grok"] {
+        check_login(provider, &[], &[], json!(["login"]));
+    }
+
+    // SSH_CONNECTION enables headless/remote flows for codex, antigravity, and grok while keeping claude's args.
+    let ssh = [("SSH_CONNECTION", "10.0.0.1 54321 10.0.0.2 22")];
+    check_login("codex", &[], &ssh, json!(["login", "--device-auth"]));
+    check_login("antigravity", &[], &ssh, json!(["login", "--no-browser"]));
+    check_login("grok", &[], &ssh, json!(["login", "--device-auth"]));
+    check_login("claude", &[], &ssh, json!(["auth", "login"]));
+
+    // ENTOMATICA_REMOTE_LOGIN=1 enables remote mode and is stripped before launching the provider CLI.
+    let remote_env = [("ENTOMATICA_REMOTE_LOGIN", "1")];
+    let codex_rec = check_login("codex", &[], &remote_env, json!(["login", "--device-auth"]));
+    assert!(codex_rec["env"].get("ENTOMATICA_REMOTE_LOGIN").is_none(), "{codex_rec}");
+    let agy_rec = check_login("antigravity", &[], &remote_env, json!(["login", "--no-browser"]));
+    assert!(agy_rec["env"].get("ENTOMATICA_REMOTE_LOGIN").is_none(), "{agy_rec}");
+
+    // Explicit --remote and --browser overrides win over environment detection.
+    check_login("codex", &["--remote"], &[], json!(["login", "--device-auth"]));
+    check_login("antigravity", &["--remote"], &[], json!(["login", "--no-browser"]));
+    let both_remote = [("SSH_CONNECTION", "10.0.0.1 54321 10.0.0.2 22"), ("ENTOMATICA_REMOTE_LOGIN", "1")];
+    check_login("codex", &["--browser"], &both_remote, json!(["login"]));
+    check_login("antigravity", &["--browser"], &both_remote, json!(["login"]));
+
+    // Logout ignores SSH/remote env, and invalid flag combinations fail clearly.
+    let _ = fs::remove_file(bench.record.join("codex-signing.json"));
+    ok_env(&["account", "logout", "--provider", "codex"], &both_remote);
+    assert_eq!(bench.started("codex-signing")["args"], json!(["logout"]));
+
+    let bad_logout = run_env(&["account", "logout", "--provider", "codex", "--remote"], &[]);
+    assert!(!bad_logout.status.success());
+    assert!(String::from_utf8_lossy(&bad_logout.stderr).contains("account login"), "{bad_logout:?}");
+    let bad_both = run_env(&["account", "login", "--provider", "codex", "--remote", "--browser"], &[]);
+    assert!(!bad_both.status.success());
+    assert!(String::from_utf8_lossy(&bad_both.stderr).contains("not both"), "{bad_both:?}");
+
+    // Antigravity identity prefers `agy login --status` over stale log files, and falls back when unavailable.
+    let log_dir = bench.temp.path().join("user").join(".gemini").join("antigravity").join("log");
+    fs::create_dir_all(&log_dir).unwrap();
+    fs::write(log_dir.join("old.log"), "applyAuthResult: email=stale@example.com\n").unwrap();
+    fs::write(bench.record.join("agy.status"), "Signed in as remote-user@example.com (Google OAuth).\n").unwrap();
+    ok_env(&["account", "sync", "--provider", "antigravity"], &[]);
+    let agy_row = |rows: Value| -> Value {
+        rows.as_array().unwrap().iter().find(|r| r["provider"] == "antigravity" && r["default"] == true).unwrap().clone()
+    };
+    assert_eq!(agy_row(read(ok_env(&["account", "usage", "--json"], &[])))["email"], "remote-user@example.com");
+
+    fs::remove_file(bench.record.join("agy.status")).unwrap();
+    ok_env(&["account", "sync", "--provider", "antigravity"], &[]);
+    assert_eq!(agy_row(read(ok_env(&["account", "usage", "--json"], &[])))["email"], "stale@example.com");
 }

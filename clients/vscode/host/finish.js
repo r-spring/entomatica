@@ -115,13 +115,17 @@ function createFinishMethods(rt) {
       ].filter(Boolean).join(' ').replace(/[\r\n]+/g, ' ').trim();
     },
 
+    canResumeWithCliPrompt(task) {
+      return Boolean(task && task.session && task.place !== 'panel' && ['codex', 'grok', 'antigravity'].includes(task.provider) && this.has('resumePrompt'));
+    },
+
     async deliverMessageToTask(id, message) {
       const task = this.task(id);
       if (!task) return false;
       if (task.state === 'running' && task.attention === 'idle') { await this.goOn(task, true, message); return true; }
       if (task.state === 'running' && this.terminals.has(id)) return (await this.withFile('message', message, (f) => this.runQuiet(['send', String(id), '--text-file', f]))).ok;
       if (!['review', 'failed', 'done'].includes(task.state)) return false;
-      if (saysOpen(task)) { await this.resumeTask(id, { message }); return true; }
+      if (saysOpen(task) || this.canResumeWithCliPrompt(task)) { await this.resumeTask(id, { message }); return true; }
       const sent = await this.withFile('message', message, (f) => this.runQuiet(['send', String(id), '--text-file', f]));
       await this.resumeTask(id, { message });
       if (!sent.ok && !this.gone) {
@@ -501,15 +505,24 @@ function createFinishMethods(rt) {
       const task = this.task(id);
       if (!task || !this.awake()) return;
       if (this.finishingIds.has(id)) return void this.info(`the Finish of #${id} ${short(task.title)} is under way, so nothing was resumed.`);
-      const line = typeof opts.message === 'string' && opts.message.trim() ? opts.message.trim() : GO_ON;
-      if (task.state === 'starting' && task.ticket) return this.start(id);
+      const customMsg = typeof opts.message === 'string' && opts.message.trim() ? opts.message.trim() : '';
+      const line = customMsg || GO_ON;
+      const name = `#${id} ${short(task.title)}`;
+      if (task.state === 'starting' && task.ticket) {
+        await this.start(id);
+        if (saysOpen(task)) this.goOnOnceOpen(task, line, { customMsg: Boolean(customMsg), sameAttempt: true }).catch((e) => this.err(`nothing was sent to ${name}. ${reason(e)}`));
+        return;
+      }
+      if (task.state === 'running' && !customMsg && task.provider === 'codex' && task.place === 'panel' && this.resumableCodexGoal?.(id)) {
+        return this.resumeCodexGoal(id);
+      }
       if (task.state === 'running' && task.attention === 'idle') return this.goOn(task, true, line);
       if (!['review', 'failed', 'done'].includes(task.state)) return;
-      const name = `#${id} ${short(task.title)}`, ran = Number.isInteger(task.attempt) && task.attempt >= 1;
+      const ran = Number.isInteger(task.attempt) && task.attempt >= 1;
       let wait = false;
       if (ran && task.provider && task.flag === 'limited' && this.has('scheduling')) {
         const [now, later] = ['Resume now', 'Wait for the reset'];
-        const detail = `It stopped at a usage limit. ${now} opens the same conversation again${saysOpen(task) ? ` and sends it \u201c${GO_ON}\u201d as your message` : ''}.\n\n${later} opens it by itself once its sign-in\u2019s limit resets, while an editor window has this board open. Nothing is sent to it then.`;
+        const detail = `It stopped at a usage limit. ${now} opens the same conversation again${saysOpen(task) || this.canResumeWithCliPrompt(task) ? ` and sends it \u201c${GO_ON}\u201d as your message` : ''}.\n\n${later} opens it by itself once its sign-in\u2019s limit resets, while an editor window has this board open. Nothing is sent to it then.`;
         const ans = await vscode.window.showWarningMessage(`Resume ${name}?`, { modal: true, detail }, now, later);
         if (ans !== now && ans !== later) return;
         wait = ans === later;
@@ -518,8 +531,9 @@ function createFinishMethods(rt) {
       if (!(await this.run(['requeue', String(id)]))) return;
       if (wait) return this.run(['schedule', String(id), '--after-reset'], true);
       if (why) return void this.info(`${name} is in Queued. ${why}`);
-      await this.start(id, false, { freshTicket: true });
-      if (task.state !== 'done' && saysOpen(task)) this.goOnOnceOpen(task, line).catch((e) => this.err(`nothing was sent to ${name}. ${reason(e)}`));
+      const useCliPrompt = this.canResumeWithCliPrompt(task);
+      await this.start(id, false, { freshTicket: true, unarchive: task.state === 'done', ...(useCliPrompt ? { resumePrompt: line } : {}) });
+      if (saysOpen(task)) this.goOnOnceOpen(task, line, { customMsg: Boolean(customMsg) }).catch((e) => this.err(`nothing was sent to ${name}. ${reason(e)}`));
     },
 
     async resumeFixFinish(id, opts = {}) {
@@ -565,17 +579,28 @@ function createFinishMethods(rt) {
       } finally { this.goingOn.delete(id); }
     },
 
-    async goOnOnceOpen(before, message = GO_ON) {
+    async goOnOnceOpen(before, message = GO_ON, opts = {}) {
       const id = before.id;
-      const again = () => { const t = this.task(id); return !this.gone && t && t.state === 'running' && t.attempt > before.attempt ? t : undefined; };
+      const minAttempt = opts.sameAttempt ? before.attempt : before.attempt + 1;
+      const again = () => { const t = this.task(id); return !this.gone && t && t.state === 'running' && t.attempt >= minAttempt ? t : undefined; };
       const waits = (t) => !!t && t.attention === 'idle' && t.session === before.session;
       await this.until(() => this.gone || !this.task(id) || !!(again() && again().attention), MS.goOnOpen);
       const open = again();
+      if (open && open.provider === 'codex' && open.place === 'panel' && !opts.customMsg) {
+        const owner = this.owners.get(id);
+        if (owner && owner.goal === undefined && (open.goal_mode || this.codexGoals?.has(id) || this.details.get(id)?.goal)) {
+          await this.until(() => this.gone || owner.gone || owner.goal !== undefined, 500);
+        }
+        if (this.resumableCodexGoal?.(id) && !this.finishingIds.has(id)) {
+          await this.resumeCodexGoal(id);
+          return;
+        }
+      }
       if (open && !open.attention) this.warn(`#${id} ${short(open.title)} was opened again, but it has not said that it waits at its prompt, so nothing was sent to it.`);
       if (!waits(open)) return;
       if (open.place !== 'panel') await new Promise((r) => setTimeout(r, MS.goOnSettle));
       const task = again();
-      if (waits(task) && !this.finishingIds.has(id)) await this.goOn(task, false, message);
+      if (waits(task) && !this.finishingIds.has(id)) await this.goOn(task, true, message);
     },
 
     async sayTo(task, text) {

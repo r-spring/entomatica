@@ -371,8 +371,26 @@ fn codex_stand_in() {
             "thread/name/set" => say(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
             "thread/resume" => say(json!({ "jsonrpc": "2.0", "id": id, "result": { "thread": { "id": m["params"]["threadId"] } } })),
             "turn/start" => {
+                let text = m["params"]["input"][0]["text"].clone();
                 say(json!({ "jsonrpc": "2.0", "id": id, "result": { "turn": { "id": "turn-1" } } }));
+                say(json!({ "jsonrpc": "2.0", "method": "codex-stand-in/turn-start", "params": { "text": text } }));
                 say(json!({ "jsonrpc": "2.0", "method": "turn/started", "params": { "threadId": "thr-goal-1", "turn": { "id": "turn-1" } } }));
+            }
+            "thread/goal/get" => {
+                say(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "goal": {
+                            "threadId": "thr-goal-1",
+                            "objective": goal_objective,
+                            "status": goal_status,
+                            "tokensUsed": 2500,
+                            "timeUsedSeconds": 125,
+                            "tokenBudget": 5000
+                        }
+                    }
+                }));
             }
             "thread/goal/set" => {
                 if let Some(st) = m["params"]["status"].as_str() {
@@ -634,6 +652,13 @@ fn codex_goal_mode_tracks_budget_and_refuses_overrides() {
         assert!(Instant::now() < deadline, "panel never cleared resolved approval");
         std::thread::sleep(Duration::from_millis(50));
     }
+    // Resume goal now succeeds and flips status back to active in SQLite.
+    win_send(json!({ "goal": "resume", "objective": "Ship goal" }));
+    let resumed_goal = from_panel.until(&mut win_seen, "goal resumed active", |v| v["goal"]["status"] == "active");
+    assert_eq!(resumed_goal["goal"]["objective"], "Ship goal");
+    let stored_resumed: Value = serde_json::from_str(&read_goal_fact()).unwrap();
+    assert_eq!(stored_resumed["status"], "active");
+
     ext_send(json!({ "method": "test/turn-complete", "params": {} }));
     from_relay.until(&mut ext_seen, "turn completed", |v| v["method"] == "turn/completed");
 
@@ -649,6 +674,256 @@ fn codex_goal_mode_tracks_budget_and_refuses_overrides() {
     drop(win_in);
     assert!(panel.wait().unwrap().success());
     drop(raw_send);
+    drop(ext_send);
+    drop(ext);
+    assert!(relay.wait().unwrap().success());
+}
+
+#[test]
+fn codex_panel_reopen_emits_seen_and_resumes_paused_goal() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let project = temp.path().join("repo");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    let me = std::env::current_exe().unwrap();
+    std::fs::write(home.join("codex-program"), format!("{}\n", me.display())).unwrap();
+
+    let run_cli = |args: &[&str]| {
+        let mut cmd = Command::new(CLI);
+        no_window(&mut cmd);
+        let out = cmd
+            .args(["--project", project.to_str().unwrap()])
+            .args(args)
+            .env("ENTOMATICA_HOME", &home)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "cli {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    run_cli(&["init", "1"]);
+    run_cli(&["add", "--provider", "codex", "--place", "panel", "--goal", "--prompt", "Ship goal", "Reopen goal"]);
+    run_cli(&["start", "1"]);
+
+    let mut relay_cmd = Command::new(CODEX_RELAY);
+    no_window(&mut relay_cmd);
+    let mut relay = relay_cmd
+        .args(["-q", "--include-ignored", "--exact", "codex_stand_in", "--nocapture", "app-server"])
+        .env("ENTOMATICA_HOME", &home)
+        .env("PANELS_EXTRA_CODEX_STAND_IN", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let mut ext = relay.stdin.take().unwrap();
+    let from_relay = Lines::spawn(relay.stdout.take().unwrap());
+    let mut ext_seen = Vec::new();
+    let mut ext_send = |v: Value| {
+        writeln!(ext, "{v}").unwrap();
+        ext.flush().unwrap();
+    };
+    from_relay.until(&mut ext_seen, "codex stand-in ready", |v| v["method"] == "codex-stand-in/ready");
+
+    let window = std::process::id();
+    let announced = home.join("codex-relay").join(format!("{window}.json"));
+    let deadline = Instant::now() + WAIT;
+    while !announced.exists() {
+        assert!(Instant::now() < deadline, "no codex relay announcement");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Attempt 1: create thread and pause goal, then close cleanly to review.
+    let spawn_panel = || {
+        let mut panel_cmd = Command::new(CLI);
+        no_window(&mut panel_cmd);
+        panel_cmd
+            .args(["--project", project.to_str().unwrap(), "panel", "1", "--window", &window.to_string()])
+            .env("ENTOMATICA_HOME", &home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap()
+    };
+    let mut panel1 = spawn_panel();
+    let mut win1 = panel1.stdin.take().unwrap();
+    let from_panel1 = Lines::spawn(panel1.stdout.take().unwrap());
+    let mut p1_seen = Vec::new();
+    from_panel1.until(&mut p1_seen, "panel1 ready", |v| v.get("ready").is_some());
+    ext_send(json!({ "id": 1, "method": "initialize", "params": {} }));
+    from_relay.until(&mut ext_seen, "initialize answer", |v| v["id"] == 1);
+    from_panel1.until(&mut p1_seen, "panel1 open", |v| v["open"]["thread"] == "thr-goal-1");
+    ext_send(json!({ "id": 2, "method": "thread/resume", "params": { "threadId": "thr-goal-1" } }));
+    from_relay.until(&mut ext_seen, "initial turn started", |v| v["method"] == "turn/started");
+    from_panel1.until(&mut p1_seen, "initial goal active", |v| v["goal"]["status"] == "active");
+    writeln!(win1, "{}", json!({ "goal": "pause", "objective": "Ship goal" })).unwrap();
+    win1.flush().unwrap();
+    from_panel1.until(&mut p1_seen, "goal paused", |v| v["goal"]["status"] == "paused");
+    ext_send(json!({ "method": "test/turn-complete", "params": {} }));
+    from_relay.until(&mut ext_seen, "turn1 complete", |v| v["method"] == "turn/completed");
+    writeln!(win1, "{}", json!({ "end": "closed", "why": "closing before reopen" })).unwrap();
+    win1.flush().unwrap();
+    from_panel1.until(&mut p1_seen, "panel1 ended", |v| v.get("ended").is_some());
+    drop(win1);
+    assert!(panel1.wait().unwrap().success());
+
+    // Attempt 2: reopen sends thread/goal/get, emits {seen:true}, resumes goal, and delivers "Resume.".
+    run_cli(&["requeue", "1"]);
+    run_cli(&["start", "1"]);
+    let mut panel2 = spawn_panel();
+    let mut win2 = panel2.stdin.take().unwrap();
+    let from_panel2 = Lines::spawn(panel2.stdout.take().unwrap());
+    let mut p2_seen = Vec::new();
+    from_panel2.until(&mut p2_seen, "panel2 ready", |v| v["ready"]["conversation"] == "thr-goal-1");
+    from_panel2.until(&mut p2_seen, "panel2 open", |v| v["open"]["thread"] == "thr-goal-1");
+    let got_goal = from_panel2.until(&mut p2_seen, "reopened paused goal", |v| v["goal"]["status"] == "paused");
+    assert_eq!(got_goal["goal"]["objective"], "Ship goal");
+    ext_send(json!({ "id": 3, "method": "thread/resume", "params": { "threadId": "thr-goal-1" } }));
+    if !p2_seen.iter().any(|v| v["seen"] == true) {
+        from_panel2.until(&mut p2_seen, "panel2 seen", |v| v["seen"] == true);
+    }
+
+    writeln!(win2, "{}", json!({ "goal": "resume", "objective": "Ship goal" })).unwrap();
+    win2.flush().unwrap();
+    from_panel2.until(&mut p2_seen, "panel2 goal resumed active", |v| v["goal"]["status"] == "active");
+
+    writeln!(win2, "{}", json!({ "send": "Resume." })).unwrap();
+    win2.flush().unwrap();
+    let sent_prompt = from_relay.until(&mut ext_seen, "turn/start Resume.", |v| v["method"] == "codex-stand-in/turn-start" && v["params"]["text"] == "Resume.");
+    assert_eq!(sent_prompt["params"]["text"], "Resume.");
+    from_panel2.until(&mut p2_seen, "panel2 sent", |v| v.get("sent").is_some());
+
+    ext_send(json!({ "method": "test/turn-complete", "params": {} }));
+    from_relay.until(&mut ext_seen, "turn2 complete", |v| v["method"] == "turn/completed");
+    writeln!(win2, "{}", json!({ "end": "closed", "why": "test finished" })).unwrap();
+    win2.flush().unwrap();
+    from_panel2.until(&mut p2_seen, "panel2 ended", |v| v.get("ended").is_some());
+    drop(win2);
+    assert!(panel2.wait().unwrap().success());
+    drop(ext_send);
+    drop(ext);
+    assert!(relay.wait().unwrap().success());
+}
+
+#[test]
+fn grok_panel_multi_session_resume_switches_back_and_sends_prompt() {
+    let _guard = GROK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let project = temp.path().join("repo");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    let me = std::env::current_exe().unwrap();
+    std::fs::write(home.join(grok_panel::NAMES), format!("{}\n", me.display())).unwrap();
+    std::env::set_var("ENTOMATICA_HOME", &home);
+
+    let run_cli = |args: &[&str]| {
+        let mut cmd = Command::new(CLI);
+        no_window(&mut cmd);
+        let out = cmd
+            .args(["--project", project.to_str().unwrap()])
+            .args(args)
+            .env("ENTOMATICA_HOME", &home)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "cli {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    run_cli(&["init", "1"]);
+    run_cli(&["add", "--provider", "grok", "--place", "panel", "--prompt", "Initial", "Grok switch"]);
+    let db = rusqlite::Connection::open(project.join(".entomatica").join("board.sqlite3")).unwrap();
+    db.execute("UPDATE tasks SET state='review', attempt=1, session='sess-a' WHERE id=1", []).unwrap();
+    drop(db);
+
+    let mut relay_cmd = Command::new(RELAY);
+    no_window(&mut relay_cmd);
+    let mut relay = relay_cmd
+        .args(["agent", "-q", "--include-ignored", "--exact", "grok_stand_in", "--nocapture", "stdio"])
+        .env("ENTOMATICA_HOME", &home)
+        .env("PANELS_EXTRA_STAND_IN", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let mut ext = relay.stdin.take().unwrap();
+    let from_relay = Lines::spawn(relay.stdout.take().unwrap());
+    let mut ext_seen = Vec::new();
+    let mut ext_send = |v: &str| {
+        ext.write_all(v.as_bytes()).unwrap();
+        ext.write_all(b"\n").unwrap();
+        ext.flush().unwrap();
+    };
+    from_relay.until(&mut ext_seen, "grok stand-in ready", |v| v["method"] == "stand-in/ready");
+    ext_send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}"#);
+    from_relay.until(&mut ext_seen, "initialize answer", |v| v["id"] == 1);
+
+    // Load sess-a first, then create new-1 so sess-a is known in sessions while new-1 is active in front.
+    ext_send(r#"{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"sess-a","cwd":"/w","mcpServers":[]}}"#);
+    from_relay.until(&mut ext_seen, "sess-a loaded", |v| v["id"] == 2);
+    ext_send(r#"{"jsonrpc":"2.0","id":3,"method":"session/new","params":{"cwd":"/w","mcpServers":[]}}"#);
+    let created = from_relay.until(&mut ext_seen, "new-1 created", |v| v["id"] == 3);
+    assert_eq!(created["result"]["sessionId"], "new-1");
+
+    let window = std::process::id();
+    let file = grok_panel::announced(window).unwrap();
+    let deadline = Instant::now() + WAIT;
+    while !file.exists() {
+        assert!(Instant::now() < deadline, "no grok relay announcement");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    run_cli(&["requeue", "1"]);
+    run_cli(&["start", "1"]);
+    let mut panel_cmd = Command::new(CLI);
+    no_window(&mut panel_cmd);
+    let mut panel = panel_cmd
+        .args(["--project", project.to_str().unwrap(), "panel", "1", "--window", &window.to_string()])
+        .env("ENTOMATICA_HOME", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let mut win_in = panel.stdin.take().unwrap();
+    let from_panel = Lines::spawn(panel.stdout.take().unwrap());
+    let mut p_seen = Vec::new();
+    from_panel.until(&mut p_seen, "grok panel ready", |v| v["ready"]["conversation"] == "sess-a");
+    let open = from_panel.until(&mut p_seen, "grok panel open resume=true", |v| v.get("open").is_some());
+    assert_eq!(open["open"], json!({ "session": "sess-a", "resume": true }));
+
+    // Extension calls session/new (matching grok.newSession); relay rewrites it to session/load for sess-a.
+    ext_send(r#"{"jsonrpc":"2.0","id":4,"method":"session/new","params":{"cwd":"/w","mcpServers":[]}}"#);
+    let switched = from_relay.until(&mut ext_seen, "session/new rewritten to load sess-a", |v| v["id"] == 4);
+    assert_eq!(switched["result"]["sessionId"], "sess-a");
+    from_panel.until(&mut p_seen, "grok panel seen", |v| v["seen"] == true);
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let shown: Value = serde_json::from_str(&run_cli(&["show", "1", "--json"])).unwrap();
+        if shown["task"]["attention"] == "idle" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "grok panel did not record attention=idle after seen");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Window sends "Resume." and relay quotes it to the extension and delivers it to grok_stand_in.
+    writeln!(win_in, "{}", json!({ "send": "Resume." })).unwrap();
+    win_in.flush().unwrap();
+    let quoted = from_relay.until(&mut ext_seen, "quoted Resume. prompt", |v| {
+        v["method"] == "session/update" && v["params"]["sessionId"] == "sess-a"
+            && v["params"]["update"]["content"]["text"].as_str().is_some_and(|t| t.contains("Resume."))
+    });
+    assert_eq!(quoted["params"]["update"]["content"]["text"], "\n\n> From the Entomatica board:\n> Resume.\n\n");
+    let sent = from_panel.until(&mut p_seen, "grok panel sent", |v| v.get("sent").is_some());
+    assert_eq!(sent["sent"]["session"], "sess-a");
+
+    writeln!(win_in, "{}", json!({ "end": "closed", "why": "test finished" })).unwrap();
+    win_in.flush().unwrap();
+    from_panel.until(&mut p_seen, "grok panel ended", |v| v.get("ended").is_some());
+    drop(win_in);
+    assert!(panel.wait().unwrap().success());
     drop(ext_send);
     drop(ext);
     assert!(relay.wait().unwrap().success());

@@ -39,6 +39,8 @@ pub(crate) struct Entry {
     pub(crate) bundle_digest: String,
     #[serde(default)]
     pub(crate) has_bundle: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) linked_dir: Option<String>,
     pub(crate) state: String,
     pub(crate) enabled: bool,
     pub(crate) auto_start: bool,
@@ -89,10 +91,33 @@ fn installed_base() -> Result<PathBuf> {
 }
 
 pub(crate) fn installed_root(entry: &Entry) -> Option<PathBuf> {
+    if let Some(ref linked) = entry.linked_dir {
+        let p = PathBuf::from(linked);
+        if p.is_absolute() && !path::is_unc_path(&p) {
+            return Some(p);
+        }
+        return None;
+    }
     if !entry.has_bundle || !manifest::valid_id(&entry.id) || !manifest::valid_version(&entry.version) {
         return None;
     }
     installed_base().ok().map(|b| b.join(&entry.id).join(&entry.version))
+}
+
+pub(crate) fn grant_stamp(id: &str) -> Option<(Option<std::time::SystemTime>, Option<std::time::SystemTime>)> {
+    let reg_mt = registry_file().ok().and_then(|p| fs::metadata(p).ok()).and_then(|m| m.modified().ok());
+    let grant_mt = grant_file(id).ok().and_then(|p| fs::metadata(p).ok()).and_then(|m| m.modified().ok());
+    Some((reg_mt, grant_mt))
+}
+
+pub(crate) fn auto_start_ids() -> Result<Vec<String>> {
+    let reg = read_registry()?;
+    Ok(reg
+        .addons
+        .values()
+        .filter(|e| e.enabled && e.auto_start && e.mode != Mode::Companion)
+        .map(|e| e.id.clone())
+        .collect())
 }
 
 fn lock_registry() -> Result<File> {
@@ -478,6 +503,44 @@ pub(crate) fn install(dir: &Path) -> Result<Value> {
         None => (Vec::new(), now),
     };
 
+    // Preserve existing grants, enabled state, auto_start, board_scope, and retention when
+    // upgrading without requiring re-approval (same publisher key, no newly required caps).
+    let existing_grant = read_grant_opt(&manifest.id)?;
+    let next_epoch = existing_grant
+        .as_ref()
+        .map_or(1, |g| g.grant_epoch.saturating_add(1));
+    let keep_prev = existing_grant
+        .as_ref()
+        .is_some_and(|prev| !grants::requires_reapproval(prev, &manifest, &prev.granted));
+
+    let (enabled, auto_start, granted, board_scope, retention) = if keep_prev {
+        let prev = existing_grant.as_ref().unwrap();
+        let ret = if RETENTIONS.contains(&prev.retention.as_str())
+            && (manifest.storage.retention_options.is_empty()
+                || manifest.storage.retention_options.contains(&prev.retention))
+        {
+            prev.retention.clone()
+        } else {
+            default_retention_for(&manifest)
+        };
+        (
+            prev.enabled,
+            prev.auto_start,
+            prev.granted.clone(),
+            prev.board_scope.clone(),
+            ret,
+        )
+    } else {
+        (
+            false,
+            false,
+            Vec::new(),
+            BoardScope::Specific(Vec::new()),
+            default_retention_for(&manifest),
+        )
+    };
+
+    let state = if enabled { "enabled" } else { "installed" }.to_owned();
     let entry = Entry {
         id: manifest.id.clone(),
         name: manifest.name.clone(),
@@ -489,34 +552,22 @@ pub(crate) fn install(dir: &Path) -> Result<Value> {
         manifest_digest: manifest_digest.clone(),
         bundle_digest: bundle_digest.clone(),
         has_bundle: true,
-        state: "installed".to_owned(),
-        enabled: false,
-        auto_start: false,
+        linked_dir: None,
+        state: state.clone(),
+        enabled,
+        auto_start,
         installed_at,
         updated_at: now,
         history,
     };
 
-    // Installing/updating never grants capabilities automatically; always keep disabled until user enables.
-    let existing_grant = read_grant_opt(&manifest.id)?;
-    let next_epoch = existing_grant
-        .as_ref()
-        .map_or(1, |g| g.grant_epoch.saturating_add(1));
-    let mut granted = Vec::new();
-    let board_scope = BoardScope::Specific(Vec::new());
-    let retention = default_retention_for(&manifest);
-    if let Some(prev) = &existing_grant {
-        if !grants::requires_reapproval(prev, &manifest, &prev.granted) {
-            granted = prev.granted.clone();
-        }
-    }
     let grant = GrantRecord {
         addon_id: manifest.id.clone(),
         manifest_digest: manifest_digest.clone(),
         publisher_key: manifest.publisher.ed25519.clone(),
         grant_epoch: next_epoch,
-        enabled: false,
-        auto_start: false,
+        enabled,
+        auto_start,
         granted,
         board_scope,
         retention: retention.clone(),
@@ -534,6 +585,7 @@ pub(crate) fn install(dir: &Path) -> Result<Value> {
         "mode": manifest.mode,
         "publisher": manifest.publisher,
         "unsigned": unsigned,
+        "linked": false,
         "manifest_digest": manifest_digest,
         "bundle_digest": bundle_digest,
         "requires": manifest.requires,
@@ -541,8 +593,157 @@ pub(crate) fn install(dir: &Path) -> Result<Value> {
         "ui": manifest.ui,
         "storage": manifest.storage,
         "retention": retention,
-        "state": "installed",
-        "enabled": false,
+        "state": state,
+        "enabled": enabled,
+        "auto_start": auto_start,
+        "grant_epoch": next_epoch
+    }))
+}
+
+/// Registers a local development add-on directory by path without copying its bundle.
+/// Manifests are re-validated cleanly on every load so edits take effect without reinstalling.
+pub(crate) fn link(dir: &Path) -> Result<Value> {
+    let canon = fs::canonicalize(dir)
+        .with_context(|| format!("resolving add-on directory {}", dir.display()))?;
+    ensure!(!path::is_unc_path(&canon), "Add-on directory must be a local path");
+    ensure!(canon.is_dir(), "Add-on path must be a directory");
+
+    let manifest_path = canon.join("manifest.json");
+    ensure!(
+        manifest_path.is_file(),
+        "Add-on directory is missing manifest.json"
+    );
+    ensure!(
+        !path::is_symlink_or_reparse(&manifest_path),
+        "Refusing to read symlinked manifest.json"
+    );
+    let manifest_bytes = fsx::read_capped(&manifest_path, MANIFEST_MAX_BYTES)?;
+    let manifest = manifest::parse_manifest(&manifest_bytes)?;
+    let manifest_digest = sha256_bytes_hex(&manifest_bytes);
+
+    for (target, rel) in &manifest.entry {
+        let p = canon.join(rel);
+        ensure!(
+            path::path_inside(&p, &canon) && p.is_file(),
+            "Declared entry for {target} is missing from directory: {rel}"
+        );
+    }
+    for panel in &manifest.ui.panels {
+        let p = canon.join(&panel.entry);
+        ensure!(
+            path::path_inside(&p, &canon) && p.is_file(),
+            "Declared UI panel entry '{}' is missing from directory: {}",
+            panel.id,
+            panel.entry
+        );
+    }
+
+    let _lock = lock_registry()?;
+    let mut reg = read_registry()?;
+    let now = time::now_u64();
+    let (history, installed_at) = match reg.addons.get(&manifest.id) {
+        Some(prev) => {
+            let mut h = prev.history.clone();
+            if prev.version != manifest.version && !h.contains(&prev.version) {
+                h.push(prev.version.clone());
+            }
+            (h, prev.installed_at)
+        }
+        None => (Vec::new(), now),
+    };
+
+    let existing_grant = read_grant_opt(&manifest.id)?;
+    let next_epoch = existing_grant
+        .as_ref()
+        .map_or(1, |g| g.grant_epoch.saturating_add(1));
+    let keep_prev = existing_grant
+        .as_ref()
+        .is_some_and(|prev| !grants::requires_reapproval(prev, &manifest, &prev.granted));
+
+    let (enabled, auto_start, granted, board_scope, retention) = if keep_prev {
+        let prev = existing_grant.as_ref().unwrap();
+        let ret = if RETENTIONS.contains(&prev.retention.as_str())
+            && (manifest.storage.retention_options.is_empty()
+                || manifest.storage.retention_options.contains(&prev.retention))
+        {
+            prev.retention.clone()
+        } else {
+            default_retention_for(&manifest)
+        };
+        (
+            prev.enabled,
+            prev.auto_start,
+            prev.granted.clone(),
+            prev.board_scope.clone(),
+            ret,
+        )
+    } else {
+        (
+            false,
+            false,
+            Vec::new(),
+            BoardScope::Specific(Vec::new()),
+            default_retention_for(&manifest),
+        )
+    };
+
+    let state = if enabled { "enabled" } else { "installed" }.to_owned();
+    let canon_str = canon.to_string_lossy().into_owned();
+    let entry = Entry {
+        id: manifest.id.clone(),
+        name: manifest.name.clone(),
+        version: manifest.version.clone(),
+        description: manifest.description.clone(),
+        mode: manifest.mode,
+        publisher: manifest.publisher.clone(),
+        unsigned: true,
+        manifest_digest: manifest_digest.clone(),
+        bundle_digest: manifest_digest.clone(),
+        has_bundle: false,
+        linked_dir: Some(canon_str.clone()),
+        state: state.clone(),
+        enabled,
+        auto_start,
+        installed_at,
+        updated_at: now,
+        history,
+    };
+
+    let grant = GrantRecord {
+        addon_id: manifest.id.clone(),
+        manifest_digest: manifest_digest.clone(),
+        publisher_key: manifest.publisher.ed25519.clone(),
+        grant_epoch: next_epoch,
+        enabled,
+        auto_start,
+        granted,
+        board_scope,
+        retention: retention.clone(),
+    };
+
+    write_grant(&grant)?;
+    reg.addons.insert(manifest.id.clone(), entry);
+    write_registry(&reg)?;
+
+    Ok(json!({
+        "id": manifest.id,
+        "name": manifest.name,
+        "version": manifest.version,
+        "description": manifest.description,
+        "mode": manifest.mode,
+        "publisher": manifest.publisher,
+        "unsigned": true,
+        "linked": true,
+        "install_dir": canon_str,
+        "manifest_digest": manifest_digest,
+        "requires": manifest.requires,
+        "optional": manifest.optional,
+        "ui": manifest.ui,
+        "storage": manifest.storage,
+        "retention": retention,
+        "state": state,
+        "enabled": enabled,
+        "auto_start": auto_start,
         "grant_epoch": next_epoch
     }))
 }
@@ -563,12 +764,15 @@ pub(crate) fn load_installed(id: &str) -> Result<(Entry, Manifest, GrantRecord)>
         "Refusing to read symlinked installed manifest"
     );
     let m_bytes = fsx::read_capped(&m_path, MANIFEST_MAX_BYTES)?;
-    let actual_digest = sha256_bytes_hex(&m_bytes);
-    ensure!(
-        actual_digest == entry.manifest_digest,
-        "Installed manifest digest mismatch for {id}"
-    );
+    if entry.linked_dir.is_none() {
+        let actual_digest = sha256_bytes_hex(&m_bytes);
+        ensure!(
+            actual_digest == entry.manifest_digest,
+            "Installed manifest digest mismatch for {id}"
+        );
+    }
     let m = manifest::parse_manifest(&m_bytes)?;
+    ensure!(m.id == entry.id, "Manifest ID mismatch for linked add-on {id}");
     let grant = read_grant_opt(id)?.unwrap_or_else(|| GrantRecord {
         addon_id: id.to_owned(),
         manifest_digest: entry.manifest_digest.clone(),
@@ -600,11 +804,23 @@ pub(crate) fn enable(
     let root = installed_root(entry)
         .with_context(|| format!("Add-on {id} has no installed bundle directory"))?;
     let m_bytes = fsx::read_capped(&root.join("manifest.json"), MANIFEST_MAX_BYTES)?;
-    ensure!(
-        sha256_bytes_hex(&m_bytes) == entry.manifest_digest,
-        "Installed manifest digest mismatch for {id}"
-    );
+    let actual_digest = sha256_bytes_hex(&m_bytes);
+    if entry.linked_dir.is_none() {
+        ensure!(
+            actual_digest == entry.manifest_digest,
+            "Installed manifest digest mismatch for {id}"
+        );
+    } else {
+        entry.manifest_digest = actual_digest;
+    }
     let m = manifest::parse_manifest(&m_bytes)?;
+    ensure!(m.id == entry.id, "Manifest ID mismatch for add-on {id}");
+    if entry.linked_dir.is_some() {
+        entry.name = m.name.clone();
+        entry.version = m.version.clone();
+        entry.description = m.description.clone();
+        entry.mode = m.mode;
+    }
 
     let declared: BTreeSet<Capability> = m.requires.iter().chain(&m.optional).copied().collect();
     let mut granted: Vec<Capability> = Vec::new();
@@ -650,12 +866,12 @@ pub(crate) fn enable(
         BoardScope::Specific(vec![bid.to_owned()])
     } else if let Some(prev) = &existing {
         match &prev.board_scope {
-            BoardScope::All if seen.contains(&Capability::BoardMulti) => BoardScope::All,
-            BoardScope::Specific(list) => BoardScope::Specific(list.clone()),
-            BoardScope::All => BoardScope::Specific(Vec::new()),
+            BoardScope::All => BoardScope::All,
+            BoardScope::Specific(list) if !list.is_empty() => BoardScope::Specific(list.clone()),
+            BoardScope::Specific(_) => BoardScope::All,
         }
     } else {
-        BoardScope::Specific(Vec::new())
+        BoardScope::All
     };
 
     let chosen_retention = match retention {
@@ -843,6 +1059,7 @@ pub(crate) fn uninstall(id: &str, delete_data: bool) -> Result<Value> {
 
 pub(crate) fn list() -> Result<Value> {
     let reg = read_registry()?;
+    let live_statuses = super::supervisor::live_status_map();
     let mut items = Vec::with_capacity(reg.addons.len());
     for entry in reg.addons.values() {
         let grant = read_grant_opt(&entry.id).ok().flatten();
@@ -852,16 +1069,32 @@ pub(crate) fn list() -> Result<Value> {
             .and_then(|r| fsx::read_capped(&r.join("manifest.json"), MANIFEST_MAX_BYTES).ok())
             .and_then(|b| manifest::parse_manifest(&b).ok());
         let install_dir = root.map(|p| p.to_string_lossy().into_owned());
+        let live = live_statuses.get(&entry.id);
+        let runtime_state = live
+            .and_then(|v| v.get("state").and_then(Value::as_str))
+            .unwrap_or(entry.state.as_str());
         items.push(json!({
             "id": entry.id,
-            "name": entry.name,
-            "version": entry.version,
-            "description": entry.description,
-            "mode": entry.mode,
+            "name": manifest.as_ref().map_or(entry.name.as_str(), |m| m.name.as_str()),
+            "version": manifest.as_ref().map_or(entry.version.as_str(), |m| m.version.as_str()),
+            "description": manifest.as_ref().map_or(entry.description.as_str(), |m| m.description.as_str()),
+            "mode": manifest.as_ref().map_or(entry.mode, |m| m.mode),
             "publisher": entry.publisher,
             "unsigned": entry.unsigned,
+            "linked": entry.linked_dir.is_some(),
             "manifest_digest": entry.manifest_digest,
-            "state": entry.state,
+            "state": runtime_state,
+            "running": live.and_then(|v| v.get("running").and_then(Value::as_bool)).unwrap_or(false),
+            "pid": live.and_then(|v| v.get("pid").cloned()).unwrap_or(Value::Null),
+            "started_at": live.and_then(|v| v.get("started_at").cloned()).unwrap_or(Value::Null),
+            "last_error": live.and_then(|v| v.get("last_error").cloned()).unwrap_or(Value::Null),
+            "stderr_lines": live.and_then(|v| v.get("stderr_lines").and_then(Value::as_u64)).unwrap_or(0),
+            "web_url": live.and_then(|v| v.get("web_url").cloned()).unwrap_or(Value::Null),
+            "connected": live.and_then(|v| v.get("connected").and_then(Value::as_bool)).unwrap_or(false),
+            "lag": live.and_then(|v| v.get("lag").and_then(Value::as_u64)).unwrap_or(0),
+            "accepted": live.and_then(|v| v.get("accepted").and_then(Value::as_u64)).unwrap_or(0),
+            "dropped": live.and_then(|v| v.get("dropped").and_then(Value::as_u64)).unwrap_or(0),
+            "restarts": live.and_then(|v| v.get("restarts").and_then(Value::as_u64)).unwrap_or(0),
             "enabled": entry.enabled,
             "auto_start": entry.auto_start,
             "requires": manifest.as_ref().map(|m| &m.requires).cloned().unwrap_or_default(),
@@ -1030,6 +1263,105 @@ mod tests {
 
         uninstall("example.panel-meta", false)?;
         assert!(!rt_json.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn upgrade_preserves_grants_when_no_reapproval_and_link_registers_dev_dir() -> Result<()> {
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = RestoreHome(std::env::var_os("ENTOMATICA_HOME"));
+        let tmp = tempfile::tempdir()?;
+        let home = tmp.path().canonicalize()?;
+        std::env::set_var("ENTOMATICA_HOME", &home);
+
+        let bundle = tmp.path().join("bundle");
+        fs::create_dir_all(&bundle)?;
+        let mk_manifest = |ver: &str, req: Value| {
+            serde_json::to_vec_pretty(&json!({
+                "schema": 2,
+                "id": "example.upgrade-test",
+                "name": "Upgrade Test",
+                "version": ver,
+                "description": "Upgrade preservation test",
+                "publisher": { "name": "Test", "ed25519": null },
+                "mode": "companion",
+                "requires": req,
+                "optional": ["board.multi"],
+                "storage": { "requested": true, "retention_options": ["volatile", "30d"], "default_retention": "30d" }
+            }))
+            .unwrap()
+        };
+
+        fs::write(bundle.join("manifest.json"), mk_manifest("1.0.0", json!(["telemetry.lifecycle"])))?;
+        install(&bundle)?;
+        let enabled = enable(
+            "example.upgrade-test",
+            &["telemetry.lifecycle".into(), "board.multi".into()],
+            false,
+            None,
+            true,
+            Some("30d"),
+        )?;
+        assert_eq!(enabled["enabled"], true);
+        assert_eq!(enabled["auto_start"], true);
+        assert_eq!(enabled["board_scope"]["kind"], "all");
+
+        // Patch upgrade with identical caps must preserve enabled, auto_start, board_scope, and retention.
+        fs::write(bundle.join("manifest.json"), mk_manifest("1.0.1", json!(["telemetry.lifecycle"])))?;
+        let upgraded = install(&bundle)?;
+        assert_eq!(upgraded["enabled"], true);
+        assert_eq!(upgraded["auto_start"], true);
+        assert_eq!(upgraded["state"], "enabled");
+        let (_, _, g) = load_installed("example.upgrade-test")?;
+        assert!(g.enabled);
+        assert!(g.auto_start);
+        assert_eq!(g.board_scope, BoardScope::All);
+        assert_eq!(g.retention, "30d");
+
+        // Upgrade requesting a NEW required capability must fail-closed and require re-approval.
+        fs::write(
+            bundle.join("manifest.json"),
+            mk_manifest("2.0.0", json!(["telemetry.lifecycle", "board.tasks"])),
+        )?;
+        let major = install(&bundle)?;
+        assert_eq!(major["enabled"], false);
+        assert_eq!(major["auto_start"], false);
+        assert_eq!(major["state"], "installed");
+
+        // Link dev directory without copying bundle, editing manifest live without digest errors.
+        let dev_dir = tmp.path().join("dev-addon");
+        fs::create_dir_all(dev_dir.join("ui"))?;
+        fs::write(dev_dir.join("ui/index.html"), "<html></html>")?;
+        fs::write(dev_dir.join("addon.js"), "console.log('ok');\n")?;
+        fs::write(
+            dev_dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&json!({
+                "schema": 2,
+                "id": "example.linked-dev",
+                "name": "Linked Dev",
+                "version": "0.1.0",
+                "description": "Linked test",
+                "publisher": { "name": "Test", "ed25519": null },
+                "mode": "hybrid",
+                "entry": { "node": "addon.js" },
+                "requires": ["board.tasks", "ui.panel"],
+                "optional": [],
+                "ui": {
+                    "panels": [{ "id": "main", "title": "Main", "entry": "ui/index.html", "default_placement": "floating", "placements": ["floating", "tab"] }]
+                },
+                "storage": { "requested": false, "retention_options": ["volatile"], "default_retention": "volatile" }
+            }))?,
+        )?;
+        let linked = link(&dev_dir)?;
+        assert_eq!(linked["linked"], true);
+        let (_, m1, _) = load_installed("example.linked-dev")?;
+        assert_eq!(m1.version, "0.1.0");
+
+        // Live edit manifest version on disk -> load_installed re-reads cleanly!
+        let edited = fs::read_to_string(dev_dir.join("manifest.json"))?.replace("0.1.0", "0.1.1");
+        fs::write(dev_dir.join("manifest.json"), edited)?;
+        let (_, m2, _) = load_installed("example.linked-dev")?;
+        assert_eq!(m2.version, "0.1.1");
         Ok(())
     }
 }

@@ -45,8 +45,8 @@ pub(crate) fn encode(value: &Value) -> Result<Vec<u8>> {
 }
 
 /// Strictly decodes a JSON object from raw bytes, rejecting duplicate keys at every depth
-/// (including escaped Unicode aliases), floats, out-of-range integers, deep nesting, and
-/// trailing tokens.
+/// (including escaped Unicode aliases), non-finite floats, out-of-range integers, deep nesting,
+/// and trailing tokens.
 pub(crate) fn decode_object_no_dups(bytes: &[u8]) -> Result<Value> {
     let mut parser = serde_json::Deserializer::from_slice(bytes);
     let value = Depth(MAX_DEPTH)
@@ -122,6 +122,15 @@ impl<'de> Visitor<'de> for Depth {
         Ok(Value::from(n))
     }
 
+    fn visit_f64<E: Error>(self, n: f64) -> Result<Value, E> {
+        if !n.is_finite() {
+            return Err(E::custom(INVALID));
+        }
+        serde_json::Number::from_f64(n)
+            .map(Value::Number)
+            .ok_or_else(|| E::custom(INVALID))
+    }
+
     fn visit_str<E: Error>(self, s: &str) -> Result<Value, E> {
         Ok(Value::from(s))
     }
@@ -164,18 +173,30 @@ mod tests {
         assert!(read_frame(&mut full.as_slice()).is_err());
         assert!(decode(&full).is_err());
 
-        // Signed integers inside JS-safe bounds are accepted.
+        // Signed integers inside JS-safe bounds and finite floats are accepted.
         assert_eq!(decode(b"{\"n\":-1,\"lo\":-9007199254740991,\"hi\":9007199254740991}\n")?, json!({
             "n": -1,
             "lo": -9_007_199_254_740_991i64,
             "hi": 9_007_199_254_740_991u64
         }));
+        assert_eq!(
+            decode(b"{\"pct\":12.5,\"neg\":-0.25,\"zero\":0.0,\"exp\":1.5e2}\n")?,
+            json!({
+                "pct": 12.5,
+                "neg": -0.25,
+                "zero": 0.0,
+                "exp": 150.0
+            })
+        );
 
         for invalid in [
             b"{}".as_slice(),
             b"[]\n",
             b"{}\n{}\n",
-            b"{\"n\":1.0}\n",
+            b"{\"n\":NaN}\n",
+            b"{\"n\":Infinity}\n",
+            b"{\"n\":-Infinity}\n",
+            b"{\"n\":1e309}\n",
             b"{\"n\":-9007199254740992}\n",
             b"{\"n\":9007199254740992}\n",
             b"{\"k\":\"\xff\"}\n",

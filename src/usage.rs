@@ -287,8 +287,25 @@ fn ask(provider: &str, account: &str) -> Answer {
             Answer { who: Ok(Who { signed_in: windows.is_ok().then_some(true), email, ..Who::default() }), windows, models: None }
         }
         "antigravity" => {
-            let windows = Talk::start(provider, &["usage", "--json"], account).and_then(Talk::all).and_then(|p| read_agy_usage(&p));
-            let email = if windows.is_ok() { crate::identity::read_antigravity_identity_from_dirs(&crate::identity::default_antigravity_log_dirs()).email.unwrap_or_default() } else { String::new() };
+            let (windows, status_email) = thread::scope(|scope| {
+                let win_h = scope.spawn(|| {
+                    Talk::start(provider, &["usage", "--json"], account).and_then(Talk::all).and_then(|p| read_agy_usage(&p))
+                });
+                let who_h = scope.spawn(|| {
+                    Talk::start(provider, &["login", "--status"], account)
+                        .and_then(Talk::all)
+                        .ok()
+                        .and_then(|p| crate::identity::parse_agy_status_email(&p))
+                });
+                let windows = win_h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("usage worker panicked")));
+                let status_email = who_h.join().ok().flatten();
+                (windows, status_email)
+            });
+            let email = if windows.is_ok() {
+                status_email
+                    .or_else(|| crate::identity::read_antigravity_identity_from_dirs(&crate::identity::default_antigravity_log_dirs()).email)
+                    .unwrap_or_default()
+            } else { String::new() };
             Answer { who: Ok(Who { signed_in: windows.is_ok().then_some(true), email, ..Who::default() }), windows, models: None }
         }
         other => {

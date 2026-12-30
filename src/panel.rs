@@ -369,6 +369,7 @@ impl<'a, D: PanelDriver> RelayOwner<'a, D> {
         loop {
             if waits && self.seen {
                 waits = false;
+                self.emit(&json!({ "seen": true }));
                 self.record(&Told {
                     reopened: true,
                     note: json!({ "event": "PanelState", "state": "idle", "panel": true }).to_string(),

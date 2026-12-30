@@ -52,7 +52,7 @@ Entomatica   |   a board of interactive agent sessions that needs no editor
 Board
   init [LIMIT] | setup [DIR] [--remote URL] [--no-board] [--json] | trust | limit N
   list [--json] | watch | follow [--events N] | doctor [--json] | report [--json]
-  addons describe | addons inspect < manifest.json | addons list | addons install DIR
+  addons describe | addons inspect < manifest.json | addons list | addons install DIR | addons link DIR
   addons enable ID [--grant CAP]... [--all-boards | --board BOARD_ID] [--auto-start] [--keep RETENTION]
   addons disable ID | start ID | stop ID | grants [ID] | status [ID] | revoke ID | purge-data ID | uninstall ID [--delete-data] | bus
   measure describe | fields | status | pause | resume | stop | delete | export [--events]
@@ -88,7 +88,7 @@ Tasks
   context obsidian scan|link|create|unlink ... | context asana workspaces|projects|tasks|link|unlink ...
 
 Sessions, Models, Helpers, Accounts & Parity
-  start ID|next [--detach] [--anyway] [-- PROG ...] | run ID|next [--anyway] [-- PROG ...]
+  start ID|next [--detach] [--anyway] [--resume-prompt T|--resume-prompt-file F] [-- PROG ...] | run ID|next [--anyway] [-- PROG ...]
   consult --provider P [--model M] [--effort E] [--account A] [--permission PERM] (--prompt-file F|--prompt T) [--timeout S] [--keep] [TITLE]
       (from a session: opens a subtask, waits for its answer and prints it) | consult --again ID [--timeout S] [--keep]
   attach ID [--frames [--history N]] | type ID [--text T|--text-file F] [--key K]... [--enter] (held, or Claude panel --text T --enter)
@@ -98,7 +98,7 @@ Sessions, Models, Helpers, Accounts & Parity
   refine --draft-file F [--answers-file A] [--result-file R] [--provider P] [--account A] [--model M] [--effort E] [--pause]
   helpers list|show NAME|replay NAME|regression [--dir DIR] [--json]
   account list|usage --json | account sync [--provider P [--account A]] [--fresh S] [--json]
-  account new|add|remove NAME --provider P [--dir DIR] | account login|logout --provider P [--account A] [--pause]
+  account new|add|remove NAME --provider P [--dir DIR] | account login|logout --provider P [--account A] [--remote|--browser] [--pause]
   account move --provider P (--account A|--own) (--up|--down) | account limits [--json] | account limits forget --provider P [--account A]
   usage daily [--days N] [--json] | look [--set-file F|--reset] | look parts [--json] | look get ID | set ID V ... | unset ID ...
   pref [KEY [--value V|--value-file F|--clear]]
@@ -356,7 +356,7 @@ fn project(named: Option<PathBuf>, creating: bool) -> Result<PathBuf> {
     Ok(proj)
 }
 
-fn planned_task(db: &mut Board, mut task: Task, shown: Shown) -> Result<(provider::Plan, u32)> {
+fn planned_task(db: &mut Board, mut task: Task, shown: Shown, resume_prompt: Option<&str>) -> Result<(provider::Plan, u32)> {
     home::require(db)?;
     let id = task.id;
     ensure!(task.state == "queued", "Task #{id} is {}. Only a queued task can start", task.state);
@@ -381,12 +381,15 @@ fn planned_task(db: &mut Board, mut task: Task, shown: Shown) -> Result<(provide
     let (runs, note) = models::started_checked(db, &task, db.fact(task.id, "allow_unlisted")?.as_deref() == Some("1"))?;
     if let Some(n) = note { eprintln!("{n}"); }
     task.model = runs;
-    Ok((provider::plan(db, &task, shown)?, task.attempt))
+    Ok((provider::plan_with_resume(db, &task, shown, resume_prompt)?, task.attempt))
 }
 
-fn begin_task(db: &mut Board, task: &Task, detach: bool, tail: Option<Vec<OsString>>) -> Result<u8> {
+fn begin_task(db: &mut Board, task: &Task, detach: bool, tail: Option<Vec<OsString>>, resume_prompt: Option<&str>) -> Result<u8> {
     let id = task.id;
     horizon::observe_started_warn(db, id);
+    if resume_prompt.is_some() && task.place == "panel" {
+        bail!("Task #{id} opens in a panel; --resume-prompt applies to terminal and held sessions");
+    }
     match (tail, task.place.as_str()) {
         (Some(_), "panel") => bail!("Task #{id} opens in its provider's panel, which starts the provider itself. Leave out the program, or change where it opens with  entomatica edit {id} --place held"),
         (Some(tail), _) => {
@@ -398,9 +401,9 @@ fn begin_task(db: &mut Board, task: &Task, detach: bool, tail: Option<Vec<OsStri
             session::start(db, hold::Spec { id: Some(id), program, args, ..hold::Spec::default() }, detach)
         }
         (None, "panel") => { home::require(db)?; session::ticket(db, id) }
-        (None, "terminal") if !detach => { let (p, a) = planned_task(db, task.clone(), Shown::Terminal)?; session::run(db, Some(id), Program::Planned(p, a)) }
+        (None, "terminal") if !detach => { let (p, a) = planned_task(db, task.clone(), Shown::Terminal, resume_prompt)?; session::run(db, Some(id), Program::Planned(p, a)) }
         (None, _) => {
-            let (p, a) = planned_task(db, task.clone(), Shown::Held)?;
+            let (p, a) = planned_task(db, task.clone(), Shown::Held, resume_prompt)?;
             session::start(db, hold::Spec {
                 id: Some(id), attempt: Some(a), program: p.program.to_str().context("The program's path must be text")?.to_owned(),
                 args: p.args, env: p.env, unset: p.unset, session: p.session, ..hold::Spec::default()
@@ -435,7 +438,7 @@ fn delegated_start_task(db: &mut Board, me: u32, task: &Task) -> Result<u8> {
     let res = if task.place == "panel" { home::require(db).and_then(|()| session::ticket(db, id)) } else {
         (|| -> Result<u8> {
             // Plan with ENTOMATICA_TASK intact so home::require enforces RC-01 trust checks.
-            let (p, a) = planned_task(db, task.clone(), Shown::Held)?;
+            let (p, a) = planned_task(db, task.clone(), Shown::Held, None)?;
             let spec = hold::Spec { id: Some(id), attempt: Some(a), delegation_holder: Some(holder), program: p.program.to_str().context("The program's path must be text")?.to_owned(), args: p.args, env: p.env, unset: p.unset, session: p.session, ..hold::Spec::default() };
             // Clear ENTOMATICA_TASK only while spawning the trusted __hold subprocess so direct __hold invocations stay blocked.
             let _clear = clear_task_env();
@@ -575,17 +578,38 @@ fn print_sign_in(row: &Value, accounts: &[home::Account]) {
     if let Some(s) = limits::standing(provider, names.first().copied().filter(|_| !own).unwrap_or_default()) { under(format!("seen at a limit {}: {}", ago(s.at), view::clean(&s.text))); }
 }
 
-fn sign(provider: &str, account: &str, out: bool) -> Result<u8> {
+fn sign(provider: &str, account: &str, out: bool, remote_override: Option<bool>) -> Result<u8> {
     let (dir, found) = (limits::of(provider, account)?, provider::located(provider)?);
-    let (shown, args) = program::line(&found, &provider::signing(provider, out, &dir))?;
+    let remote = !out && remote_override.unwrap_or_else(provider::is_remote_login);
+    let (shown, args) = program::line(&found, &provider::signing_for(provider, out, &dir, remote))?;
     let mut cmd = std::process::Command::new(shown);
     cmd.args(args).current_dir(home::user()?);
     provider::as_sign_in(&mut cmd, provider, account)?;
     let who = if account.is_empty() { format!("{provider}'s own sign-in") } else { format!("{account} ({provider})") };
-    println!("{} {who} with {}", if out { "Signing out" } else { "Signing in to" }, found.display());
+    if remote {
+        let mode = match provider {
+            "codex" | "grok" => " (remote/SSH: device code)",
+            "antigravity" => " (remote/SSH: no browser)",
+            _ => " (remote/SSH)",
+        };
+        println!("Signing in to {who} with {}{mode}", found.display());
+        match provider {
+            "codex" | "grok" => println!("Open the link in your local browser and enter the one-time code shown below."),
+            "antigravity" => println!("Open the link in your local browser, then paste the authorization code back into this terminal."),
+            _ => println!("Open the link in your local browser and paste the authorization code back into this terminal if prompted."),
+        }
+    } else {
+        println!("{} {who} with {}", if out { "Signing out" } else { "Signing in to" }, found.display());
+    }
     io::stdout().flush()?;
     let ended = cmd.status().with_context(|| format!("Could not start {}", found.display()))?;
-    if !ended.success() { println!("Its program ended with an error."); }
+    if !ended.success() {
+        println!("Its program ended with an error.");
+        if remote && provider == "codex" {
+            let acct_flag = if account.is_empty() { String::new() } else { format!(" --account {account}") };
+            println!("If device-code sign-in is disabled for your Codex account, enable it in ChatGPT security settings, or forward port 1455 over SSH and run:  entomatica account login --provider codex{acct_flag} --browser");
+        }
+    }
     let accounts = home::accounts()?;
     usage::sync(Some(provider), Some(account), 0)?;
     for row in usage::rows().as_array().into_iter().flatten() { if row["provider"] == provider && row["dir"] == dir.as_str() { print_sign_in(row, &accounts); } }
@@ -593,8 +617,11 @@ fn sign(provider: &str, account: &str, out: bool) -> Result<u8> {
 }
 
 fn cmd_account(args: &[OsString]) -> Result<u8> {
-    let o = Opts::parse(args, &["provider", "dir", "account", "fresh"], &["json", "own", "up", "down", "pause"])?;
+    let o = Opts::parse(args, &["provider", "dir", "account", "fresh"], &["json", "own", "up", "down", "pause", "remote", "browser"])?;
     let req_p = || o.opt_enum("provider", &PROVIDERS, "provider", false)?.context("Name the provider with --provider");
+    if (o.has("remote") || o.has("browser")) && !matches!(o.rest_strs()[..], ["login"]) {
+        bail!("--remote and --browser go with  account login");
+    }
     match o.rest_strs()[..] {
         ["list"] | [] | ["usage"] => {
             let accounts = home::accounts()?;
@@ -643,7 +670,13 @@ fn cmd_account(args: &[OsString]) -> Result<u8> {
             println!("{}", if limits::forget(&p, &acc)? { format!("Forgot the stop noted for {who}.") } else { format!("No stop was noted for {who}.") });
         }
         ["new", name] => { user_only("makes a folder for a new sign-in")?; let p = req_p()?; println!("Made {} for a new {p} sign-in, listed as {name}. Nobody is signed in there yet: sign in with  entomatica account login --provider {p} --account {name}", home::sign_in_new(name, &p)?.display()); }
-        ["login" | "logout"] => { let out = o.rest[0] == "logout"; user_only(if out { "signs a provider out" } else { "signs in to a provider" })?; return paused(o.has("pause"), req_p().and_then(|p| sign(&p, &o.get("account").unwrap_or_default(), out))); }
+        ["login" | "logout"] => {
+            let out = o.rest[0] == "logout";
+            ensure!(!(o.has("remote") && o.has("browser")), "Use --remote or --browser, not both");
+            let remote_override = if o.has("remote") { Some(true) } else if o.has("browser") { Some(false) } else { None };
+            user_only(if out { "signs a provider out" } else { "signs in to a provider" })?;
+            return paused(o.has("pause"), req_p().and_then(|p| sign(&p, &o.get("account").unwrap_or_default(), out, remote_override)));
+        }
         ["move"] => {
             user_only("puts the sign-ins in order")?;
             let (p, acc) = (req_p()?, o.get("account"));
@@ -672,7 +705,7 @@ fn cmd_account(args: &[OsString]) -> Result<u8> {
             let (from, to) = home::sign_in_away(name, &p, now_u64())?;
             println!("Moved {name}'s folder, with its conversations, to {}. It is no longer listed. To bring it back, move it to {}", to.display(), from.display());
         }
-        _ => bail!("Use account list, account usage [--json], account sync [--provider P [--account NAME]] [--fresh SECONDS], account new NAME --provider P, account login --provider P [--account NAME], account logout --provider P [--account NAME], account move --provider P (--account NAME | --own) (--up | --down), account add NAME --provider P [--dir FOLDER], account remove NAME --provider P, account limits [--json] or account limits forget --provider P [--account NAME]"),
+        _ => bail!("Use account list, account usage [--json], account sync [--provider P [--account NAME]] [--fresh SECONDS], account new NAME --provider P, account login --provider P [--account NAME] [--remote|--browser], account logout --provider P [--account NAME], account move --provider P (--account NAME | --own) (--up | --down), account add NAME --provider P [--dir FOLDER], account remove NAME --provider P, account limits [--json] or account limits forget --provider P [--account NAME]"),
     }
     Ok(0)
 }
@@ -925,7 +958,7 @@ fn cmd_add(db: &mut Board, args: &[OsString]) -> Result<u8> {
             db.delegator(me, id)?;
             return delegated_start_task(db, me, &added);
         }
-        let res = begin_task(db, &added, added.place != "terminal", None);
+        let res = begin_task(db, &added, added.place != "terminal", None, None);
         return started(db, Some(id), res);
     }
     Ok(0)
@@ -1102,15 +1135,15 @@ fn cmd_errors(db: &Board, args: &[OsString]) -> Result<()> {
     })
 }
 
-fn launch_task(db: &mut Board, word: &str, anyway: bool, detach: bool, tail: Option<Vec<OsString>>, force_terminal: bool) -> Result<u8> {
+fn launch_task(db: &mut Board, word: &str, anyway: bool, detach: bool, tail: Option<Vec<OsString>>, force_terminal: bool, resume_prompt: Option<&str>) -> Result<u8> {
     let (id, caller) = (chosen(db, word)?, own_checked()?);
     let task = db.task(id)?;
     check_launch_guards(db, &task, anyway)?;
     if let Some(me) = caller { db.delegator(me, id)?; return delegated_start_task(db, me, &task); }
     let res = if force_terminal {
-        planned_task(db, task, Shown::Terminal).and_then(|(p, a)| session::run(db, Some(id), Program::Planned(p, a)))
+        planned_task(db, task, Shown::Terminal, None).and_then(|(p, a)| session::run(db, Some(id), Program::Planned(p, a)))
     } else {
-        begin_task(db, &task, detach, tail)
+        begin_task(db, &task, detach, tail, resume_prompt)
     };
     started(db, Some(id), res)
 }
@@ -1127,14 +1160,19 @@ fn cmd_run(db: &mut Board, args: &[OsString]) -> Result<u8> {
         let run = session::run(db, id, Program::Given(prog, rest));
         return started(db, id, run);
     }
-    launch_task(db, word, anyway, false, None, true)
+    launch_task(db, word, anyway, false, None, true, None)
 }
 
 fn cmd_start(db: &mut Board, args: &[OsString]) -> Result<u8> {
-    let o = Opts::parse_with_tail(args, &[], &["detach", "anyway"])?;
+    let o = Opts::parse_with_tail(args, &["resume-prompt", "resume-prompt-file"], &["detach", "anyway"])?;
     ensure!(own_checked()?.is_none() || o.tail.is_none(), "Only the user can run an arbitrary program with -- PROGRAM. Leave out the program");
-    let word = o.one("start ID|next [--detach] [--anyway] [-- PROGRAM ...]")?.to_owned();
-    launch_task(db, &word, o.has("anyway"), o.has("detach"), o.tail, false)
+    let resume_prompt = o.text("resume-prompt")?.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    if resume_prompt.is_some() {
+        user_only("resumes a session with a prompt")?;
+        ensure!(o.tail.is_none(), "Use --resume-prompt without -- PROGRAM");
+    }
+    let word = o.one("start ID|next [--detach] [--anyway] [--resume-prompt T|--resume-prompt-file F] [-- PROGRAM ...]")?.to_owned();
+    launch_task(db, &word, o.has("anyway"), o.has("detach"), o.tail, false, resume_prompt.as_deref())
 }
 
 /// A task that a session opens goes on with the sign-in the session has, and its card says so. Its
@@ -2024,20 +2062,23 @@ fn cmd_helpers(db: &Board, args: &[OsString]) -> Result<u8> {
 }
 
 fn cmd_addons(args: &[OsString]) -> Result<u8> {
-    let usage = "Use addons describe | inspect | list | install DIR | enable ID [--grant CAP]... [--all-boards | --board BOARD_ID] [--auto-start] [--keep RETENTION] | disable ID | start ID | stop ID | grants [ID] | status [ID] | revoke ID | purge-data ID | uninstall ID [--delete-data] | bus";
+    let usage = "Use addons describe | inspect | list | install DIR | link DIR | enable ID [--grant CAP]... [--all-boards | --board BOARD_ID] [--auto-start] [--keep RETENTION] | disable ID | start ID | stop ID | grants [ID] | status [ID] | revoke ID | purge-data ID | uninstall ID [--delete-data] | bus";
     let (sub, rest) = parse_sub(args, usage)?;
     match sub {
         "describe" if rest.is_empty() => print_pretty(&crate::addons::describe())?,
         "inspect" if rest.is_empty() => print_pretty(&crate::addons::inspect_manifest(io::stdin().lock())?)?,
         "list" if rest.is_empty() => print_pretty(&crate::addons::list()?)?,
         "install" => {
-            user_only("installs add-ons")?;
             let opts = Opts::parse(rest, &[], &[])?;
             let dir = opts.one(usage)?;
             print_pretty(&crate::addons::install(Path::new(dir))?)?;
         }
+        "link" => {
+            let opts = Opts::parse(rest, &[], &[])?;
+            let dir = opts.one(usage)?;
+            print_pretty(&crate::addons::link(Path::new(dir))?)?;
+        }
         "enable" => {
-            user_only("enables add-ons")?;
             let opts = Opts::parse(rest, &["grant", "board", "keep"], &["all-boards", "auto-start"])?;
             let id = opts.one(usage)?;
             ensure!(
@@ -2057,7 +2098,6 @@ fn cmd_addons(args: &[OsString]) -> Result<u8> {
             )?)?;
         }
         "disable" | "start" | "stop" | "revoke" | "purge-data" => {
-            user_only("manages add-ons")?;
             let opts = Opts::parse(rest, &[], &[])?;
             let id = opts.one(usage)?;
             let out = match sub {
@@ -2071,7 +2111,6 @@ fn cmd_addons(args: &[OsString]) -> Result<u8> {
             print_pretty(&out)?;
         }
         "grants" | "status" => {
-            user_only("manages add-ons")?;
             let opts = Opts::parse(rest, &[], &[])?;
             ensure!(opts.rest.len() <= 1, "{usage}");
             let id = opts.rest.first().map(String::as_str);
@@ -2083,13 +2122,11 @@ fn cmd_addons(args: &[OsString]) -> Result<u8> {
             print_pretty(&out)?;
         }
         "uninstall" => {
-            user_only("uninstalls add-ons")?;
             let opts = Opts::parse(rest, &[], &["delete-data"])?;
             let id = opts.one(usage)?;
             print_pretty(&crate::addons::uninstall(id, opts.has("delete-data"))?)?;
         }
         "bus" if rest.is_empty() => {
-            user_only("runs the add-on bus")?;
             print_pretty(&crate::addons::serve_bus()?)?;
         }
         _ => bail!("{usage}"),
@@ -2296,6 +2333,8 @@ fn command() -> Result<u8> {
             if db.in_claude_panel(&task)? {
                 ensure!(!text.trim().is_empty() && keys.is_empty() && enter, "Task #{id} runs in Claude's panel, which takes a whole line and no keys. Use  entomatica type {id} --text T --enter");
                 attach::type_in_panel(&mut db, id, &text)?;
+            } else if task.place == "panel" && task.provider == "claude" {
+                bail!("Task #{id} runs in Claude's panel without Entomatica's wrapper, so it takes no line from the board. Type in its panel to go on, or stop and resume it");
             } else { attach::type_in(&db, id, &text, &keys, enter)?; }
         }
         "processes" => { home::require(&db)?; let (o, id) = Opts::parse_id(args, &[], &["all", "json"], "processes ID [--all] [--json]")?; print!("{}", crate::procs::told(&db, id, o.has("all"), o.has("json"))?); }

@@ -14,6 +14,7 @@ let state = {
   usage: null, limits: null, usageBusy: false,
   daily: null, dailyError: "", scheduleHeld: {}, readsItself: false,
   delegationLogs: {}, finishLogs: {}, finishing: {}, pendingFinishes: {}, conflicts: null,
+  addon: null, addonSlots: [], addonSlotsSig: "", addonSlotsRev: 0,
 };
 let snapshotReady = false, boardTasksRev = 0;
 const bumpBoardTasksRev = () => { boardTasksRev += 1; };

@@ -722,7 +722,7 @@ pub(crate) fn told(provider: &str, event: &Value) -> Told {
                 "compact" => Some(Step { text: "Compacted context".into(), fold: Some(("life:Compact".into(), "Compacted context".into())) }),
                 "resume" => plain("Resumed session".into()), "" => plain("Started session".into()), s => plain(format!("Started session ({s})")),
             };
-            told.reopened = provider == "claude" && src == "resume";
+            told.reopened = matches!(provider, "claude" | "codex") && src == "resume";
         }
         "SubagentStart" => { told.agents = 1; told.agent = Some(word("agent_id")).filter(|id| background::plain_id(id)).map(str::to_owned); }
         "SubagentStop" => told.agents = -1,
@@ -889,5 +889,17 @@ mod tests {
         let events = s1.join("events.jsonl");
         std::fs::write(&events, "").unwrap();
         assert_eq!(super::grok_title("grok-s1", "", &events.to_string_lossy()).as_deref(), Some("Extract approval prompts"));
+    }
+
+    #[test]
+    fn session_start_resume_sets_reopened_for_claude_and_codex_only() {
+        let resume = json!({ "hook_event_name": "SessionStart", "source": "resume", "session_id": "s-1" });
+        let startup = json!({ "hook_event_name": "SessionStart", "source": "startup", "session_id": "s-1" });
+        assert!(super::told("claude", &resume).reopened);
+        assert!(super::told("codex", &resume).reopened);
+        assert!(!super::told("claude", &startup).reopened);
+        assert!(!super::told("codex", &startup).reopened);
+        assert!(!super::told("grok", &resume).reopened);
+        assert!(!super::told("antigravity", &resume).reopened);
     }
 }

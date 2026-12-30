@@ -90,8 +90,8 @@ function syncAddonSlots() {
         title: d.tooltip || d.text,
         ariaLabel: d.badge != null ? `${d.text} (${d.badge})` : d.text,
         onclick: () => {
-          if (d.action?.type === "open_panel" && d.action.panel_id) {
-            send("addon", { action: "open-panel", id: s.addonId, panelId: d.action.panel_id });
+          if (d.action?.type === "open_panel") {
+            send("addon", { action: "open-panel", id: s.addonId, ...(d.action.panel_id ? { panelId: d.action.panel_id } : {}) });
           } else if (d.action?.type === "emit_event" && d.action.event) {
             send("addon", { action: "slot-event", id: s.addonId, slotId: s.slotId, event: d.action.event, payload: {} });
           }

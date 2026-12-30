@@ -113,6 +113,7 @@ function conversationsFrom(answer, platform = process.platform, extraLinks, kill
       created: time(s.createdTime), lastInput: time(s.lastUserInputTime),
       ...(parent ? { parent } : {}), ...(root ? { root } : {}), ...(title ? { title } : {}),
       ...(isCli ? { isCli: true } : {}), ...(nonTopLevel ? { nonTopLevel: true } : {}),
+      ...(s.annotations?.archived === true ? { archived: true } : {}),
     });
   }
   const prop = (ids, fn) => { for (const cid of ids) walkAncestors(cid, parents, roots, (aid) => { const e = out.get(aid); if (e && !isKilledId(aid, e.killed)) fn(e); return false; }); };
@@ -546,6 +547,7 @@ function create(host) {
     },
     conversations: (passive = true, extraLinks) => list(passive, extraLinks),
     archive: async (conversation) => { if (isInstalled()) await call('UpdateConversationAnnotations', { cascadeId: conversation, annotations: { archived: true }, mergeAnnotations: true }); },
+    unarchive: async (conversation) => { if (isInstalled()) await call('UpdateConversationAnnotations', { cascadeId: conversation, annotations: { archived: false }, mergeAnnotations: true }); },
     async tab(conversation, { folder, dark = true } = {}) {
       if (!conversation) throw new Error('The Antigravity panel needs a conversation to show.');
       const api = await waitForApi(false);

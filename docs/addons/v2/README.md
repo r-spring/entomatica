@@ -1,9 +1,9 @@
 # Entomatica Native Add-on System v2
 
 Status: implemented and shipped (Entomatica v0.34+).
-Authority: `docs/addons/v2/` defines the replacement architecture for `docs/addons/` (protocol 1). Wire schemas live in [schemas.md](schemas.md); the code rewrite and phased delivery blueprint live in [migration.md](migration.md).
+Authority: `docs/addons/v2/` defines the native Add-on System v2 architecture (superseding v1). Wire schemas live in [schemas.md](schemas.md), the developer guide lives in [addon-sdk.md](addon-sdk.md), and the phased delivery blueprint lives in [migration.md](migration.md).
 
-Entomatica v2 treats first-party and user-trusted extensions—starting with **Ento-zon** (measurement validation, model selection, and plan optimization) and **Spatial Monitor** (real-time 3D activity and process monitor)—as **native companions** built specifically around Entomatica's Rust engine, while still keeping strict capability consent, zero idle overhead, and full user control.
+Entomatica v2 acts as a shared real-time motherboard for first-party and user-trusted add-ons—including **Ento-zon** (measurement validation, model selection, and plan optimization), **Spatial Monitor** (real-time 3D activity and process monitor), focus/flow overlays, and multi-agent arenas—as **native companions** built directly on Entomatica's Rust engine with explicit capability consent, zero idle overhead, and full user control.
 
 ---
 
@@ -13,7 +13,7 @@ Protocol 1 was designed for an untrusted, single-purpose, sandboxed counter. Eve
 
 | Area | v1 (protocol 1) | v2 (native companions) |
 |---|---|---|
-| Runtime & OS | Linux x86-64 static ELF only; Windows disabled | Native Windows x64 and Linux x64/arm64 binaries or companion clients |
+| Runtime & OS | Linux x86-64 static ELF only; Windows disabled | Native Windows x64 / Linux x64 / Linux arm64 binaries, cross-platform Node.js (`entry.node`), or companion clients |
 | Sandbox & limits | Namespaces + Landlock ABI 3 + seccomp, 128 MiB, 30 s CPU, no disk | No OS sandbox; normal user process under explicit per-capability grants |
 | Persistence | Session-only, zero disk writes | Dedicated private folder `~/.entomatica/addons/data/<addon-id>/` outside repos |
 | Approval | Re-type `START WITH LOG` in foreground terminal every launch | Persistent per-capability grant saved outside repos; re-prompts only on expansion or key change |
@@ -82,9 +82,9 @@ Trusted boards are indexed from `~/.entomatica/boards/` (`src/home.rs` trust mar
 
 Every add-on declares a `mode` in `manifest.json`:
 
-1. **`bundle` (managed by Entomatica):** Contains `manifest.json`, optional platform-native executable(s) (`windows-x64`, `linux-x64`, `linux-arm64`), and optional static `ui/` assets for embedded panels. Installed explicitly via `entomatica addons install <dir>` or **Settings → Add-ons → Install…**. Entomatica verifies SHA-256 checksums across all bundle files and checks the Ed25519 publisher signature when provided (or warns clearly and pins the SHA-256 digest for unsigned local dev builds). Entomatica supervises the process with clean `shutdown`, bounded restart backoff (max 3 restarts in 60 s, then `faulted`), and stdout/stderr ring-buffer capture for diagnostics.
-2. **`companion` (externally launched):** A standalone CLI daemon, desktop app, or separate VS Code extension that connects directly to the endpoint in `~/.entomatica/addons/bus.json` using its token, `addon_id`, and pre-registered manifest. No duplicate provider hooks or collector processes are needed when consuming Entomatica's streams.
-3. **`hybrid`:** Ships as a managed bundle for embedded use inside Entomatica while also supporting standalone or companion execution against the same IPC bus or `--stdio` pipe. Both Ento-zon and Spatial Monitor use `hybrid`.
+1. **`bundle` (managed by Entomatica):** Contains `manifest.json`, optional platform-native executable(s) (`windows-x64`, `linux-x64`, `linux-arm64`) or a cross-platform Node.js entrypoint (`entry.node`), and optional static `ui/` assets for embedded panels. Installed explicitly via `entomatica addons install <dir>` (immutable copy), linked during local development via `entomatica addons link <dir>` (path-linked without copying), or installed from **Settings → Add-ons → Install…**. Entomatica verifies SHA-256 checksums across installed bundle files and checks the Ed25519 publisher signature when provided (or warns clearly and pins the SHA-256 digest for unsigned local dev builds). The long-lived `entomatica addons bus` daemon supervises managed processes with clean `shutdown`, bounded crash-recovery backoff (max 3 restarts in 60 s, then `faulted`), stderr log capture, and environment variables `ENTOMATICA_ADDON_BUS`, `ENTOMATICA_ADDON_ID`, `ENTOMATICA_ADDON_DATA_DIR`, and `ENTOMATICA_ADDON_DIR`.
+2. **`companion` (externally launched):** A standalone CLI daemon, desktop app, or separate editor extension that connects directly to the endpoint in `~/.entomatica/addons/bus.json` using its token, `addon_id`, and pre-registered manifest. No duplicate provider hooks or collector processes are needed when consuming Entomatica's streams.
+3. **`hybrid`:** Ships as a managed bundle for embedded use inside Entomatica (`ui.panel` + `ui.slots`) while optionally announcing a local loopback web surface via `control.announce_surface` for browser or CLI-only use against the same IPC bus. Spatial Monitor and Ento-zon both use `hybrid`.
 
 ---
 
@@ -115,7 +115,8 @@ No add-on is auto-discovered from a project repository, installed silently, or s
 
 - **Initial enable:** Show publisher identity (signed key fingerprint or explicit `unsigned local package` badge), exact capabilities grouped by Tier 1–4 with plain-English descriptions and sample fields, board scope (single board vs all trusted boards), storage location (`~/.entomatica/addons/data/<addon-id>/`), and optional auto-start toggle.
 - **Capability expansion or publisher key change:** Immediately invalidates prior approval, bumps `grant_epoch`, stops delivery if active, and requires fresh user confirmation before re-enabling.
-- **Patch/minor update with identical capabilities and same signer:** Keeps the existing grant after the user confirms installing the new digest.
+- **Patch/minor update with identical capabilities and same signer:** Preserves `enabled`, `auto_start`, and `board_scope` automatically when `requires_reapproval` is `false`.
+- **Default board scope on enable:** Passing `--board <id>` binds a single board; omitting `--board` defaults cleanly to all trusted boards (`--all-boards`) when permitted so newly enabled add-ons are immediately usable without silent empty-scope denials.
 - **Optional capabilities default OFF.** A user may enable a subset of optional capabilities without granting the rest. Denying a `requires` capability blocks enabling with a clear explanation.
 
 ### Separate user controls (CLI and Settings → Add-ons)
@@ -148,7 +149,7 @@ Every action is explicit and independently available:
 Even without an OS sandbox, Entomatica strictly enforces the boundary between what an add-on is *allowed to receive from Entomatica* and what stays inside the engine:
 
 1. **Typed per-tier projections:** A Tier-1-only add-on (`telemetry.*`) NEVER receives Tier-2 fields (titles, raw prompts, file paths, command lines, worktree branches, account names, or transcript text). Projections are built by dedicated typed Rust constructors—never by redacting a serialized `Task`. This property is proved with Kani harnesses (see [schemas.md](schemas.md#6-verified-rust-core-and-proof-obligations)).
-2. **User-only control plane:** `entomatica addons install|enable|disable|grants|revoke|purge-data|uninstall` enforce `user_only(...)` in `src/cli.rs`—no task card, agent session, project config, or add-on IPC call may grant permissions, change scopes, or bypass approval.
+2. **Explicit CLI/host control plane:** Add-on capability grants, scopes, and lifecycle changes are performed through explicit `entomatica addons install|link|enable|disable|grants|revoke|purge-data|uninstall` CLI commands (which can be invoked directly without an `ENTOMATICA_TASK` block) or Settings → Add-ons dialogs; add-ons themselves can never self-grant capabilities or alter scopes over the Add-on Bus IPC protocol.
 3. **Pull-only deep inspection:** `inspect.ondemand` never streams conversation text, terminal output, or diffs continuously. Every fetch is explicit, paginated/line-bounded, and passes command/secret redaction through `vault::redact_display`.
 4. **No silent host mutations:** `action.advise` produces read-only display advice. `action.propose_plan` loads a draft into Entomatica's Plan Review UI and never queues or starts tasks without user confirmation. `action.focus` brings an existing session or file into view and never resumes a stopped task. `action.record_verdict` writes an explicitly user-confirmed verdict or tag.
 5. **No hidden model calls:** Neither Entomatica nor the Add-on Bus initiates provider calls on behalf of an add-on. Any model-assisted workflow must open a visible user-approved session.

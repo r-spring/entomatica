@@ -223,7 +223,7 @@ function carryOnButton(t, label = "Carry on…", from = "", title = `${inSession
   b.dataset.cardAction = "carryOn"; b.dataset.focusKey = `act:${t.id}:${label}`; return b;
 }
 function resumeHint(t) {
-  if (isRunning(t)) return showsSession(t) ? "Send “Resume.” to this session as your message, so that it goes on from where it stopped, and show it"
+  if (isRunning(t)) return showsSession(t) ? "Focus this session and send “Resume.” as your message, so that it goes on from where it stopped"
     : "Its session is in a terminal of another window. Type there to go on.";
   return t.runs < 1 ? "Put it back in Queued. It has not run yet."
     : t.flag === "limited" && PROVIDER_NAMES[t.provider] && scheduling() ? "Go on with the same conversation, now or once its account’s limit resets"
@@ -231,7 +231,7 @@ function resumeHint(t) {
     : !freeSlot() ? `Put it back in Queued: all ${state.limit} slots are in use. Its next start goes on with the same conversation.`
     : !t.provider ? "Open its terminal again and choose a program"
     : !t.sessionId ? `Start it again in ${placeWords(t)}, in a new conversation with its prompt`
-    : t.state !== "done" && (t.provider === "claude" || t.place === "panel") ? `Go on with the same conversation in ${placeWords(t)}: it is opened again and sent “Resume.” as your message`
+    : t.provider === "claude" || t.place === "panel" || commandAtLeast("0.35.0") ? `Go on with the same conversation in ${placeWords(t)}: it is opened, focused and sent “Resume.” as your message`
     : `Open the same conversation again in ${placeWords(t)}. Nothing is sent.`;
 }
 const grading = () => state.longHorizon === true && state.horizon?.auto === true && state.horizon?.grading === true;

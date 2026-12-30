@@ -23,8 +23,8 @@ Three buttons end a task. **Finish** brings its work into the project and marks 
 
 Two carry it on. **Resume** keeps the conversation. **Carry on…** starts a new one on the agent, account and model you pick.
 
-- **Resume on an open session**, one in Review whose turn is over: the session is shown and sent `Resume.` as your own message, so that it goes on from where it stopped.
-- **Resume on a session that ended**, from Review, Failed or Done: its conversation is opened again at once, or the task waits in Queued while no slot is free. It is sent `Resume.` once it waits at its prompt. Nothing is sent to one resumed from Done, or to a Codex, Grok or Antigravity conversation in a terminal. The button's tooltip says which it is.
+- **Resume on an open session**, one in Review whose turn is over (or a running Codex panel task with a paused or blocked Goal): the session is focused and sent `Resume.` as your own message, or its Goal is resumed with Codex's native goal control. A running panel task whose editor owner is missing is re-attached first when possible.
+- **Resume on a session that ended**, from Review, Failed or Done: its conversation is opened again at once, or the task waits in Queued while no slot is free. It is focused and sent `Resume.` — via its panel or terminal once ready, or via `--resume-prompt` on startup for Codex, Grok and Antigravity CLI sessions (with command 0.35.0 or later). Archived Antigravity conversations are unarchived on resume. A paused or blocked Codex Goal resumes via Codex's native goal control instead of sending `Resume.`. With an older command, nothing is sent to a Codex, Grok or Antigravity conversation in a terminal. The button's tooltip says which it is.
 - A conversation that an older version opened in Claude's panel takes no message from the board, and you are told so. Type in its panel, or stop it and resume it.
 
 In Review these are in one row, in this order: **Peek**, **Open panel** (**Focus** for a session in a terminal), **Resume**, **Finish** and, while the session is open, **Stop**.

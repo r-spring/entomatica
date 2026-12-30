@@ -13,6 +13,7 @@ mod manifest;
 mod projection;
 mod registry;
 mod router;
+mod shell_paths;
 mod supervisor;
 
 use anyhow::Result;
@@ -42,7 +43,7 @@ pub(crate) fn describe() -> Value {
         "platform_target": supervisor::platform_target(),
         "capabilities": caps,
         "operations": [
-            "describe", "inspect", "list", "install", "enable", "disable",
+            "describe", "inspect", "list", "install", "link", "enable", "disable",
             "start", "stop", "grants", "status", "revoke", "purge-data",
             "uninstall", "bus"
         ]
@@ -63,7 +64,19 @@ pub(crate) fn list() -> Result<Value> {
 }
 
 pub(crate) fn install(dir: &Path) -> Result<Value> {
-    registry::install(dir)
+    let out = registry::install(dir)?;
+    if let Some(id) = out.get("id").and_then(Value::as_str) {
+        let _ = bus::notify_reload_via_control(id, "updated");
+    }
+    Ok(out)
+}
+
+pub(crate) fn link(dir: &Path) -> Result<Value> {
+    let out = registry::link(dir)?;
+    if let Some(id) = out.get("id").and_then(Value::as_str) {
+        let _ = bus::notify_reload_via_control(id, "updated");
+    }
+    Ok(out)
 }
 
 pub(crate) fn enable(
@@ -82,17 +95,17 @@ pub(crate) fn enable(
 pub(crate) fn disable(id: &str) -> Result<Value> {
     let out = registry::disable(id)?;
     let _ = bus::notify_reload_via_control(id, "disabled");
-    let _ = supervisor::stop(id);
+    let _ = supervisor::stop_managed(id);
     Ok(out)
 }
 
 pub(crate) fn start(id: &str) -> Result<Value> {
-    supervisor::start(id)
+    supervisor::start_managed(id)
 }
 
 pub(crate) fn stop(id: &str) -> Result<Value> {
     let _ = bus::notify_reload_via_control(id, "stop");
-    supervisor::stop(id)
+    supervisor::stop_managed(id)
 }
 
 pub(crate) fn grants(id: Option<&str>) -> Result<Value> {
@@ -106,7 +119,7 @@ pub(crate) fn status(id: Option<&str>) -> Result<Value> {
 pub(crate) fn revoke(id: &str) -> Result<Value> {
     let out = registry::revoke(id)?;
     let _ = bus::notify_reload_via_control(id, "revoked");
-    let _ = supervisor::stop(id);
+    let _ = supervisor::stop_managed(id);
     Ok(out)
 }
 
@@ -116,7 +129,7 @@ pub(crate) fn purge_data(id: &str) -> Result<Value> {
 
 pub(crate) fn uninstall(id: &str, delete_data: bool) -> Result<Value> {
     let _ = bus::notify_reload_via_control(id, "revoked");
-    let _ = supervisor::stop(id);
+    let _ = supervisor::stop_managed(id);
     registry::uninstall(id, delete_data)
 }
 

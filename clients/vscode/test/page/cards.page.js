@@ -235,3 +235,76 @@ for (const theme of ['dark', 'light', 'hc']) {
     assert.equal(openOverflow, false, `open swarm panel must not overflow horizontally at 280px (${theme})`);
   }, { width: 280, height: 800 });
 }
+
+for (const layout of ['lanes', 'control']) {
+  pageTest(`expanding a swarm strip grows the whole card and pushes lower cards down (${layout})`, `command=0.35.0&view=editor&layout=${layout}&swarm=1`, async (page) => {
+    const swStrip = page.locator('.ag-strip.sw-strip[data-agents="17"]').first();
+    await swStrip.waitFor();
+    await page.evaluate(() => {
+      const members = Array.from({ length: 10 }, (_, i) => ({
+        name: `worker-${i + 1}`,
+        conversation_id: `sw-w-${i}`,
+        role: 'worker',
+        phase: i < 8 ? 'working' : 'waiting',
+        task: `Handle slice ${i + 1}`,
+        doing: `Editing module_${i + 1}.rs and running unit tests`,
+      }));
+      window.dispatchEvent(new MessageEvent('message', {
+        data: {
+          type: 'swarm',
+          id: 17,
+          swarm: {
+            title: 'Big swarm',
+            goal_line: 'Do 10 things',
+            state: 'active',
+            counts: { workers: 10, working: 8, waiting: 2, done: 0, killed: 0, attention: 0 },
+            members,
+            posts: [],
+          },
+        },
+      }));
+    });
+    await page.waitForFunction(() => document.querySelector('.ag-strip.sw-strip[data-agents="17"] > .ag-head')?.textContent.includes('8 working'), null, { polling: 50 });
+    const measure = () => page.evaluate(() => {
+      const strip = document.querySelector('.ag-strip.sw-strip[data-agents="17"]');
+      const card = strip.closest('.cd-card, .cd-pod, .tile');
+      const next = card.nextElementSibling;
+      const rows = strip.querySelector('.ag-rows');
+      const cr = card.getBoundingClientRect();
+      const nr = next ? next.getBoundingClientRect() : null;
+      return {
+        cardH: cr.height,
+        cardBottom: cr.bottom,
+        nextTop: nr ? nr.top : null,
+        gap: nr ? nr.top - cr.bottom : null,
+        rowsMaxH: rows ? getComputedStyle(rows).maxHeight : '',
+        rowsScrollH: rows ? rows.scrollHeight : 0,
+        rowsClientH: rows ? rows.clientHeight : 0,
+        rowsCount: rows ? rows.children.length : 0,
+      };
+    });
+    await page.evaluate(() => {
+      document.querySelector('.ag-strip.sw-strip[data-agents="17"]').closest('.cd-card, .cd-pod, .tile').scrollIntoView({ block: 'start' });
+    });
+    const before = await measure();
+    assert.ok(before.nextTop !== null, 'expected a card below task #17');
+
+    await swStrip.locator('> .ag-head').click();
+    await page.waitForFunction(() => document.querySelectorAll('.ag-strip.sw-strip[data-agents="17"] .sw-row').length === 8, null, { polling: 50 });
+    const after = await measure();
+    assert.equal(after.rowsMaxH, 'none');
+    assert.ok(after.rowsScrollH > 300, `expected 8 swarm rows taller than 300px, got ${after.rowsScrollH}`);
+    assert.ok(after.rowsScrollH <= after.rowsClientH + 1, `rows should not scroll internally (${after.rowsScrollH} > ${after.rowsClientH})`);
+    const cardDelta = after.cardH - before.cardH;
+    const nextDelta = after.nextTop - before.nextTop;
+    assert.ok(cardDelta >= after.rowsScrollH, `card grew by ${cardDelta}, expected >= ${after.rowsScrollH}`);
+    assert.ok(after.gap >= 0 && Math.abs(after.gap - before.gap) <= 2, `gap changed from ${before.gap} to ${after.gap}`);
+    assert.ok(Math.abs(nextDelta - cardDelta) <= 2, `next card shifted ${nextDelta}, expected ${cardDelta}`);
+
+    await swStrip.locator('> .ag-head').click();
+    await page.waitForFunction(() => document.querySelectorAll('.ag-strip.sw-strip[data-agents="17"] .sw-row').length === 0, null, { polling: 50 });
+    const collapsed = await measure();
+    assert.ok(Math.abs(collapsed.cardH - before.cardH) <= 2, `card did not collapse back (${collapsed.cardH} vs ${before.cardH})`);
+    assert.ok(Math.abs(collapsed.nextTop - before.nextTop) <= 2, `next card did not move back (${collapsed.nextTop} vs ${before.nextTop})`);
+  });
+}

@@ -167,11 +167,13 @@ test('Resume is never dead: with no slot it queues, and Finish says what the boa
   assert.match(page()({ state: 'done', runs: 0 }).tip('Resume'), /It has not run yet/);
   // It says whether “Resume.” is sent: to one that is open, and to one that says when it is open again.
   const says = (t) => page()({ sessionId: 'session-7', ...t }).tip('Resume');
-  assert.match(says({ state: 'running', group: 'review', attention: 'idle', held: true }), /^Send “Resume\.” to this session as your message/);
+  assert.match(says({ state: 'running', group: 'review', attention: 'idle', held: true }), /^Focus this session and send “Resume\.” as your message/);
   assert.match(says({ state: 'running', group: 'review', attention: 'idle' }), /in a terminal of another window/);
-  assert.match(says({ state: 'review' }), /^Go on with the same conversation in this terminal: it is opened again and sent “Resume\.” as your message$/);
-  assert.match(says({ state: 'review', provider: 'codex', place: 'panel' }), /sent “Resume\.”/);
-  for (const t of [{ state: 'done' }, { state: 'review', provider: 'codex' }]) assert.match(says(t), /^Open the same conversation again in this terminal\. Nothing is sent\.$/);
+  assert.match(says({ state: 'review' }), /^Go on with the same conversation in this terminal: it is opened, focused and sent “Resume\.” as your message$/);
+  assert.match(says({ state: 'review', provider: 'codex', place: 'panel' }), /focused and sent “Resume\.”/);
+  assert.match(says({ state: 'done' }), /opened, focused and sent “Resume\.”/);
+  assert.match(says({ state: 'review', provider: 'codex' }), /opened, focused and sent “Resume\.”/);
+  assert.match(page({ set: { commandAtLeast: () => false } })({ sessionId: 'session-7', state: 'review', provider: 'codex' }).tip('Resume'), /^Open the same conversation again in this terminal\. Nothing is sent\.$/);
   assert.match(says({ state: 'review', sessionId: '' }), /in a new conversation with its prompt/);
 
   const mine = { state: 'review', isolated: true };

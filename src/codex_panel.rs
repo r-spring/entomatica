@@ -614,10 +614,13 @@ fn begin(owner: &mut Owner<'_>, opening: &Opening, sent: &mut bool) -> std::resu
     // Its tab may be open from before, and then Codex's extension names it no more.
     owner.seen |= owner.driver.open.contains(&thread);
     if task.named && task.session.is_empty() { owner.ask("thread/name/set", json!({ "threadId": thread, "name": task.title }), "name"); }
-    if !task.session.is_empty() && owner.db.fact(id, GOAL_FACT).ok().flatten().is_some_and(|r| !matches!(r.trim(), "" | "null")) {
-        owner.ask("thread/goal/get", json!({ "threadId": thread }), "goal_get");
-    }
+    let goal_get = (!task.session.is_empty()
+        && owner.db.fact(id, GOAL_FACT).ok().flatten().is_some_and(|r| !matches!(r.trim(), "" | "null")))
+        .then(|| owner.ask("thread/goal/get", json!({ "threadId": thread }), "goal_get"));
     owner.emit(&json!({ "open": { "uri": format!("openai-codex://route/local/{thread}"), "editor": EDITOR, "thread": thread } }));
+    if let Some(goal_id) = goal_get {
+        let _ = owner.until(std::time::Duration::from_secs(5), |o| !o.asked.contains_key(&goal_id))?;
+    }
     if let Some(prompt) = &opening.prompt {
         if !owner.until(opened_timeout("ENTOMATICA_CODEX_OPEN_MS"), |o| o.seen)? { return Err(owner.fail(UNOPENED.into(), "unopened")); }
         let params = owner.driver.turn_start_params(&thread, prompt);

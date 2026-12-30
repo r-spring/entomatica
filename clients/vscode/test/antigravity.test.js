@@ -75,6 +75,7 @@ test('the server list is mapped as the original maps it, and Stop cancels runnin
     blank: { ...summary('c:/w/a'), summary: ' ', annotations: { archived: true } },
   } }, 'win32');
   assert.deepEqual(['made', 'given', 'blank'].map((k) => titled.get(k).title), ['Fix the footer', 'Footer', undefined]);
+  assert.deepEqual(['made', 'given', 'blank'].map((k) => titled.get(k).archived), [undefined, undefined, true]);
 
   const family = agy.conversationsFrom({ trajectorySummaries: {
     coord: summary('c:/w/a'), worker: summary('c:/w/a', { running: true, meta: { parentConversationId: 'coord', rootConversationId: 'coord' } }),
@@ -278,7 +279,11 @@ test('a refused connection is tried again, and a missing server or a bad answer 
 
   const archived = fakeHost({ UpdateConversationAnnotations: {} });
   await agy.create(archived.host).archive('c1');
-  assert.deepEqual(archived.posts.map((p) => p.request), [{ cascadeId: 'c1', annotations: { archived: true }, mergeAnnotations: true }]);
+  await agy.create(archived.host).unarchive('c1');
+  assert.deepEqual(archived.posts.map((p) => p.request), [
+    { cascadeId: 'c1', annotations: { archived: true }, mergeAnnotations: true },
+    { cascadeId: 'c1', annotations: { archived: false }, mergeAnnotations: true },
+  ]);
 });
 
 test("the task's tab: its address, policy, sandbox and state, the links the bridge lets through, and a mint that fails", async () => {

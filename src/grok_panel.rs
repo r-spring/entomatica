@@ -183,7 +183,8 @@ impl<V> FifoMap<V> {
 #[derive(Default)]
 struct GrokState {
     core: RelayCore, new_ids: FifoMap<()>, ext_prompts: FifoMap<String>, pending_user: FifoMap<String>,
-    sessions: VecDeque<String>, resume: Option<(u64, String, Option<String>, Instant)>, held: Option<(Value, String, Instant)>,
+    sessions: VecDeque<String>, active_session: Option<String>,
+    resume: Option<(u64, String, Option<String>, Instant)>, held: Option<(Value, String, Instant)>,
     loads: u64,
 }
 
@@ -272,6 +273,7 @@ impl GrokRelay {
                     let mut res = msg.get("result").filter(|r| r.is_object()).cloned().unwrap_or_else(|| json!({}));
                     res["sessionId"] = json!(session);
                     s.remember_session(&session);
+                    s.active_session = Some(session.clone());
                     (json!({ "jsonrpc": "2.0", "id": id, "result": res }), json!({ "resume": { "loaded": session } }))
                 }
             };
@@ -291,7 +293,7 @@ impl RelayDriver for GrokRelay {
     fn connect_client(&self, tx: SyncSender<String>) -> Option<(u64, crate::relay::Behind)> {
         let mut s = self.state.lock().ok()?;
         let sessions: Vec<&str> = s.sessions.iter().map(String::as_str).collect();
-        let greeting = json!({ "relay": { "ready": s.core.ready, "sessions": sessions } });
+        let greeting = json!({ "relay": { "ready": s.core.ready, "sessions": sessions, "active": s.active_session } });
         Some((s.core.clients.add(&greeting, tx), s.core.clients.behind.clone()))
     }
     fn disconnect_client(&self, id: u64) {
@@ -323,9 +325,13 @@ impl RelayDriver for GrokRelay {
                 let sid = m["params"]["sessionId"].as_str().filter(|id| safe_session_id(id));
                 if let Some(sid) = sid { s.remember_session(sid); }
                 if method == "session/new" && load.is_none() {
+                    s.active_session = None;
                     if let Some(id) = m.get("id").filter(|v| !v.is_null()) { s.new_ids.insert(id.to_string(), (), TRACKED_CAP); }
                     s.core.clients.broadcast(&json!({ "extension": { "method": method } }));
-                } else if matches!(method, "session/load" | "session/prompt" | "session/cancel") {
+                } else if matches!(method, "session/load" | "session/resume" | "session/prompt" | "session/cancel") {
+                    if matches!(method, "session/load" | "session/resume" | "session/prompt") {
+                        if let Some(sid) = sid { s.active_session = Some(sid.to_owned()); }
+                    }
                     if method == "session/prompt" {
                         if let (Some(id), Some(sid)) = (m.get("id").filter(|v| !v.is_null()), sid) {
                             s.ext_prompts.insert(id.to_string(), sid.to_owned(), TRACKED_CAP);
@@ -393,7 +399,10 @@ impl RelayDriver for GrokRelay {
                 if let Some(id) = msg.get("id").filter(|v| !v.is_null()) {
                     let key = id.to_string();
                     if s.new_ids.remove(&key).is_some() {
-                        if let Some(sid) = msg["result"]["sessionId"].as_str() { s.remember_session(sid); }
+                        if let Some(sid) = msg["result"]["sessionId"].as_str() {
+                            s.remember_session(sid);
+                            s.active_session = Some(sid.to_owned());
+                        }
                         notify = true;
                     }
                     if let Some(sid) = s.ext_prompts.remove(&key) { resolved_session = Some(sid); notify = true; }
@@ -620,7 +629,8 @@ fn append_reply(buf: &mut String, chunk: &str) {
 
 #[derive(Default)]
 struct GrokDriver {
-    relay_sessions: Vec<String>, session: String, folder: String, spoken: bool, resume_failed: Option<String>,
+    relay_sessions: Vec<String>, active_session: Option<String>, has_active_field: bool,
+    session: String, folder: String, spoken: bool, resume_failed: Option<String>,
     prompt_id: Option<String>, pending_send: Option<String>, last_title: Option<String>,
 }
 type Owner<'a> = RelayOwner<'a, GrokDriver>;
@@ -760,9 +770,18 @@ impl PanelDriver for GrokDriver {
     }
 
     fn on_relay_hello(owner: &mut Owner<'_>, relay: &Value) {
+        owner.driver.has_active_field = relay.get("active").is_some();
+        owner.driver.active_session = relay["active"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
         if let Some(sessions) = relay["sessions"].as_array() {
             owner.driver.relay_sessions = sessions.iter().filter_map(Value::as_str).map(str::to_owned).collect();
-            if !owner.driver.session.is_empty() && owner.driver.relay_sessions.iter().any(|s| s == &owner.driver.session) { owner.seen = true; }
+        }
+        if !owner.driver.session.is_empty() {
+            let already_active = if owner.driver.has_active_field {
+                owner.driver.active_session.as_deref() == Some(owner.driver.session.as_str())
+            } else {
+                owner.driver.relay_sessions.iter().any(|s| s == &owner.driver.session)
+            };
+            if already_active { owner.seen = true; }
         }
     }
 
@@ -947,7 +966,12 @@ fn begin(owner: &mut Owner<'_>, opening: &Opening, sent: &mut bool) -> std::resu
     } else {
         if !safe_session_id(&task.session) { return Err(owner.fail(format!("Grok session id {:?} is not safe to resume", task.session), "refused")); }
         owner.driver.session = task.session.clone();
-        if owner.driver.relay_sessions.iter().any(|s| s == &owner.driver.session) { owner.seen = true; }
+        let already_active = if owner.driver.has_active_field {
+            owner.driver.active_session.as_deref() == Some(owner.driver.session.as_str())
+        } else {
+            owner.driver.relay_sessions.iter().any(|s| s == &owner.driver.session)
+        };
+        if already_active { owner.seen = true; }
         else {
             let sid = owner.driver.session.clone();
             if !GrokDriver::arm_resume(owner, &sid, Some(&opening.folder)) { return Err(owner.fail("the relay has gone".into(), "gone")); }
@@ -1057,6 +1081,47 @@ mod owner_tests {
         }
         assert!(relay.finish_resumed(&ext, &json!({ "id": "ento-relay-load-1", "error": { "message": "late" } })));
         assert_eq!(relay.state.lock().unwrap().held.as_ref().map(|h| h.1.as_str()), Some("grok-b"));
+    }
+
+    #[test]
+    fn grok_multi_session_active_tracking_arms_resume_when_another_session_is_in_front() {
+        let _guard = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_tmp, project, mut db, id, key) = setup_board("", "grok-1");
+        let ((owner_link, mut mock), (win_owner, win_far)) = (mock_pair(), mock_pair());
+        let out_json = json_rx(win_far.recv);
+        let out: Out = Arc::new(Mutex::new(Box::new(win_owner.send)));
+        let send = |w: &mut wire::Pipe, v: Value| { writeln!(w, "{v}").unwrap(); w.flush().unwrap(); };
+        let handle = thread::spawn(move || run_with_link(&mut db, id, 4242, &key, owner_link, win_owner.recv, out));
+        recv_until(&out_json, "resume ready", |v| v.get("ready").is_some());
+        send(&mut mock.send, json!({ "relay": { "ready": true, "sessions": ["grok-1", "grok-2"], "active": "grok-2" } }));
+        let mut line = String::new();
+        mock.recv.read_line(&mut line).unwrap();
+        let resume_msg: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!((&resume_msg["op"], &resume_msg["sessionId"]), (&json!("resume"), &json!("grok-1")));
+        let open = recv_until(&out_json, "resume open", |v| v.get("open").is_some());
+        assert_eq!(open["open"]["resume"], json!(true));
+        send(&mut mock.send, json!({ "resume": { "loaded": "grok-1" } }));
+        let seen = recv_until(&out_json, "resume seen", |v| v.get("seen").is_some());
+        assert_eq!(seen["seen"], json!(true));
+        wait_attention(&mut Board::open(&project).unwrap(), id, "idle", None);
+        drop(mock);
+        let _ = recv_until(&out_json, "resume ended", |v| v.get("ended").is_some());
+        assert_eq!(handle.join().unwrap().unwrap(), 0);
+        drop(win_far.send);
+
+        // Relay tracks session/resume as active_session and broadcasts it to connected owners.
+        let relay = GrokRelay::default();
+        let (client_tx, client_rx) = mpsc::sync_channel::<String>(8);
+        let (_cid, _behind) = relay.connect_client(client_tx).unwrap();
+        let greeting: Value = serde_json::from_str(&client_rx.recv().unwrap()).unwrap();
+        assert_eq!(greeting["relay"]["active"], Value::Null);
+        let to_srv: ToServer = Arc::new(Mutex::new(None));
+        let ext_out: ToExtension = Arc::new(Mutex::new(io::stdout()));
+        let req = json!({ "jsonrpc": "2.0", "id": 7, "method": "session/resume", "params": { "sessionId": "grok-9" } });
+        let _ = relay.on_extension_line(format!("{req}\n").as_bytes(), &to_srv, &ext_out);
+        let bcast: Value = serde_json::from_str(&client_rx.recv().unwrap()).unwrap();
+        assert_eq!(bcast["extension"], json!({ "method": "session/resume", "session": "grok-9" }));
+        assert_eq!(relay.state.lock().unwrap().active_session.as_deref(), Some("grok-9"));
     }
 
     #[test]

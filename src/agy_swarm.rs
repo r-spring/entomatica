@@ -1429,6 +1429,7 @@ fn build_swarm(store: &Path, coord_id: &str, post_limit: usize, now_secs: i64) -
     let mut coord_last_read = 0u64;
     let mut coord_alive = false;
     let mut any_task_working = false;
+    let mut any_stuck = false;
     let mut task_workers = 0usize;
     let mut working_cnt = 0usize;
     let mut waiting_cnt = 0usize;
@@ -1508,8 +1509,11 @@ fn build_swarm(store: &Path, coord_id: &str, post_limit: usize, now_secs: i64) -
         if is_coord {
             coord_alive = !m.killed && !m.stopped;
             coord_last_read = m.last_read_seq.unwrap_or(0);
-            coord_working = matches!(phase.as_str(), "working" | "stuck");
-            coord_needs_user = is_needs_user;
+            coord_working = phase == "working";
+            coord_needs_user = is_needs_user || phase == "stuck";
+            if phase == "stuck" {
+                any_stuck = true;
+            }
             coord_parked_in_wait = is_parked_wait;
         } else if is_task_worker {
             task_workers += 1;
@@ -1520,7 +1524,7 @@ fn build_swarm(store: &Path, coord_id: &str, post_limit: usize, now_secs: i64) -
                     all_task_workers_finished_or_done = false;
                 }
                 "stuck" => {
-                    any_task_working = true;
+                    any_stuck = true;
                     all_task_workers_finished_or_done = false;
                 }
                 "waiting" => {
@@ -1561,7 +1565,7 @@ fn build_swarm(store: &Path, coord_id: &str, post_limit: usize, now_secs: i64) -
         && board.posts.iter().any(|p| p.seq > coord_last_read && p.agent != coord_name);
     let state = if coord_working || any_task_working || coord_has_foreign_unread {
         "active"
-    } else if coord_needs_user {
+    } else if coord_needs_user || any_stuck {
         "needs_user"
     } else if !coord_parked_in_wait && (has_bare_coord_done || (task_workers > 0 && all_task_workers_finished_or_done)) {
         "done"
@@ -2086,5 +2090,79 @@ mod tests {
         assert_eq!(idx[w_help].coordinator_id, COORD);
         assert_eq!(idx[w_help].member_name, "lead-helper");
         assert_eq!(load_summary(store, COORD).unwrap().goal, None);
+    }
+
+    #[test]
+    fn stuck_members_trigger_needs_user_not_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path();
+        let sdir = swarm_dir(store, COORD).unwrap();
+        let future = now_i64() + STUCK_SECS + 30;
+
+        // Case 1: coordinator waiting peacefully, sole worker stuck >10m -> needs_user (NOT active).
+        write_file(
+            &sdir.join("members.json"),
+            &json!({
+                "title": "Stuck Worker",
+                "members": {
+                    "coordinator": {"conversation_id": COORD, "role": "coordinator", "wake_mode": "mentions", "last_read_seq": 0, "killed": false},
+                    "worker": {"conversation_id": W_WORK, "role": "worker", "wake_mode": "working", "last_read_seq": 0, "killed": false}
+                }
+            }).to_string(),
+        );
+        write_transcript(store, COORD, &[
+            json!({"step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "swarm_wait", "args": {"since": "0"}}]}),
+            json!({"step_index": 1, "type": "GENERIC", "status": "DONE", "content": "ok"}),
+        ], true);
+        write_transcript(store, W_WORK, &[
+            json!({"step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "read_file", "args": {"Path": "\"a.rs\""}}]}),
+        ], false);
+
+        let stuck_worker = build_swarm(store, COORD, 5, future).unwrap();
+        assert_eq!(stuck_worker.summary.state, "needs_user");
+        assert!(!is_active(&stuck_worker.summary));
+        assert_eq!(stuck_worker.summary.attention, 1);
+
+        // Case 2: coordinator itself stuck >10m, worker waiting -> needs_user (NOT active).
+        write_transcript(store, COORD, &[
+            json!({"step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "read_file", "args": {"Path": "\"b.rs\""}}]}),
+        ], false);
+        write_transcript(store, W_WORK, &[
+            json!({"step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "waiting"}),
+        ], true);
+        let stuck_coord = build_swarm(store, COORD, 5, future).unwrap();
+        assert_eq!(stuck_coord.summary.state, "needs_user");
+        assert!(!is_active(&stuck_coord.summary));
+        assert_eq!(stuck_coord.summary.attention, 1);
+
+        // Case 3: one worker stuck, another worker actively working -> still active with attention == 1.
+        write_file(
+            &sdir.join("members.json"),
+            &json!({
+                "title": "Mixed Swarm",
+                "members": {
+                    "coordinator": {"conversation_id": COORD, "role": "coordinator", "wake_mode": "mentions", "last_read_seq": 0, "killed": false},
+                    "stuck_w": {"conversation_id": W_WORK, "role": "worker", "wake_mode": "working", "last_read_seq": 0, "killed": false},
+                    "live_w": {"conversation_id": W_WAIT, "role": "worker", "wake_mode": "working", "last_read_seq": 0, "killed": false}
+                }
+            }).to_string(),
+        );
+        write_transcript(store, COORD, &[
+            json!({"step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "waiting"}),
+        ], true);
+        write_transcript(store, W_WORK, &[
+            json!({"step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "read_file", "args": {"Path": "\"old.rs\""}}]}),
+        ], false);
+        // Set live_w with an active background command so it remains actively working at `future`.
+        write_transcript(store, W_WAIT, &[
+            json!({"step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "\"cargo check\"", "toolSummary": "\"Check\""}}]}),
+            json!({"step_index": 1, "type": "GENERIC", "status": "RUNNING", "content": "Running background task with task id: task-live"}),
+            json!({"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Running."}),
+        ], true);
+        let mixed = build_swarm(store, COORD, 5, future).unwrap();
+        assert_eq!(mixed.summary.state, "active");
+        assert!(is_active(&mixed.summary));
+        assert_eq!(mixed.summary.working, 1);
+        assert_eq!(mixed.summary.attention, 1);
     }
 }

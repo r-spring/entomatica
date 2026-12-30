@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) const PROTOCOL: u8 = 2;
 pub(crate) const MANIFEST_MAX_BYTES: usize = 65_536;
 
-const VALID_TARGETS: &[&str] = &["windows-x64", "linux-x64", "linux-arm64"];
+const VALID_TARGETS: &[&str] = &["windows-x64", "linux-x64", "linux-arm64", "node"];
 const VALID_PLACEMENTS: &[&str] = &["tab", "floating", "sidebar"];
 const VALID_MOUNTS: &[&str] = &[
     "bar.pill",
@@ -214,7 +214,12 @@ pub(crate) struct PanelDecl {
     pub(crate) id: String,
     pub(crate) title: String,
     pub(crate) entry: String,
+    #[serde(default)]
     pub(crate) placement: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) placements: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) default_placement: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -376,7 +381,7 @@ pub(crate) fn parse_manifest(bytes: &[u8]) -> Result<Manifest> {
     ensure!(bytes.len() <= MANIFEST_MAX_BYTES, "Manifest exceeds 64 KiB");
     let raw = decode_object_no_dups(bytes)
         .map_err(|_| anyhow!("Invalid manifest JSON or duplicate key"))?;
-    let manifest: Manifest = serde_json::from_value(raw)
+    let mut manifest: Manifest = serde_json::from_value(raw)
         .map_err(|_| anyhow!("Invalid manifest schema or unexpected field"))?;
 
     ensure!(manifest.schema == PROTOCOL, "Unsupported manifest schema");
@@ -417,9 +422,9 @@ pub(crate) fn parse_manifest(bytes: &[u8]) -> Result<Manifest> {
             "ui.panels requires ui.panel capability"
         );
         let mut seen_panels = BTreeSet::new();
-        for panel in &manifest.ui.panels {
+        for panel in &mut manifest.ui.panels {
             ensure!(valid_local_id(&panel.id), "Invalid panel ID");
-            ensure!(seen_panels.insert(panel.id.as_str()), "Duplicate panel ID");
+            ensure!(seen_panels.insert(panel.id.clone()), "Duplicate panel ID");
             ensure!(
                 valid_printable_text(&panel.title, 1, 64),
                 "Invalid panel title"
@@ -428,10 +433,40 @@ pub(crate) fn parse_manifest(bytes: &[u8]) -> Result<Manifest> {
                 valid_rel_path(&panel.entry) && panel.entry.starts_with("ui/"),
                 "Invalid panel entry path"
             );
+            let mut seen_placements = BTreeSet::new();
+            for p in &panel.placements {
+                ensure!(
+                    VALID_PLACEMENTS.contains(&p.as_str()),
+                    "Invalid panel placement"
+                );
+                ensure!(seen_placements.insert(p.as_str()), "Duplicate panel placement");
+            }
+            if let Some(ref def) = panel.default_placement {
+                ensure!(
+                    VALID_PLACEMENTS.contains(&def.as_str()),
+                    "Invalid default_placement"
+                );
+                if !panel.placements.is_empty() {
+                    ensure!(
+                        panel.placements.contains(def),
+                        "default_placement must be listed in placements"
+                    );
+                }
+            }
+            if panel.placement.is_empty() {
+                if let Some(ref def) = panel.default_placement {
+                    panel.placement = def.clone();
+                } else if let Some(first) = panel.placements.first() {
+                    panel.placement = first.clone();
+                }
+            }
             ensure!(
                 VALID_PLACEMENTS.contains(&panel.placement.as_str()),
                 "Invalid panel placement"
             );
+            if panel.default_placement.is_none() {
+                panel.default_placement = Some(panel.placement.clone());
+            }
         }
     }
 
@@ -596,6 +631,52 @@ mod tests {
         for bad in bad_cases {
             assert!(parse_manifest(bad.as_bytes()).is_err(), "accepted bad manifest: {bad}");
         }
+
+        // Cross-platform Node.js entry and multi-placement panel with default_placement.
+        let node_manifest = r#"{
+            "schema": 2,
+            "id": "example.node-monitor",
+            "name": "Spatial Monitor",
+            "version": "2.0.0",
+            "description": "3D spatial monitor add-on.",
+            "publisher": { "name": "Example Publisher", "ed25519": null },
+            "mode": "hybrid",
+            "entry": { "node": "addon.js" },
+            "requires": ["board.tasks", "ui.panel"],
+            "optional": ["ui.slots"],
+            "ui": {
+                "panels": [
+                    {
+                        "id": "monitor",
+                        "title": "Spatial Monitor",
+                        "entry": "ui/page.html",
+                        "placements": ["floating", "tab", "sidebar"],
+                        "default_placement": "floating"
+                    }
+                ],
+                "slots": [
+                    { "id": "status_pill", "mount": "bar.pill" }
+                ]
+            },
+            "storage": {
+                "requested": true,
+                "retention_options": ["volatile", "30d"],
+                "default_retention": "30d"
+            }
+        }"#;
+        let parsed = parse_manifest(node_manifest.as_bytes())?;
+        assert_eq!(parsed.entry.get("node").map(String::as_str), Some("addon.js"));
+        assert_eq!(parsed.ui.panels[0].placement, "floating");
+        assert_eq!(parsed.ui.panels[0].default_placement.as_deref(), Some("floating"));
+        assert_eq!(parsed.ui.panels[0].placements, vec!["floating", "tab", "sidebar"]);
+
+        // Reject invalid default_placement not in placements, or traversal in node entry.
+        assert!(parse_manifest(
+            node_manifest.replace("\"default_placement\": \"floating\"", "\"default_placement\": \"popup\"").as_bytes()
+        ).is_err());
+        assert!(parse_manifest(
+            node_manifest.replace("\"node\": \"addon.js\"", "\"node\": \"../escape.js\"").as_bytes()
+        ).is_err());
         Ok(())
     }
 }

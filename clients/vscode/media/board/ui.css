@@ -129,7 +129,7 @@ body {
   :is(.tile, .srow) { position: relative; border-left: 3px solid var(--c); cursor: pointer; contain: layout style; content-visibility: auto;
     &::before { content: ""; position: absolute; top: 0; left: 0; right: 0; height: 2px; background: var(--p); pointer-events: none; }
     &.s-needs .tt { color: var(--needs); } &.s-done .tt { color: var(--muted); font-weight: 500; } }
-  .tile { display: flex; flex-direction: column; gap: var(--tile-gap); padding: var(--tile-pad); background: var(--card); border: 1px solid var(--hair); border-radius: 6px; overflow: hidden; contain-intrinsic-size: auto 130px;
+  .tile { display: flex; flex-direction: column; flex-shrink: 0; gap: var(--tile-gap); padding: var(--tile-pad); background: var(--card); border: 1px solid var(--hair); border-radius: 6px; overflow: hidden; contain-intrinsic-size: auto 130px;
     &:hover { border-color: var(--hair2); border-left-color: var(--c); } &.on { border-color: var(--focus); border-left-color: var(--c); box-shadow: 0 0 0 1px var(--focus); }
     &.s-needs { background: color-mix(in srgb, var(--needs) 8%, var(--card)); } }
   .t-h { display: flex; gap: 8px; align-items: baseline; justify-content: space-between; }

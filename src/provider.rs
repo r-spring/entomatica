@@ -17,11 +17,12 @@ pub const PROVIDERS: [&str; 4] = ["claude", "codex", "grok", "antigravity"];
 pub const PERMISSIONS: [&str; 5] = ["ask", "edits", "auto", "bypass", "plan"];
 pub(crate) const ALLOWS_BYPASS: &str = "--allow-dangerously-skip-permissions";
 pub const CODEX_WSL_PREF: &str = "ui.codex.wsl";
+pub const REMOTE_LOGIN_ENV: &str = "ENTOMATICA_REMOTE_LOGIN";
 
 struct ProviderSpec {
     name: &'static str, bin: &'static str, home_rel: &'static [&'static str],
     env_dir: &'static str, env_keys: &'static [&'static str], panel_perm: bool,
-    login: &'static [&'static str], logout: &'static [&'static str],
+    login: &'static [&'static str], login_remote: &'static [&'static str], logout: &'static [&'static str],
     perms: &'static [(&'static str, &'static str, &'static str)],
 }
 
@@ -29,7 +30,7 @@ const SPECS: &[ProviderSpec] = &[
     ProviderSpec {
         name: "claude", bin: "claude", home_rel: &[".local", "bin"],
         env_dir: "CLAUDE_CONFIG_DIR", env_keys: &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"],
-        panel_perm: true, login: &["auth", "login"], logout: &["auth", "logout"],
+        panel_perm: true, login: &["auth", "login"], login_remote: &["auth", "login"], logout: &["auth", "logout"],
         perms: &[
             ("ask", "Manual", "Asks before edits and most commands"),
             ("edits", "Accept edits", "Edits and deletes project files without asking"),
@@ -41,7 +42,7 @@ const SPECS: &[ProviderSpec] = &[
     ProviderSpec {
         name: "codex", bin: "codex", home_rel: &[],
         env_dir: "CODEX_HOME", env_keys: &["OPENAI_API_KEY", "CODEX_API_KEY"],
-        panel_perm: true, login: &["login"], logout: &["logout"],
+        panel_perm: true, login: &["login"], login_remote: &["login", "--device-auth"], logout: &["logout"],
         perms: &[
             ("ask", "Read only", "Reads files, and asks before it changes anything"),
             ("edits", "Ask for approval", "Works in its folder, and asks to edit external files and use the internet"),
@@ -52,7 +53,7 @@ const SPECS: &[ProviderSpec] = &[
     ProviderSpec {
         name: "grok", bin: "grok", home_rel: &[".grok", "bin"],
         env_dir: "GROK_HOME", env_keys: &["XAI_API_KEY", "GROK_DEPLOYMENT_KEY"],
-        panel_perm: false, login: &["login"], logout: &["logout"],
+        panel_perm: false, login: &["login"], login_remote: &["login", "--device-auth"], logout: &["logout"],
         perms: &[
             ("ask", "Ask", "Asks before each edit and command. Reading runs without asking"),
             ("edits", "Accept edits", "Edits files without asking, and asks before commands"),
@@ -63,7 +64,7 @@ const SPECS: &[ProviderSpec] = &[
     },
     ProviderSpec {
         name: "antigravity", bin: "agy", home_rel: &[".gemini", "bin"],
-        env_dir: "", env_keys: &[], panel_perm: false, login: &["login"], logout: &["logout"],
+        env_dir: "", env_keys: &[], panel_perm: false, login: &["login"], login_remote: &["login", "--no-browser"], logout: &["logout"],
         perms: &[
             ("edits", "Accept edits", "Approves file edits, and asks before commands"),
             ("plan", "Plan", "Researches and plans without making changes"),
@@ -388,13 +389,42 @@ pub(crate) fn as_sign_in(cmd: &mut std::process::Command, provider: &str, accoun
     let (set, unset) = sign_in_env(provider, account)?;
     for k in unset { cmd.env_remove(k); }
     for (k, v) in set { cmd.env(k, v); }
-    for k in ["ENTOMATICA_TASK", "ENTOMATICA_ATTEMPT", "ENTOMATICA_PROJECT", "CLAUDECODE"] { cmd.env_remove(k); }
+    for k in ["ENTOMATICA_TASK", "ENTOMATICA_ATTEMPT", "ENTOMATICA_PROJECT", REMOTE_LOGIN_ENV, "CLAUDECODE"] { cmd.env_remove(k); }
     Ok(())
 }
 
-pub fn signing(provider: &str, out: bool, folder: &str) -> Vec<String> {
-    let base: &[&str] = match (spec(provider), out) {
-        (Some(s), false) => s.login, (Some(s), true) => s.logout, (None, false) => &["login"], (None, true) => &["logout"],
+fn remote_login_from(mut get: impl FnMut(&str) -> Option<String>) -> bool {
+    if let Some(raw) = get(REMOTE_LOGIN_ENV) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return text::parse_bool_pref(trimmed).unwrap_or(true);
+        }
+    }
+    if ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
+        .into_iter()
+        .any(|k| get(k).is_some_and(|v| !v.trim().is_empty()))
+    {
+        return true;
+    }
+    ["CODESPACES", "REMOTE_CONTAINERS"].into_iter().any(|k| {
+        get(k).is_some_and(|v| {
+            let trimmed = v.trim();
+            !trimmed.is_empty() && text::parse_bool_pref(trimmed).unwrap_or(true)
+        })
+    })
+}
+
+pub fn is_remote_login() -> bool {
+    remote_login_from(|k| env::var(k).ok())
+}
+
+pub fn signing_for(provider: &str, out: bool, folder: &str, remote: bool) -> Vec<String> {
+    let base: &[&str] = match (spec(provider), out, remote) {
+        (Some(s), true, _) => s.logout,
+        (Some(s), false, true) => s.login_remote,
+        (Some(s), false, false) => s.login,
+        (None, true, _) => &["logout"],
+        (None, false, _) => &["login"],
     };
     let mut words: Vec<String> = base.iter().map(|&w| w.to_owned()).collect();
     let named = Path::new(folder).file_name().and_then(OsStr::to_str).unwrap_or_default();
@@ -434,6 +464,10 @@ pub fn agy_mode_prefix_for(goal: bool, swarm: bool, prompt: &str) -> String {
 }
 
 pub fn plan(db: &Board, task: &Task, shown: Shown) -> Result<Plan> {
+    plan_with_resume(db, task, shown, None)
+}
+
+pub fn plan_with_resume(db: &Board, task: &Task, shown: Shown, resume_prompt: Option<&str>) -> Result<Plan> {
     ensure!(!task.provider.is_empty(), "Task #{} has no provider. Set one with  entomatica edit {} --provider claude,  or name a program after --", task.id, task.id);
     ensure!(task.permission.is_empty() || PERMISSIONS.contains(&task.permission.as_str()), "Unknown permission {}. Use one of: {}", task.permission, PERMISSIONS.join(", "));
     let supported = permissions(&task.provider);
@@ -450,6 +484,7 @@ pub fn plan(db: &Board, task: &Task, shown: Shown) -> Result<Plan> {
         }
     }
     let (prompt, resume) = (task.prompt.trim(), !task.session.is_empty());
+    let resume_prompt = resume_prompt.map(str::trim).filter(|s| !s.is_empty());
     let (mut args, mut session): (Vec<String>, Option<String>) = (Vec::new(), None);
     let worded = |t: &str| if t.contains(char::is_whitespace) { t.to_owned() } else { format!("{t} ") };
     let program = match task.provider.as_str() {
@@ -461,6 +496,7 @@ pub fn plan(db: &Board, task: &Task, shown: Shown) -> Result<Plan> {
             if let Some(m) = claude_permission(&task.permission)? { push_opt(&mut args, "--permission-mode", m); }
             if offers_bypass(task) { args.push(ALLOWS_BYPASS.into()); }
             if !prompt.is_empty() && !resume && shown == Shown::Terminal { args.extend(["--".into(), worded(prompt)]); }
+            else if let Some(rp) = resume_prompt.filter(|_| resume) { args.extend(["--".into(), worded(rp)]); }
             located("claude")?
         }
         "codex" => {
@@ -485,7 +521,15 @@ pub fn plan(db: &Board, task: &Task, shown: Shown) -> Result<Plan> {
             for ev in ["SessionStart", "UserPromptSubmit", "PostToolUse", "PostToolUseFailure", "PermissionRequest", "Stop", "StopFailure", "Interrupt"] {
                 args.extend(["-c".into(), format!("hooks.{ev}=[{{matcher=\"*\",hooks=[{{type=\"command\",command=\"{line}\"}}]}}]")]);
             }
-            if resume { args.extend(["-c".into(), "tui.resume_cwd=\"current\"".into(), task.session.clone()]); }
+            if resume {
+                args.extend(["-c".into(), "tui.resume_cwd=\"current\"".into()]);
+                if let Some(rp) = resume_prompt {
+                    let p = if wsl.is_some() { crate::wsl::translate_attachment_text(rp, distro.unwrap_or_default()) } else { rp.to_owned() };
+                    args.extend(["--".into(), task.session.clone(), worded(&p)]);
+                } else {
+                    args.push(task.session.clone());
+                }
+            }
             if !prompt.is_empty() && !resume {
                 let p = if wsl.is_some() { crate::wsl::translate_attachment_text(prompt, distro.unwrap_or_default()) } else { prompt.to_owned() };
                 args.extend(["--".into(), worded(&p)]);
@@ -509,6 +553,7 @@ pub fn plan(db: &Board, task: &Task, shown: Shown) -> Result<Plan> {
                 push_opt(&mut args, "--permission-mode", m);
             }
             if !prompt.is_empty() && !resume { args.extend(["--".into(), worded(prompt)]); }
+            else if let Some(rp) = resume_prompt.filter(|_| resume) { args.extend(["--".into(), worded(rp)]); }
             located("grok")?
         }
         "antigravity" => {
@@ -532,6 +577,8 @@ pub fn plan(db: &Board, task: &Task, shown: Shown) -> Result<Plan> {
             if !prompt.is_empty() && !resume {
                 let prefix = agy_mode_prefix_for(task.goal_mode, task.swarm_mode, prompt);
                 args.push(format!("--prompt-interactive={prefix}{prompt}"));
+            } else if let Some(rp) = resume_prompt.filter(|_| resume) {
+                args.push(format!("--prompt-interactive={rp}"));
             }
             located("antigravity")?
         }
@@ -654,5 +701,104 @@ mod tests {
         ] {
             assert!(candidates.contains(&expected), "missing candidate {}", expected.display());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plan_with_resume_passes_prompt_only_when_resuming_existing_sessions() {
+        use std::os::unix::fs::PermissionsExt;
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (home_dir, bin_dir, project) = (root.join("home"), root.join("bin"), root.join("repo"));
+        fs::create_dir_all(&home_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        for name in ["claude", "codex", "grok", "agy"] {
+            let p = bin_dir.join(name);
+            fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+            let mut perms = fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&p, perms).unwrap();
+        }
+        let prev_home = env::var_os("ENTOMATICA_HOME");
+        let prev_path = env::var_os("PATH");
+        env::set_var("ENTOMATICA_HOME", &home_dir);
+        env::set_var("PATH", &bin_dir);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Board::init(&project, 4).unwrap();
+            let mut db = Board::open(&project).unwrap();
+            let add_task = |db: &mut Board, prov: &str, sess: &str, goal: bool, swarm: bool| {
+                let id = db.add(Some("Resume task"), true, false, &Fields {
+                    provider: Some(prov.into()),
+                    place: Some("held".into()),
+                    prompt: Some("Initial work".into()),
+                    goal_mode: Some(goal),
+                    swarm_mode: Some(swarm),
+                    ..Fields::default()
+                }).unwrap();
+                if !sess.is_empty() { db.set_session(id, sess).unwrap(); }
+                db.task(id).unwrap()
+            };
+
+            let grok = add_task(&mut db, "grok", "grok-sess-1", false, false);
+            assert!(!plan(&db, &grok, Shown::Held).unwrap().args.iter().any(|a| a == "--"));
+            let g_res = plan_with_resume(&db, &grok, Shown::Held, Some("Resume.")).unwrap().args;
+            assert_eq!(g_res.windows(2).find(|w| w[0] == "--resume").map(|w| w[1].as_str()), Some("grok-sess-1"));
+            assert_eq!(&g_res[g_res.len() - 2..], &["--", "Resume. "]);
+
+            let agy = add_task(&mut db, "antigravity", "agy-sess-1", true, true);
+            assert!(!plan(&db, &agy, Shown::Held).unwrap().args.iter().any(|a| a.starts_with("--prompt-interactive")));
+            let a_res = plan_with_resume(&db, &agy, Shown::Held, Some("Resume.")).unwrap().args;
+            assert!(a_res.contains(&"--conversation=agy-sess-1".to_owned()), "{a_res:?}");
+            assert!(a_res.contains(&"--prompt-interactive=Resume.".to_owned()), "{a_res:?}");
+            assert!(!a_res.iter().any(|a| a.contains("/goal") || a.contains("/swarm")), "{a_res:?}");
+
+            // A fresh task without a session ignores resume_prompt and uses its own initial prompt.
+            let fresh_grok = add_task(&mut db, "grok", "", false, false);
+            let fg_args = plan_with_resume(&db, &fresh_grok, Shown::Held, Some("Resume.")).unwrap().args;
+            assert_eq!(&fg_args[fg_args.len() - 2..], &["--", "Initial work"]);
+        }));
+        match prev_home { Some(v) => env::set_var("ENTOMATICA_HOME", v), None => env::remove_var("ENTOMATICA_HOME") }
+        match prev_path { Some(v) => env::set_var("PATH", v), None => env::remove_var("PATH") }
+        if let Err(p) = outcome { std::panic::resume_unwind(p); }
+    }
+
+    #[test]
+    fn signing_for_remote_uses_headless_provider_flags() {
+        assert_eq!(signing_for("claude", false, "/tmp/plain", false), ["auth", "login"]);
+        assert_eq!(signing_for("claude", false, "/tmp/plain", true), ["auth", "login"]);
+        assert_eq!(signing_for("claude", false, "/tmp/alice@example.com", true), ["auth", "login", "--email", "alice@example.com"]);
+        assert_eq!(signing_for("claude", true, "/tmp/alice@example.com", true), ["auth", "logout"]);
+
+        assert_eq!(signing_for("codex", false, "", false), ["login"]);
+        assert_eq!(signing_for("codex", false, "", true), ["login", "--device-auth"]);
+        assert_eq!(signing_for("codex", true, "", true), ["logout"]);
+
+        assert_eq!(signing_for("grok", false, "", false), ["login"]);
+        assert_eq!(signing_for("grok", false, "", true), ["login", "--device-auth"]);
+        assert_eq!(signing_for("grok", true, "", true), ["logout"]);
+
+        assert_eq!(signing_for("antigravity", false, "", false), ["login"]);
+        assert_eq!(signing_for("antigravity", false, "", true), ["login", "--no-browser"]);
+        assert_eq!(signing_for("antigravity", true, "", true), ["logout"]);
+    }
+
+    #[test]
+    fn remote_login_detection_honors_env_and_overrides() {
+        let check = |pairs: &[(&str, &str)]| {
+            remote_login_from(|key| {
+                pairs.iter().find(|(k, _)| *k == key).map(|(_, v)| (*v).to_owned())
+            })
+        };
+        assert!(!check(&[]));
+        assert!(check(&[("SSH_CONNECTION", "10.0.0.1 1234 10.0.0.2 22")]));
+        assert!(check(&[("SSH_CLIENT", "10.0.0.1 1234 22")]));
+        assert!(check(&[("SSH_TTY", "/dev/pts/1")]));
+        assert!(check(&[("CODESPACES", "true")]));
+        assert!(check(&[("REMOTE_CONTAINERS", "true")]));
+        assert!(check(&[("ENTOMATICA_REMOTE_LOGIN", "1")]));
+        assert!(!check(&[("ENTOMATICA_REMOTE_LOGIN", "0"), ("SSH_CONNECTION", "10.0.0.1 1234 10.0.0.2 22")]));
+        assert!(!check(&[("CODESPACES", "false")]));
     }
 }

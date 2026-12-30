@@ -72,9 +72,9 @@ Every managed bundle and registered companion supplies a UTF-8 JSON `manifest.js
 - `version`: semver `MAJOR.MINOR.PATCH` (`u32` components, no leading zeros).
 - `publisher.ed25519`: `null` (allowed for local/unsigned builds with explicit UI warning) or 64 lowercase hex chars matching the signature in `package.json`.
 - `mode`: `"bundle" | "companion" | "hybrid"`.
-- `entry`: object mapping target (`"windows-x64" | "linux-x64" | "linux-arm64"`) to a relative forward-slash path inside the bundle (no `..`, no leading `/`, no symlinks/reparse points, no reserved Windows device names). May be omitted or empty for `"companion"` mode.
+- `entry`: object mapping target (`"windows-x64" | "linux-x64" | "linux-arm64" | "node"`) to a relative forward-slash path inside the bundle (no `..`, no leading `/`, no symlinks/reparse points, no reserved Windows device names). When `"node"` is provided (e.g. `"node": "addon.js"`), the supervisor spawns `node <addon-dir>/<rel>` directly with no shell across Windows and Linux. May be omitted or empty for `"companion"` mode.
 - `requires` / `optional`: arrays of known capability names from Section 2; no duplicates within or across lists.
-- `ui.panels[]`: relative `entry` path inside `ui/`, `placement`: `"tab" | "floating" | "sidebar"`. Requires `"ui.panel"` in `requires` or `optional`.
+- `ui.panels[]`: `{ id, title, entry, placement?, placements?, default_placement? }`. Relative `entry` path inside `ui/`; `placement` / `default_placement` / `placements[]` values are `"tab" | "floating" | "sidebar"`. `id` accepts lowercase ASCII letters, digits, hyphens, and underscores. Requires `"ui.panel"` in `requires` or `optional`.
 - `ui.slots[]`: `mount` must be one of `bar.pill | card.badge | composer.advisor | composer.action | settings.section`. Requires `"ui.slots"` in `requires` or `optional`.
 - `storage.retention_options[]`: subset of `["volatile", "7d", "30d", "90d", "keep"]`. `default_retention` must be in `retention_options`.
 
@@ -102,13 +102,13 @@ All optional capabilities default **off**. Every capability maps to a typed Rust
 | `board.processes` | Event-driven process tree from `src/procs.rs`: `task_id`, `attempt`, `watched`, `shared`, `id`, `parent`, `pid`, `program`, `kind` (14 kinds), `doing`, redacted `command`, `state`, `started`, `ended`, `exit` | Unredacted secrets (`vault::redact_display` applied before emit), processes outside session trees | Watch every child process each task starts and what it does. |
 | `board.activity` | Subagent tree (`src/agents.rs`), active tool/MCP calls, resource touches (`file\|dir\|url\|mcp` + `read\|write\|search\|call`), cross-task file clash arcs, context budget (`used_tokens`, `limit_tokens`, `percent`, `cue`) | Full conversation prose, full tool output bodies, file contents | Watch subagents, active tools, file touches, clashes, and context usage. |
 | `board.multi` | Cross-board access via `boards.list` and `"board_id": "*"` subscriptions across all trusted boards on this machine | Untrusted boards, folders outside `~/.entomatica/boards/` | Access all trusted Entomatica boards (not just one). |
-| `inspect.ondemand` | Pull-only RPCs (`inspect.conversation`, `inspect.terminal`, `inspect.tool`, `inspect.file_diff`) with bounded slices and secret redaction | Continuous background transcript scraping, files outside task workspace, credential stores | Load redacted chat, terminal, tool output, or diffs only when you click. |
+| `inspect.ondemand` | Pull-only RPCs (`inspect.conversation`, `inspect.terminal`, `inspect.tool`, `inspect.file_diff`, `inspect.file_history`, `inspect.activity_replay`) with bounded slices and secret redaction | Continuous background transcript scraping, files outside allowed local paths, credential stores | Load redacted chat, terminal, tool output, diffs, file history, or replay only when you click. |
 
 ### Tier 3 — Gated Host Actions (bidirectional, never silent)
 
 | Capability | Unlocked RPC(s) | Hard guardrails | Consent summary shown to user |
 |---|---|---|---|
-| `action.focus` | `focus.session`, `focus.file` | Focuses an existing session (panel or terminal, scrolled to bottom) or opens a file/diff. Never starts/resumes a task or touches files outside trusted roots. | Jump back to a task's session or open its files when you double-click. |
+| `action.focus` | `focus.session`, `focus.file`, `open.url` | Focuses an existing session (panel or terminal, scrolled to bottom), opens a workspace or validated local file/diff, or asks user confirmation before opening an `http(s)` URL. Never starts/resumes a task or probes UNC shares. | Jump back to a task's session or open its files when you double-click. |
 | `action.advise` | `request.advise` → `advice.publish` | Read-only display badge/card; preserves user's model selection; never switches models or blocks queueing. | Show advisory recommendations in the New Task composer and cards. |
 | `action.propose_plan` | `request.optimize_plan` → `plan.propose` | Validates against `src/plans.rs` v2 schema; loads into Plan Review UI only; never auto-queues or auto-starts tasks. | Send a draft plan into Plan Review for your editing and confirmation. |
 | `action.record_verdict` | `verdict.record` | Writes verdict (`pass\|partial\|rejected\|withdrawn`) or intervention tag only on explicit user action; logs source `addon:<id>`. | Save a verdict or tag you pick inside the add-on UI back to the board. |
@@ -130,7 +130,8 @@ All optional capabilities default **off**. Every capability maps to a typed Rust
   - Max frame size: **262,144 bytes (256 KiB)** including `\n` (enforced while reading).
   - Max JSON nesting depth: **24**.
   - Duplicate keys rejected at every depth (including escaped Unicode aliases).
-  - Integer counters: `0..=9_007_199_254_740_991` (`(1u64 << 53) - 1`).
+  - Integer counters: `±9_007_199_254_740_991` (`±((1u64 << 53) - 1)`). Finite JSON `f64` floats are accepted; `NaN`/`Infinity` are rejected.
+  - Max `ui.panel.post` message payload: **200 KiB** (fits inside the 256 KiB bus frame).
   - Max in-flight requests per sender: **64**.
   - Per-subscriber outbound queue: **1,024 ordered frames** or **32 MiB**, plus latest-wins coalescing for replaceable snapshot keys.
 - **Message shapes:**
@@ -157,11 +158,11 @@ All optional capabilities default **off**. Every capability maps to a typed Rust
 
 | Method | Direction | Params / Result summary |
 |---|---|---|
-| `boards.list` | Add-on → Host | Requires `board.multi` (otherwise returns only assigned single board). Result: `{ boards: [{ board_id, name, path_label, active, trusted, task_count }] }`. |
-| `subscribe` | Add-on → Host | **Params:** `{ board_id: "<id>" | "*", topics: [...], cursor?: "<tok>" }`. Denies entire request if any topic or board scope is unauthorized. Result: `{ stream, board_id, topics[], grant_epoch }`. |
+| `boards.list` | Add-on → Host | Requires `board.multi` (otherwise returns only assigned single board). Result: `{ boards: [{ board_id, name, path, path_label, active, trusted, task_count }] }`. |
+| `subscribe` | Add-on → Host | **Params:** `{ board_id: "<id>" | "*", topics: [...], cursor?: "<tok>" }`. Accepts both stream cursors (`e<epoch>:<stream>:q<seq>`) and `snapshot` `cut_cursor` (`e<epoch>:cut:<n>`), replaying buffered events since the cursor when available. Denies entire request if any topic or board scope is unauthorized. Result: `{ stream, board_id, topics[], grant_epoch }`. |
 | `unsubscribe` | Add-on → Host | **Params:** `{ stream }`. Result: `{}`. |
-| `snapshot` | Add-on → Host | **Params:** `{ board_id, topic, page?: "<tok>", limit?: 1..200 }`. Result: `{ records[], next: "<tok>"|null, cut_cursor, grant_epoch }`. Single consistent cut; page tokens single-use. |
-| `event` | Host → Add-on | Notification: `{ stream, seq, board_id, topic, op: "upsert"|"delete", revision, grant_epoch, record }`. `seq` starts at 1 per stream. |
+| `snapshot` | Add-on → Host | **Params:** `{ board_id: "<id>" | "*", topic, page?: "<tok>", limit?: 1..200 }`. Supports `"*"` across all trusted boards when `board.multi` is granted (every record carries `board_id`). Result: `{ records[], next: "<tok>"|null, cut_cursor, grant_epoch }`. Single consistent cut; page tokens single-use. |
+| `event` | Host → Add-on | Notification: `{ stream, seq, board_id, topic, op: "upsert"|"delete", revision, grant_epoch, record }`. `seq` starts at 1 per stream. Emitted live by the bus multi-board pump only for topics with active subscribers. |
 | `ack` | Add-on → Host | **Params:** `{ stream, seq }`. Idempotent highest contiguous processed sequence. Result: `{ cursor }`. Rejects future/foreign seq. |
 | `gap` | Host → Add-on | Notification: `{ stream, topic, reason: "overflow"|"cursor_expired"|"adapter_drift"|"host_restart", lost_estimate: u64|null }`. |
 
@@ -169,25 +170,32 @@ All optional capabilities default **off**. Every capability maps to a typed Rust
 
 | Method | Direction | Params / Result summary |
 |---|---|---|
-| `inspect.conversation` | Add-on → Host | `{ board_id, task_id, agent_id?, cursor?, limit? }` → `{ entries: [{ o, i, at, kind, name, call, text, error, size? }], next, truncated }`. |
-| `inspect.terminal` | Add-on → Host | `{ board_id, task_id, lines?: 1..2000 }` → `{ lines[], redacted: true, live }`. |
-| `inspect.tool` | Add-on → Host | `{ board_id, task_id, call_id }` → `{ call_id, name, input_redacted, output_redacted, error, duration_ms, truncated }`. |
-| `inspect.file_diff` | Add-on → Host | `{ board_id, task_id, path }` → `{ path, status: "added"|"modified"|"deleted", hunks[], truncated }`. Path validated inside task worktree/workspace. |
+| `inspect.conversation` | Add-on → Host | `{ board_id, task_id, agent_id?, cursor?, limit?: 1..200, direction?: "forward"\|"backward" }` → `{ entries: [{ o, i, at, kind, name, call, text, error, size }], thoughts: [{ at, text, cut? }], recorded_thoughts, unrecorded_thoughts, direction, more, next, truncated }`. Omitting `agent_id` (or `"main"`/`"task:<id>"`) inspects the **main task transcript** (falling back to board turns); passing a subagent ID inspects that subagent. `direction: "backward"` paginates newest-first for "Load earlier" UX. |
+| `inspect.terminal` | Add-on → Host | `{ board_id, task_id, lines?: 1..2000 }` → `{ lines[], commands: [{ call_id?, command, output?, error, at?, end? }], source: "pty"\|"transcript"\|"processes"\|"none", redacted: true, live, note? }`. Reads live held PTY screen via `attach::screen_at` first, always extracts redacted shell command/output pairs from the task transcript, and falls back to process logs only when neither exists. |
+| `inspect.tool` | Add-on → Host | `{ board_id, task_id, call_id }` → `{ call_id, name, input_redacted, output_redacted, structured_patch?, error, duration_ms, truncated }`. Searches both the main task transcript and all subagents. |
+| `inspect.file_diff` | Add-on → Host | `{ board_id, task_id, path }` → `{ path, status: "added"\|"modified"\|"deleted", hunks[], truncated }`. Covers committed branch changes vs merge-base, staged changes, unstaged changes, and untracked new files inside the task workspace. |
+| `inspect.file_history` | Add-on → Host | `{ board_id, task_id?, path, outside_worktree?: bool, limit?: 1..100 }` → `{ path, edits: [{ task_id, agent_id?, label, tool?, at?, diff? }], truncated }`. Newest-first chronological edits across native file tools and shell-command writes (via `shell_paths`) for the task + subagents (or across recent board tasks when `task_id` is omitted). |
+| `inspect.activity_replay` | Add-on → Host | `{ board_id, task_id, limit?: 1..2000 }` → `{ board_id, task_id, provider, title, state, records[], truncated }`. Chronological reconstruction of canonical `board.activity` (`agent`, `call`, `resource`, `context`) records from an ended or live task's transcript and board events. |
 
-### 4.4 Bidirectional actions & UI callbacks
+### 4.4 Bidirectional actions, UI host bridge, & control RPCs
 
-| Method | Direction | Capability | Summary |
+| Method | Direction | Capability / Role | Summary |
 |---|---|---|---|
-| `focus.session` | Add-on → Host | `action.focus` | `{ board_id, task_id, agent_id? }` → `{ focused: bool, place, reason? }`. Uses Entomatica's single unified show-session path (panel or terminal, scrolled to bottom). |
-| `focus.file` | Add-on → Host | `action.focus` | `{ board_id, task_id, path, mode?: "open"|"diff" }` → `{ opened: bool, reason? }`. |
-| `request.advise` | Host → Add-on | `action.advise` | `{ request_id, board_id, draft_rev, features, available_candidates[] }`. Sent when the user edits/opens the composer or explicitly clicks Refresh Advice (never background polling). |
-| `advice.publish` | Add-on → Host | `action.advise` | `{ request_id?, board_id, target: "composer" | { task_id }, decision }`. |
+| `focus.session` | Add-on → Host | `action.focus` | `{ board_id, task_id, agent_id? }` → `{ focused, place, dispatched }`. Dispatches `{ op: "focus.session", board_id, task_id, agent_id?, place, provider?, session?, cwd }` to connected `ui_host` clients. |
+| `focus.file` | Add-on → Host | `action.focus` | `{ board_id, task_id?, path, mode?: "open"\|"diff", line?, column?, outside_worktree?: bool }` → `{ opened, dispatched }`. Validates workspace containment (or strict local non-UNC path when `outside_worktree: true`) and dispatches `{ op: "focus.file", ..., resolved_path, diff }` to `ui_host`. |
+| `open.url` | Add-on → Host | `action.focus` | `{ url, board_id?, task_id? }` → `{ requested, dispatched }`. Validates `http://` or `https://` with no embedded credentials; `ui_host` prompts explicit user confirmation before opening externally. |
+| `request.advise` | Host → Add-on | `action.advise` | `{ request_id, board_id, draft_rev, features, available_candidates[] }`. Sent when the user edits/opens the composer or clicks Refresh Advice. |
+| `advice.publish` | Add-on → Host | `action.advise` | `{ request_id?, board_id, target: "composer" \| { task_id }, decision }` → `{ published, dispatched }`. |
 | `request.optimize_plan` | Host → Add-on | `action.propose_plan` | `{ request_id, board_id, draft_rev, draft_structure, constraints, available_candidates[] }`. Triggered ONLY when user clicks **Optimize Plan**. |
-| `plan.propose` | Add-on → Host | `action.propose_plan` | `{ request_id, board_id, draft_rev, plan_v2, rationale_sidecar }`. Engine validates via `plans::validate` before handing to Plan Review UI. |
-| `verdict.record` | Add-on → Host | `action.record_verdict` | `{ board_id, task_id, verdict, tag?, user_confirmed: true }` → `{ saved: bool, revision }`. |
-| `ui.slot.update` | Add-on → Host | `ui.slots` | `{ slot_id, descriptor }` (validated declarative descriptor, see Section 5). |
-| `ui.panel.post` | Add-on → Host | `ui.panel` | `{ panel_id, message }` forwarded to the add-on's embedded `WebviewPanel`. |
-| `ui.event` | Host → Add-on | `ui.slots` / `ui.panel` | `{ source_type: "slot"|"panel", source_id, event, payload }`. |
+| `plan.propose` | Add-on → Host | `action.propose_plan` | `{ request_id, board_id, draft_rev, plan_v2, rationale_sidecar }` → `{ accepted, draft_only, dispatched }`. Validated via `plans::validate`. |
+| `verdict.record` | Add-on → Host | `action.record_verdict` | `{ board_id, task_id, verdict: "pass"\|"partial"\|"rejected"\|"withdrawn", tag?, user_confirmed: true }` → `{ saved, verdict, revision }`. Updates `horizon_grade` fact and records `measure.verdict`, optional `measure.tag`, and `addon.verdict` audit events. |
+| `ui.slot.update` | Add-on → Host | `ui.slots` | `{ slot_id, board_id?, task_id?, descriptor: object \| null }` → `{ updated, cleared, dispatched }`. `descriptor: null` clears a slot. Host enriches dispatched event with declared `mount`. |
+| `ui.panel.post` | Add-on → Host | `ui.panel` | `{ panel_id, message }` (up to 200 KiB) → `{ posted, dispatched }`, delivered live to the add-on's embedded `WebviewPanel`. |
+| `ui.event` | Host → Add-on | `ui.slots` / `ui.panel` | Notification: `{ source: "slot"\|"panel", panel_id?, slot_id?, event, payload }`. Includes `panel_opened` and `panel_closed` lifecycle notices. |
+| `ui_dispatch` | Bus → `ui_host` | `entomatica.ui_host` | Live notification pushed to connected UI hosts (`{ method: "ui_dispatch", params: { op, addon_id, ... } }`) covering all UI actions plus `addon.status` supervisor transitions. Latest `ui.slot.update` descriptors are replayed when a UI host connects. |
+| `ui.host_event` | `ui_host` → Bus | `entomatica.ui_host` | `{ addon_id, source: "panel"\|"slot", panel_id?, slot_id?, event, payload }` → `{ delivered, recipients }`. Routes user interactions from editor webviews directly to the target add-on's `ui.event` stream. |
+| `control.announce_surface` | Add-on → Host | Authenticated add-on | `{ web_url: "http://127.0.0.1:<port>/..." \| null }` → `{ announced, web_url }`. Publishes or clears a local loopback browser surface URL (auto-cleared on disconnect). |
+| `control.status` / `control.start_addon` / `control.stop_addon` / `control.reload_grants` | Control / `ui_host` → Bus | `entomatica.control` / `ui_host` | Live supervisor lifecycle management and status (pid, restarts, connected, lag, accepted, dropped, last_error, web_url). |
 
 ---
 
@@ -221,11 +229,15 @@ Every Tier-1 record wraps the payload in:
 ### 5.2 Tier 2 — Aligned with `src/board.rs`, `src/procs.rs`, `src/agents.rs`, `src/activity.rs`
 
 - **`board.tasks`** (`TaskView`):
+  Includes core card fields (`id`, `board_id`, `title`, `state`, `group`, `running_via`, `attempt`, `parent`, `needs`, `provider`, `model`, `effort`, `place`, `attention`, `line`, `said`, `pid`, `held`, `open_todos`, `unread`, `ready`, `session`, `cwd_label`, `worktree`, `branch`, `flag`, `created`, `began`, `updated`, `turned`, `grade`, `has_checks`, `checks`, `goal_mode`, `swarm_mode`, `swarm`, `wait_why`, `wait_tool`, `context_tokens`, `context_limit`, `context_percent`).
   ```json
   {
+    "board_id": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4",
     "id": 109,
     "title": "Rewrite add-on system specs",
     "state": "running",
+    "group": "running",
+    "running_via": null,
     "attempt": 1,
     "parent": null,
     "needs": [101],
@@ -235,6 +247,14 @@ Every Tier-1 record wraps the payload in:
     "place": "panel",
     "attention": "working",
     "line": "Editing docs/addons/v2/schemas.md",
+    "said": null,
+    "pid": 18200,
+    "held": false,
+    "open_todos": 2,
+    "unread": 0,
+    "ready": true,
+    "session": "sess-109",
+    "cwd_label": "entomatica",
     "worktree": ".entomatica/worktrees/109",
     "branch": "entomatica/109",
     "flag": "",
@@ -246,7 +266,12 @@ Every Tier-1 record wraps the payload in:
     "has_checks": true,
     "checks": "pass",
     "goal_mode": false,
-    "swarm_mode": false
+    "swarm_mode": false,
+    "wait_why": null,
+    "wait_tool": null,
+    "context_tokens": 42000,
+    "context_limit": 200000,
+    "context_percent": 21
   }
   ```
 - **`board.processes`** (`ProcEvent`, 1:1 with `src/procs.rs` `Proc`):
@@ -270,12 +295,12 @@ Every Tier-1 record wraps the payload in:
   }
   ```
   `kind` values (exact match with `src/procs.rs`): `asks`, `provider`, `test`, `build`, `server`, `git`, `install`, `mcp`, `browser`, `search`, `script`, `shell`, `session`, `other`.
-- **`board.activity`** (`ActivityEvent`, 1:1 with `src/agents.rs` & `src/activity.rs`):
-  - Variant `"agent"`: `{ id, parent, provider, role, title, model, effort, state: "running"|"quiet"|"completed"|"failed"|"interrupted", doing, steps, started, updated, ended, cli, depth, task_id }`.
-  - Variant `"call"`: `{ task_id, agent_id, call_id, phase: "start"|"end"|"error", kind: "tool"|"mcp"|"shell", name, summary, server?, at, duration_ms? }`.
-  - Variant `"resource"`: `{ task_id, agent_id, call_id, kind: "file"|"dir"|"url"|"mcp", op: "read"|"write"|"search"|"call", target, outside_workspace: bool, at }`.
-  - Variant `"clash"`: `{ resource_target, task_ids: [u32], op: "write", first_at, last_at }`.
-  - Variant `"context"`: `{ task_id, agent_id, used_tokens, limit_tokens, percent, cue: "normal"|"warm"|"hot" }`.
+- **`board.activity`** (`ActivityEvent`, 5 live variants — every variant carries `type`, `board_id`, `task_id`):
+  - Variant `"agent"`: `{ type: "agent", board_id, task_id, id, parent, provider, role, title, model, effort, state: "running"|"quiet"|"completed"|"failed"|"interrupted", doing, steps, started, updated, ended, cli, depth, swarm_phase?, swarm_role?, swarm_task?, wake_mode? }` (covers main task agent, subagents, CLI runs, and swarm members).
+  - Variant `"call"`: `{ type: "call", board_id, task_id, agent_id?, call_id, tool, class: "file"|"shell"|"search"|"mcp"|"tool", mcp_server?, mcp_tool?, state: "start"|"end", ok, error?, duration_ms?, by_subagent?, turn?, at }`.
+  - Variant `"resource"`: `{ type: "resource", board_id, task_id, agent_id?, call_id?, kind: "file"|"dir"|"url"|"search"|"mcp-resource"|"instruction", op: "read"|"write"|"search"|"call"|"unknown", path?, url?, outside: bool, server?, at }` (attributed by `src/addons/shell_paths.rs` across native file tools, shell commands, MCP calls, and loaded instruction files).
+  - Variant `"clash"`: `{ type: "clash", board_id, task_id, other_task_id?, path, kind: "git"|"live_write", at }` (combining zero-touch `conflicts::radar()` git conflicts and concurrent live multi-task writes).
+  - Variant `"context"`: `{ type: "context", board_id, task_id, agent_id, used_tokens, limit_tokens, percent, cue: "normal"|"warm"|"hot", handoff_suggested, wait_why?, wait_tool?, model?, effort? }`.
 
 ---
 
@@ -307,11 +332,11 @@ Every mounted slot is automatically registered in `parts.json` as `addon.<addon-
 
 ### Embedded `ui.panel`
 
-- Rendered in a dedicated VS Code `WebviewPanel` (tab, floating window, or sidebar view).
-- Loads static assets strictly from `~/.entomatica/addons/installed/<addon-id>/<version>/ui/` via `webview.asWebviewUri(...)`.
-- Enforced Content Security Policy: `default-src 'none'; img-src ${csp} data: blob:; style-src ${csp} 'unsafe-inline'; script-src 'nonce-${nonce}' ${csp}; font-src ${csp}; connect-src 'none';`.
-- Entomatica injects active theme CSS custom properties (`--ea-bg`, `--ea-fg`, `--ea-accent`, `--ea-border`, `--ea-ok`, `--ea-warn`, `--ea-err`, etc.) and updates them live when the user switches themes.
-- The `postMessage` bridge forwards only `{ type: "addonEvent", event, payload }` → `ui.event` and `ui.panel.post` → webview. It exposes zero VS Code APIs, filesystem APIs, or shell commands.
+- Rendered in a dedicated VS Code `WebviewPanel` (`floating` via `moveEditorToNewWindow` with graceful fallback to active tab, `tab`, or `sidebar`), deduplicated per `(addon_id, panel_id)` so re-opening reveals the existing panel.
+- Loads static assets from the installed OR path-linked add-on directory (`ui/`, `media/`, `lib/`) via `webview.asWebviewUri(...)`, rewriting relative `<script src>`, `<link href>`, and `<img src>` references automatically.
+- Enforced Content Security Policy: `default-src 'none'; script-src 'nonce-${nonce}' ${cspSource}; style-src 'nonce-${nonce}' ${cspSource} 'unsafe-inline'; img-src ${cspSource} data: blob:; font-src ${cspSource} data:; connect-src 'none';`.
+- Entomatica injects `window.entomaticaAddon = Object.freeze({ post, emit, onMessage, addonId, panelId, theme })` synchronously in `<head>` before any add-on script executes, sets active `--ea-*` theme CSS variables (`--ea-bg`, `--ea-surface`, `--ea-fg`, `--ea-muted`, `--ea-border`, `--ea-accent`, `--ea-ok`, `--ea-warn`, `--ea-err`, `--ea-kind`), and updates them live when the user switches VS Code themes or Entomatica looks.
+- Panel lifecycle notices (`panel_opened`, `panel_closed`) and user events (`post(event, payload)` / `emit(msg)`) flow through `ui.host_event` → `ui.event` to the add-on backend (up to 4 MiB panel-to-host events, prototype-pollution keys blocked, structured strings including `<...>` code/diff text allowed). No VS Code APIs, filesystem APIs, or shell commands are exposed to webview scripts.
 
 ---
 

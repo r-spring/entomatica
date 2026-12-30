@@ -95,7 +95,7 @@ const VER = {
   refining: '0.12.0', paneling: '0.13.0', stopping: '0.14.0', codex: '0.15.0', scheduling: '0.16.0',
   delegating: '0.17.0', pr: '0.21.0', wave5: '0.22.0', grok: '0.22.0', policy: '0.24.0',
   finishVerbose: '0.26.0', codexSharing: '0.28.1', lookParts: '0.30.0', conflictRadar: '0.30.1',
-  finishAutoResolve: '0.30.2', dashTitles: '0.32.0', panelAttach: '0.34.2',
+  finishAutoResolve: '0.30.2', dashTitles: '0.32.0', panelAttach: '0.34.2', resumePrompt: '0.35.0',
 };
 const LIM = {
   longPrompt: 1000, look: 512 << 10, pref: 64 << 10, theme: 64 << 10, prompt: 64 << 10,
@@ -1143,6 +1143,11 @@ function selectActiveAgyConversations(all, root, platform = process.platform, op
   return out;
 }
 
+function isRemoteSignIn(remoteName) {
+  const r = typeof remoteName === 'string' ? remoteName.trim().toLowerCase() : '';
+  return Boolean(r) && r !== 'wsl';
+}
+
 module.exports = {
   PAGE, PART_LIST, PARTS, safeInlineJson, PART_LIST_JSON, LAZY_JSON, SETTINGS_HERE,
   WINDOWS, VIEW, DICTATE_TERMINAL, SKIP_SHELL_ASKED, RUNNABLE, SHELL_FREE, BUNDLED_BINS,
@@ -1165,5 +1170,5 @@ module.exports = {
   safeAttachName, decodeAttachment, attachmentsFolderAsync, writeAttachmentAsync, taskList,
   checkList, noticeOf, promptOf, refineResultOf, refineAnswersOf, modelsOf, signInOf,
   transcriptOf, viewTypeOf, isClaudeTab, labelFits, versionInAsync, newerInstalledAsync,
-  syncCoveredBy, sinkVisible, horizonResumeCmd, atLeast, agyStoreDirs, createAgyDiskScanner, hasDiskActiveInSubtree, matchesWorkspaceFolder, collectSwarmWorkerIds, selectActiveAgyConversations, createRuntime,
+  syncCoveredBy, sinkVisible, isRemoteSignIn, horizonResumeCmd, atLeast, agyStoreDirs, createAgyDiskScanner, hasDiskActiveInSubtree, matchesWorkspaceFolder, collectSwarmWorkerIds, selectActiveAgyConversations, createRuntime,
 };

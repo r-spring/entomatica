@@ -626,7 +626,10 @@ function createSessionsMethods(rt) {
       if (!this.root() || !cliPath()) return;
       if (!task.provider) { const cmd = await this.chooseProgram(task); if (cmd) this.openTerminal(task, [task.place === 'held' ? 'start' : 'run', String(task.id), '--', ...cmd], automatic); return; }
       if (task.place === 'panel') return this.startInPanel(task, automatic, opts);
-      this.openTerminal(task, ['start', String(task.id)], automatic);
+      const resumeArg = typeof opts.resumePrompt === 'string' && opts.resumePrompt.trim() && task.session && this.has('resumePrompt')
+        ? ['--resume-prompt', opts.resumePrompt.trim()]
+        : [];
+      this.openTerminal(task, ['start', String(task.id), ...resumeArg], automatic);
     },
 
     async offerPlace(task, why) {
