@@ -10,7 +10,7 @@ const Entomatica = (() => {
   const stored = savedDrafts.boardUi?.edition?.workspaces || {};
   const themes = new Map(), profiles = new Map(Object.entries(stored.profiles || {})), views = new Map(Object.entries(stored.views || {})), listsSeen = new Map();
   let rawProfiles = {}, rawLists = {}, inspected = stored.inspected || "";
-  const logo = () => svgEl("svg", { class: "ws-emblem", viewBox: "0 0 36 36", "aria-hidden": "true" },
+  const logo = () => svgEl("svg", { class: "ws-emblem", width: "18", height: "18", viewBox: "0 0 36 36", "aria-hidden": "true" },
     ["#55e0df", "#a887ff", "#ff856c", "#ffd36e"].map((fill, i) => svgEl("path", { d: "M16.5 16.5C6 16.5 2 13 2 2c10.4 0 14.5 4.3 14.5 14.5Z", fill, transform: `rotate(${i * 90} 18 18)` })));
   const loadProfiles = (recs) => {
     rawProfiles = recs && typeof recs === "object" ? recs : {};
