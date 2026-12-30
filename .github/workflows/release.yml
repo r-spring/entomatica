@@ -471,7 +471,7 @@ jobs:
           fi
           tgz_name="$(basename "${tgz_files[0]}")"
           (cd pack && sha256sum -c "${tgz_name}.sha256")
-          npm install -g "${tgz_files[0]}"
+          npm install -g "./${tgz_files[0]}"
           want="$(printf '%s' "$tgz_name" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')"
           said="$(entomatica --version)"
           if ! printf '%s\n' "$said" | grep -Fq "$want"; then
