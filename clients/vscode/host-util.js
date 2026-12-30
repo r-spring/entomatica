@@ -305,7 +305,13 @@ function guardTrustedCli(client, vscode, cliPath, webview, outType, verb) {
   const root = client.root(), cli = cliPath();
   const current = () => root && cli && client.on() && client.root() === root && cliPath() === cli &&
     !client.gone && vscode.workspace.isTrusted === true;
-  const report = (error) => webview.postMessage({ type: outType, error });
+  const report = (error) => {
+    const target = webview && typeof webview.postMessage === 'function'
+      ? webview
+      : (client?.view?.webview && typeof client.view.webview.postMessage === 'function' ? client.view.webview : null);
+    if (target) target.postMessage({ type: outType, error });
+    else if (typeof vscode?.window?.showWarningMessage === 'function') vscode.window.showWarningMessage(error);
+  };
   if (!current()) { report('Open a trusted project with Entomatica enabled and the command installed.'); return null; }
   const config = vscode.workspace.getConfiguration('entomatica').inspect('path');
   if (

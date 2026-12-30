@@ -705,3 +705,30 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: bash packages/crates.sh
+
+  # Triggers r-spring/extension-publisher immediately if EXTENSION_PUBLISHER_TOKEN is configured.
+  # Otherwise r-spring/extension-publisher's scheduled check publishes new releases automatically.
+  publish-stores:
+    name: Trigger store publisher (optional)
+    needs: [release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: release
+    permissions: {}
+    steps:
+      - name: Dispatch r-spring/extension-publisher if token is set
+        env:
+          DISPATCH_TOKEN: ${{ secrets.EXTENSION_PUBLISHER_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "$DISPATCH_TOKEN" ]; then
+            echo "EXTENSION_PUBLISHER_TOKEN is not set; r-spring/extension-publisher's scheduled sync will publish $TAG automatically."
+            echo "To publish immediately, run: gh workflow run publish.yml -R r-spring/extension-publisher -f repo=${REPO#*/} -f tag=$TAG"
+            exit 0
+          fi
+          GH_TOKEN="$DISPATCH_TOKEN" gh workflow run publish.yml \
+            -R "${REPO%/*}/extension-publisher" \
+            -f "repo=${REPO#*/}" \
+            -f "tag=$TAG"

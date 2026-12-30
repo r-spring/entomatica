@@ -604,9 +604,12 @@ test('extension.js wires entomatica.openAddonPanel, theme-change push, verdict a
 
   const registered = new Map();
   let themeChangeFn = null;
+  // Use process.execPath (guaranteed executable on Linux/noexec-/tmp and `.exe` on Windows; cliJson is mocked).
+  let configuredCli = process.execPath;
   const createdPanels = [];
   const quickPickCalls = [];
   const infoMsgs = [];
+  const warnMsgs = [];
   const fakeVscode = {
     ViewColumn: { Active: -1, Beside: -2 },
     StatusBarAlignment: { Left: 1 },
@@ -618,7 +621,10 @@ test('extension.js wires entomatica.openAddonPanel, theme-change push, verdict a
       isTrusted: true,
       name: 'proj',
       workspaceFolders: [{ uri: { scheme: 'file', fsPath: proj } }],
-      getConfiguration: () => ({ get: (_k, d) => d, inspect: () => ({}) }),
+      getConfiguration: (sec) => ({
+        get: (k, d) => (sec === 'entomatica' && k === 'path' ? configuredCli : d),
+        inspect: (k) => (sec === 'entomatica' && k === 'path' ? { globalValue: configuredCli } : {}),
+      }),
       onDidChangeWorkspaceFolders: () => ({ dispose() {} }),
       onDidChangeConfiguration: () => ({ dispose() {} }),
       registerTextDocumentContentProvider: () => ({ dispose() {} }),
@@ -636,7 +642,7 @@ test('extension.js wires entomatica.openAddonPanel, theme-change push, verdict a
       createStatusBarItem: () => ({ show() {}, hide() {}, dispose() {} }),
       createOutputChannel: () => ({ appendLine() {}, clear() {}, show() {}, dispose() {} }),
       showInformationMessage: async (m) => { infoMsgs.push(m); return undefined; },
-      showWarningMessage: async () => undefined,
+      showWarningMessage: async (m) => { warnMsgs.push(m); return undefined; },
       showErrorMessage: async () => undefined,
       showQuickPick: async (items) => { quickPickCalls.push(items); return items[1]; },
       createWebviewPanel: (viewType, title, col, options) => {
@@ -738,7 +744,7 @@ test('extension.js wires entomatica.openAddonPanel, theme-change push, verdict a
   assert.equal(themePush.type, 'addonThemeVars');
   assert.equal(themePush.vars['--ea-kind'], 'light');
 
-  // Multiple panels trigger QuickPick in openAddonPanelCommand.
+  // Multiple panels trigger QuickPick in openAddonPanelCommand and open the chosen panel deterministically.
   cliAddons.push({
     id: 'example.flow', name: 'Flow', enabled: true, state: 'running', running: true, install_dir: bundle,
     panels: [{ id: 'zen', title: 'Flow Monitor', entry: 'ui/page.html', placement: 'tab' }],
@@ -746,4 +752,16 @@ test('extension.js wires entomatica.openAddonPanel, theme-change push, verdict a
   await registered.get('entomatica.openAddonPanel')();
   assert.equal(quickPickCalls.length, 1);
   assert.equal(quickPickCalls[0].length, 2);
+  assert.equal(createdPanels.length, 2);
+
+  // When cliPath() resolves to undefined and no webview is open, openAddonPanelCommand warns safely without throwing.
+  configuredCli = path.join(tmp, 'missing-entomatica-bin');
+  const warnBefore = warnMsgs.length;
+  await registered.get('entomatica.openAddonPanel')();
+  assert.equal(warnMsgs.length, warnBefore + 1);
+  assert.match(warnMsgs.at(-1), /command installed/i);
+
+  // Direct guardTrustedCli / addons.manage call with undefined webview and missing CLI also warns without throwing.
+  await addons.manage(client, fakeVscode, () => undefined, { action: 'open-panel', id: 'example.flow', panelId: 'zen' }, undefined);
+  assert.equal(warnMsgs.length, warnBefore + 2);
 });

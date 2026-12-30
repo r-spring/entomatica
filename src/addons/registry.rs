@@ -603,9 +603,10 @@ pub(crate) fn install(dir: &Path) -> Result<Value> {
 /// Registers a local development add-on directory by path without copying its bundle.
 /// Manifests are re-validated cleanly on every load so edits take effect without reinstalling.
 pub(crate) fn link(dir: &Path) -> Result<Value> {
-    let canon = fs::canonicalize(dir)
+    let raw_canon = fs::canonicalize(dir)
         .with_context(|| format!("resolving add-on directory {}", dir.display()))?;
-    ensure!(!path::is_unc_path(&canon), "Add-on directory must be a local path");
+    ensure!(!path::is_unc_path(&raw_canon), "Add-on directory must be a local path");
+    let canon = path::plain_path(&raw_canon);
     ensure!(canon.is_dir(), "Add-on path must be a directory");
 
     let manifest_path = canon.join("manifest.json");

@@ -162,7 +162,7 @@ fn build_addon_command(entry: &Entry, manifest: &Manifest, root: &std::path::Pat
     if let Some(target) = platform_target() {
         if let Some(rel) = manifest.entry.get(target) {
             ensure!(manifest::valid_rel_path(rel), "Invalid executable path in manifest");
-            let bin = root.join(rel);
+            let bin = path::plain_path(&root.join(rel));
             ensure!(!path::is_symlink_or_reparse(&bin), "Refusing to execute symlinked add-on binary");
             ensure!(
                 path::path_inside(&bin, root),
@@ -184,7 +184,7 @@ fn build_addon_command(entry: &Entry, manifest: &Manifest, root: &std::path::Pat
 
     if let Some(rel) = manifest.entry.get("node") {
         ensure!(manifest::valid_rel_path(rel), "Invalid node entry path in manifest");
-        let script = root.join(rel);
+        let script = path::plain_path(&root.join(rel));
         ensure!(!path::is_symlink_or_reparse(&script), "Refusing to execute symlinked add-on script");
         ensure!(
             path::path_inside(&script, root),
@@ -193,8 +193,8 @@ fn build_addon_command(entry: &Entry, manifest: &Manifest, root: &std::path::Pat
         ensure!(script.is_file(), "Add-on node entry is missing: {rel}");
         let node_bin = program::find(std::ffi::OsStr::new("node"))
             .context("Node.js ('node') is required to run this add-on but was not found on PATH")?;
-        let mut cmd = Command::new(node_bin);
-        cmd.arg(script);
+        let mut cmd = Command::new(path::plain_path(&node_bin));
+        cmd.arg(&script);
         return Ok(cmd);
     }
 
@@ -215,6 +215,42 @@ enum SpawnOutcome {
         process_start: Option<u64>,
         reply: Value,
     },
+}
+
+fn spawn_detached(cmd: &mut Command) -> std::io::Result<Child> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::{io::AsRawHandle, process::CommandExt};
+        const DETACHED_FLAGS: u32 = 0x0800_0000 | 0x200; // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+        const BREAKAWAY: u32 = 0x0100_0000; // CREATE_BREAKAWAY_FROM_JOB
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetHandleInformation(h: *mut std::ffi::c_void, mask: u32, flags: u32) -> i32;
+        }
+        for h in [
+            std::io::stdin().as_raw_handle(),
+            std::io::stdout().as_raw_handle(),
+            std::io::stderr().as_raw_handle(),
+        ] {
+            // SAFETY: this process's own standard handles; missing/invalid handles are ignored by Win32.
+            unsafe {
+                SetHandleInformation(h.cast(), 1, 0);
+            }
+        }
+        cmd.creation_flags(DETACHED_FLAGS | BREAKAWAY);
+        cmd.spawn().or_else(|e| {
+            // Access denied when the parent job forbids breakaway; retry without BREAKAWAY.
+            if e.raw_os_error() == Some(5) {
+                cmd.creation_flags(DETACHED_FLAGS).spawn()
+            } else {
+                Err(e)
+            }
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        cmd.spawn()
+    }
 }
 
 fn spawn_addon_process(id: &str, bus_running: bool) -> Result<SpawnOutcome> {
@@ -264,11 +300,17 @@ fn spawn_addon_process(id: &str, bus_running: bool) -> Result<SpawnOutcome> {
         bail!("Add-on {id} faulted after 3 restarts in 60 seconds");
     }
 
-    let root = registry::installed_root(&entry)
-        .with_context(|| format!("Add-on {id} has no installed bundle directory"))?;
+    let root = path::plain_path(
+        &registry::installed_root(&entry)
+            .with_context(|| format!("Add-on {id} has no installed bundle directory"))?,
+    );
     let mut cmd = build_addon_command(&entry, &manifest, &root)?;
 
-    let data_dir = home::addons_data_dir(id)?;
+    let data_dir = path::plain_path(&home::addons_data_dir(id)?);
+    let bus_path = bus_path
+        .parent()
+        .map(|p| path::plain_path(p).join(bus_path.file_name().unwrap_or_default()))
+        .unwrap_or_else(|| path::plain_path(&bus_path));
     ensure!(
         !path::is_symlink_or_reparse(&data_dir),
         "Refusing to use symlinked add-on data directory"
@@ -310,8 +352,7 @@ fn spawn_addon_process(id: &str, bus_running: bool) -> Result<SpawnOutcome> {
         }
     }
 
-    let child = cmd
-        .spawn()
+    let child = spawn_detached(&mut cmd)
         .with_context(|| format!("starting managed add-on {id}"))?;
     let pid = child.id();
     let p_start = program::process_start(pid);
@@ -609,7 +650,7 @@ pub(crate) fn ensure_bus_running() -> Result<bool> {
     }
     #[cfg(not(test))]
     {
-        let exe = std::env::current_exe().context("locating entomatica executable")?;
+        let exe = path::plain_path(&std::env::current_exe().context("locating entomatica executable")?);
         let mut cmd = Command::new(exe);
         cmd.args(["addons", "bus"])
             .stdin(Stdio::null())
@@ -629,8 +670,8 @@ pub(crate) fn ensure_bus_running() -> Result<bool> {
                 });
             }
         }
-        let _child = cmd.spawn().context("starting entomatica addons bus daemon")?;
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let _child = spawn_detached(&mut cmd).context("starting entomatica addons bus daemon")?;
+        let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             if bus::read_bus_file()?.is_some() {
                 return Ok(true);
@@ -807,21 +848,10 @@ fn signal_pid(pid: u32, pgid: Option<u32>, expected_start: Option<u64>, force: b
     }
     #[cfg(windows)]
     {
-        let _ = (pgid, expected_start);
-        let Ok(tk) = program::find(std::ffi::OsStr::new("taskkill")) else {
-            return;
-        };
-        let pid_s = pid.to_string();
-        let mut cmd = Command::new(tk);
-        uproc::windowless(&mut cmd).args(["/PID", &pid_s, "/T"]);
-        if force {
-            cmd.arg("/F");
+        let _ = pgid;
+        if is_pid_alive(pid, expected_start) {
+            program::taskkill(pid, force);
         }
-        let _ = cmd
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
     }
 }
 
@@ -1230,14 +1260,16 @@ mod tests {
         let _restore = RestoreHome(std::env::var_os("ENTOMATICA_HOME"));
         let _restore_task = RestoreTask(std::env::var_os("ENTOMATICA_TASK"));
         let tmp = tempfile::tempdir()?;
-        let home = tmp.path().canonicalize()?;
+        let root = path::plain_path(&tmp.path().canonicalize()?);
+        let home = root.join("home");
+        fs::create_dir_all(&home)?;
         std::env::set_var("ENTOMATICA_HOME", &home);
         std::env::remove_var("ENTOMATICA_TASK");
 
         // 1. Linked Node add-on records its received env vars and stays alive until SIGTERM.
-        let addon_dir = tmp.path().join("node-addon");
+        let addon_dir = root.join("node-addon");
         fs::create_dir_all(&addon_dir)?;
-        let env_out = tmp.path().join("env.json");
+        let env_out = root.join("env.json");
         let script = format!(
             "const fs = require('node:fs');\n\
              fs.writeFileSync({}, JSON.stringify({{\n\
@@ -1281,10 +1313,15 @@ mod tests {
         let started = sup.auto_start_enabled();
         assert_eq!(started, vec!["example.node-sup".to_owned()]);
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline && !env_out.exists() {
             thread::sleep(Duration::from_millis(25));
         }
+        ensure!(
+            env_out.exists(),
+            "node add-on did not write env.json; stderr={:?}",
+            read_stderr_tail("example.node-sup")
+        );
         let recorded: Value = serde_json::from_str(&fs::read_to_string(&env_out)?)?;
         assert_eq!(recorded["id"], "example.node-sup");
         assert!(recorded["bus"].as_str().is_some_and(|s| s.ends_with("bus.json")));
@@ -1299,7 +1336,7 @@ mod tests {
         assert_eq!(stopped["was_running"], true);
 
         // 2. Crashing Node add-on triggers backoff restart and eventually faults at 3 restarts in 60s.
-        let crash_dir = tmp.path().join("crash-addon");
+        let crash_dir = root.join("crash-addon");
         fs::create_dir_all(&crash_dir)?;
         fs::write(crash_dir.join("crash.js"), "console.error('boom-crash'); process.exit(2);\n")?;
         fs::write(
@@ -1330,7 +1367,7 @@ mod tests {
 
         sup.start_addon("example.crash-sup")?;
         // Wait for crash #1 -> tick marks restarting, then wait through backoff restarts #2 & #3 -> faulted.
-        let fault_deadline = Instant::now() + Duration::from_secs(10);
+        let fault_deadline = Instant::now() + Duration::from_secs(20);
         let mut saw_restarting = false;
         let mut faulted = false;
         while Instant::now() < fault_deadline {

@@ -464,7 +464,7 @@ class Client {
       ? choices[0]
       : await vscode.window.showQuickPick(choices, { title: 'Open Add-on Panel', placeHolder: 'Choose an add-on panel to open' });
     if (!chosen) return undefined;
-    return require('./addons').manage(this, vscode, cliPath, { action: 'open-panel', id: chosen.addonId, panelId: chosen.panelId });
+    return require('./addons').manage(this, vscode, cliPath, { action: 'open-panel', id: chosen.addonId, panelId: chosen.panelId }, this.view?.webview);
   }
   handleAddonEvent(source, ev) {
     try {
@@ -488,7 +488,7 @@ class Client {
         const panelId = typeof record.payload.panel_id === 'string'
           ? record.payload.panel_id
           : (typeof record.payload.panelId === 'string' ? record.payload.panelId : undefined);
-        return require('./addons').manage(this, vscode, cliPath, { action: 'open-panel', id: ev.id, panelId });
+        return require('./addons').manage(this, vscode, cliPath, { action: 'open-panel', id: ev.id, panelId }, this.view?.webview);
       }
       if (ev.event === 'refresh') return this.refresh();
       const taskId = positive(Number(record.payload.task_id ?? record.payload.taskId));

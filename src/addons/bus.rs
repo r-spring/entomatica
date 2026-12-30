@@ -3571,9 +3571,10 @@ pub(crate) fn serve_bus() -> Result<Value> {
         thread::sleep(PUMP_TICK);
     }
 
-    // Remove bus.json before unlinking the socket and shutting down the listener & children.
-    remove_bus_file(pid);
+    // Shut down children/listener/socket before removing bus.json so callers waiting for
+    // bus.json removal do not race with bus.lock still held during shutdown.
     server.shutdown();
+    remove_bus_file(pid);
     Ok(json!({
         "v": PROTOCOL,
         "stopped": true,

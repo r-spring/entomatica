@@ -322,6 +322,7 @@ class AddonBusClient {
       let sock;
       try {
         sock = this.netMod.createConnection(addr);
+        sock?.unref?.();
       } catch (err) {
         return reject(err);
       }
