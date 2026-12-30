@@ -348,8 +348,9 @@ mod tests {
 
     fn test_board_with_task(prompt: &str) -> (tempfile::TempDir, Board, u32, u32, crate::board::Claim) {
         let dir = tempfile::tempdir().unwrap();
-        Board::init(dir.path(), 4).unwrap();
-        let mut db = Board::open(dir.path()).unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        Board::init(&root, 4).unwrap();
+        let mut db = Board::open(&root).unwrap();
         let fields = Fields {
             provider: Some("antigravity".into()),
             prompt: Some(prompt.into()),
