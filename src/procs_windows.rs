@@ -159,7 +159,7 @@ fn below(roots: &[u32]) -> Vec<(u32, u32)> {
     out
 }
 
-pub(super) fn run(mut r: Recorder, ear: Ear) {
+pub(super) fn run(mut r: Recorder, ear: Ear, ready: mpsc::SyncSender<()>) {
     let mut jobs: Vec<Owned> = Vec::new();
     // What a panel's conversation asked for and has not been found yet: when it was, and how often it was looked for.
     let mut wanted: Vec<(String, Instant, usize)> = Vec::new();
@@ -167,7 +167,19 @@ pub(super) fn run(mut r: Recorder, ear: Ear) {
     r.begin(root, None, r.shared);
     if !r.shared { jobs.extend(follow(&ear.port, root)); }
     // What had started before the job was there.
-    for (pid, parent) in below(&[root]) { let shared = r.shared; r.begin(pid, Some(parent), shared); }
+    let mut pre = Vec::new();
+    for (pid, parent) in below(&[root]) {
+        let shared = r.shared;
+        if !shared {
+            jobs.extend(follow(&ear.port, pid));
+            pre.push(pid);
+        }
+        r.begin(pid, Some(parent), shared);
+    }
+    if !pre.is_empty() {
+        for (pid, parent) in below(&pre) { r.begin(pid, Some(parent), false); }
+    }
+    let _ = ready.send(());
     let mut compared = Instant::now();
     loop {
         let next = wanted.iter().filter_map(|(_, at, n)| Some(*at + Duration::from_millis(*LOOKS.get(*n)?))).min();

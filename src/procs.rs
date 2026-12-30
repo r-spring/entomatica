@@ -193,7 +193,9 @@ pub(crate) fn watch(db: &Board, task: u32, attempt: u32, root: u32, shared: bool
     let book = Book::open(record(db.state_dir(), task, attempt), head)?;
     let recorder = Recorder { book, live: BTreeMap::new(), ids: HashMap::new(), apart: HashMap::new(), root, shared };
     let (tell, ear) = os::channel()?;
-    let thread = std::thread::Builder::new().name("processes".into()).stack_size(256 << 10).spawn(move || os::run(recorder, ear)).ok()?;
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let thread = std::thread::Builder::new().name("processes".into()).stack_size(256 << 10).spawn(move || os::run(recorder, ear, ready_tx)).ok()?;
+    let _ = ready_rx.recv();
     Some(Watching { tell, thread: Some(thread) })
 }
 

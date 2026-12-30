@@ -89,10 +89,11 @@ fn look(r: &mut Recorder, from: Vec<u32>, shared: bool) -> bool {
     any
 }
 
-pub(super) fn run(mut r: Recorder, ear: Ear) {
+pub(super) fn run(mut r: Recorder, ear: Ear, ready: mpsc::SyncSender<()>) {
     let (root, shared) = (r.root, r.shared);
     r.begin(root, None, shared);
     look(&mut r, vec![root], shared);
+    let _ = ready.send(());
     let mut wanted: Vec<(String, Instant, usize)> = Vec::new();
     let mut every = SOON;
     loop {
