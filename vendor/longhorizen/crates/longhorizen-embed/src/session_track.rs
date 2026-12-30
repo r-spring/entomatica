@@ -397,7 +397,13 @@ mod tests {
         assert_eq!(detect_card_id_from_path("/tmp/proj/.entomatica/worktrees/task-99"), Some("task-99".to_string()));
         assert_eq!(from_uri("file:///C:/work/repo"), "C:/work/repo");
         assert_eq!(from_uri("file://localhost/home/dev/my%20repo"), "/home/dev/my repo");
+        #[cfg(unix)]
         assert_eq!(norm_path("/"), "/");
+        #[cfg(windows)]
+        {
+            assert_eq!(norm_path("C:/"), "c:");
+            assert_eq!(norm_path("C:/work/../repo/"), "c:/repo");
+        }
     }
 
     #[test]
