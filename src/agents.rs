@@ -1320,7 +1320,7 @@ pub fn list(db: &Board, id: u32, live: bool) -> Vec<Value> {
 
 #[derive(Serialize)]
 #[serde(untagged)]
-enum ToldRow { Task { task: u32, depth: usize, title: String, state: String, provider: String, model: String, doing: String }, Agent(AgentView) }
+enum ToldRow { Task { task: u32, depth: usize, title: String, state: String, provider: String, model: String, doing: String }, Agent(Box<AgentView>) }
 
 pub fn told(db: &mut Board, id: u32, agent: Option<&str>, as_json: bool) -> Result<String> {
     let is_task_live = |t: &crate::board::Task| {
@@ -1350,7 +1350,7 @@ pub fn told(db: &mut Board, id: u32, agent: Option<&str>, as_json: bool) -> Resu
         let Some(&idx) = by_id.get(&tid).filter(|_| seen.insert(tid)) else { continue };
         let t = &board.tasks[idx];
         rows.push(ToldRow::Task { task: t.id, depth, title: t.title.clone(), state: t.state.clone(), provider: t.provider.clone(), model: t.model.clone(), doing: t.line.clone() });
-        for mut a in list_views(db, tid, is_task_live(t), &mut rollouts) { a.task = Some(tid); a.depth = Some(depth + 1 + a.depth.unwrap_or(0)); rows.push(ToldRow::Agent(a)); }
+        for mut a in list_views(db, tid, is_task_live(t), &mut rollouts) { a.task = Some(tid); a.depth = Some(depth + 1 + a.depth.unwrap_or(0)); rows.push(ToldRow::Agent(Box::new(a))); }
         for &kid in kids.get(&tid).into_iter().flatten().rev() { open.push((kid, depth + 1)); }
     }
     anyhow::ensure!(!rows.is_empty(), "Unknown task #{id}");

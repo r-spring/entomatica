@@ -452,7 +452,9 @@ fn compute_running_via(nodes: &[GraphNode<'_>], agy_active: impl Fn(&GraphNode<'
     out
 }
 
-fn load_graph_rows(conn: &Connection, state_dir: &Path, now: i64) -> Result<Vec<(u32, Option<u32>, String, String, String, String, i64, bool, &'static str)>> {
+type GraphRow = (u32, Option<u32>, String, String, String, String, i64, bool, &'static str);
+
+fn load_graph_rows(conn: &Connection, state_dir: &Path, now: i64) -> Result<Vec<GraphRow>> {
     let raw = query_vec(
         conn,
         "SELECT id,parent,state,attention,provider,place,session,attempt,pid,\
