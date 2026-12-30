@@ -552,6 +552,7 @@
     drawHead(head, swarmHeadText(summary, detail, agentsMap), open, swarmHeadTooltip(summary, detail, agentsMap));
     if (!open) {
       preview.hidden = true; list.hidden = true; all.hidden = true;
+      list.replaceChildren();
       return;
     }
     const prevText = swarmPreviewText(summary, detail);

@@ -27,6 +27,8 @@ const STOP_GRACE: Duration = Duration::from_secs(2);
 const RESTART_WINDOW_SECS: u64 = 60;
 const MAX_RESTARTS_IN_WINDOW: usize = 3;
 
+static RUNTIME_LOCK: Mutex<()> = Mutex::new(());
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LiveAddonMetrics {
     pub(crate) connected: bool,
@@ -152,6 +154,7 @@ pub(crate) fn set_web_url(id: &str, web_url: Option<&str>) {
     if !manifest::valid_id(id) {
         return;
     }
+    let _guard = RUNTIME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Ok(mut st) = read_runtime(id) {
         st.web_url = web_url.map(str::to_owned);
         let _ = write_runtime(&st);
@@ -463,23 +466,27 @@ impl DaemonSupervisor {
 
     pub(crate) fn stop_addon(&self, id: &str) -> Result<Value> {
         ensure!(manifest::valid_id(id), "Invalid add-on ID");
-        let entry = {
+        let child = {
             let mut map = self.managed.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(m) = map.get_mut(id) {
                 m.manual_stop = true;
                 m.next_restart_at = None;
+                m.child.take()
+            } else {
+                None
             }
-            map.remove(id)
         };
         let mut res = stop(id)?;
-        if let Some(mut m) = entry {
-            if let Some(mut child) = m.child.take() {
-                if matches!(child.try_wait(), Ok(None)) {
-                    let _ = child.kill();
-                }
-                let _ = child.wait();
-                res["was_running"] = json!(true);
+        if let Some(mut child) = child {
+            if matches!(child.try_wait(), Ok(None)) {
+                let _ = child.kill();
             }
+            let _ = child.wait();
+            res["was_running"] = json!(true);
+        }
+        {
+            let mut map = self.managed.lock().unwrap_or_else(|e| e.into_inner());
+            map.remove(id);
         }
         Ok(res)
     }
@@ -519,6 +526,7 @@ impl DaemonSupervisor {
                             m.process_start = None;
                             let tail = read_stderr_tail(id);
                             let now = time::now_u64();
+                            let _guard = RUNTIME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                             if let Ok(mut st) = read_runtime(id) {
                                 st.pid = None;
                                 st.pgid = None;
@@ -602,6 +610,7 @@ impl DaemonSupervisor {
                 }
                 Ok(_) => {}
                 Err(err) => {
+                    let _guard = RUNTIME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                     if let Ok(mut st) = read_runtime(&id) {
                         st.state = "faulted".to_owned();
                         st.last_error = Some(err.to_string());
@@ -870,8 +879,9 @@ pub(crate) fn start(id: &str) -> Result<Value> {
             thread::spawn(move || {
                 let status = child.wait();
                 let tail = read_stderr_tail(&id_owned);
+                let _guard = RUNTIME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                 if let Ok(mut cur) = read_runtime(&id_owned) {
-                    if cur.pid == Some(pid) && cur.process_start == p_start {
+                    if cur.pid == Some(pid) && cur.process_start == p_start && cur.state == "running" {
                         cur.pid = None;
                         cur.pgid = None;
                         cur.process_start = None;
@@ -902,39 +912,52 @@ pub(crate) fn start(id: &str) -> Result<Value> {
 
 pub(crate) fn stop(id: &str) -> Result<Value> {
     ensure!(manifest::valid_id(id), "Invalid add-on ID");
-    let mut st = read_runtime(id)?;
     let mut was_running = false;
     let mut forced = false;
 
-    if let Some(pid) = st.pid {
-        if is_group_or_pid_alive(pid, st.pgid, st.process_start) {
-            was_running = true;
-            signal_pid(pid, st.pgid, st.process_start, false);
-            let deadline = Instant::now() + STOP_GRACE;
-            while Instant::now() < deadline && is_group_or_pid_alive(pid, st.pgid, st.process_start)
-            {
-                thread::sleep(Duration::from_millis(50));
-            }
-            if is_group_or_pid_alive(pid, st.pgid, st.process_start) {
-                forced = true;
-                signal_pid(pid, st.pgid, st.process_start, true);
-                let kill_wait = Instant::now() + Duration::from_millis(500);
-                while Instant::now() < kill_wait
-                    && is_group_or_pid_alive(pid, st.pgid, st.process_start)
-                {
-                    thread::sleep(Duration::from_millis(25));
-                }
+    let target = {
+        let _guard = RUNTIME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = read_runtime(id)?;
+        let live = st
+            .pid
+            .filter(|&pid| is_group_or_pid_alive(pid, st.pgid, st.process_start))
+            .map(|pid| (pid, st.pgid, st.process_start));
+        // Transition out of "running" under RUNTIME_LOCK before signaling so concurrent status
+        // probes (e.g. client-disconnect broadcasts on Windows) can never misclassify an
+        // intentional stop as an unexpected crash ("faulted") and overwrite runtime.json.
+        st.state = "stopping".to_owned();
+        let _ = write_runtime(&st);
+        live
+    };
+
+    if let Some((pid, pgid, process_start)) = target {
+        was_running = true;
+        signal_pid(pid, pgid, process_start, false);
+        let deadline = Instant::now() + STOP_GRACE;
+        while Instant::now() < deadline && is_group_or_pid_alive(pid, pgid, process_start) {
+            thread::sleep(Duration::from_millis(50));
+        }
+        if is_group_or_pid_alive(pid, pgid, process_start) {
+            forced = true;
+            signal_pid(pid, pgid, process_start, true);
+            let kill_wait = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < kill_wait && is_group_or_pid_alive(pid, pgid, process_start) {
+                thread::sleep(Duration::from_millis(25));
             }
         }
     }
 
-    st.pid = None;
-    st.pgid = None;
-    st.process_start = None;
-    st.state = "stopped".to_owned();
-    st.last_error = None;
-    st.web_url = None;
-    write_runtime(&st)?;
+    {
+        let _guard = RUNTIME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = read_runtime(id)?;
+        st.pid = None;
+        st.pgid = None;
+        st.process_start = None;
+        st.state = "stopped".to_owned();
+        st.last_error = None;
+        st.web_url = None;
+        write_runtime(&st)?;
+    }
 
     Ok(json!({
         "id": id,
@@ -946,26 +969,30 @@ pub(crate) fn stop(id: &str) -> Result<Value> {
 
 pub(crate) fn status_one_enriched(id: &str, live: Option<&LiveAddonMetrics>) -> Result<Value> {
     let installed = registry::load_installed(id).ok();
-    let mut st = read_runtime(id)?;
-    let alive = st.pid.is_some_and(|p| is_pid_alive(p, st.process_start));
-    let supervised = live.is_some_and(|m| m.supervised);
-    if !alive && !supervised && st.state == "running" {
-        let tail = read_stderr_tail(id);
-        let detail = tail
-            .iter()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .map(|l| format!("Process exited unexpectedly: {}", l.trim()))
-            .unwrap_or_else(|| "Process exited unexpectedly".to_owned());
-        st.state = "faulted".to_owned();
-        st.last_error = Some(detail);
-        st.stderr_tail = tail;
-        st.pid = None;
-        st.pgid = None;
-        st.process_start = None;
-        st.web_url = None;
-        let _ = write_runtime(&st);
-    }
+    let (st, alive) = {
+        let _guard = RUNTIME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = read_runtime(id)?;
+        let alive = st.pid.is_some_and(|p| is_pid_alive(p, st.process_start));
+        let supervised = live.is_some_and(|m| m.supervised);
+        if !alive && !supervised && st.state == "running" {
+            let tail = read_stderr_tail(id);
+            let detail = tail
+                .iter()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .map(|l| format!("Process exited unexpectedly: {}", l.trim()))
+                .unwrap_or_else(|| "Process exited unexpectedly".to_owned());
+            st.state = "faulted".to_owned();
+            st.last_error = Some(detail);
+            st.stderr_tail = tail;
+            st.pid = None;
+            st.pgid = None;
+            st.process_start = None;
+            st.web_url = None;
+            let _ = write_runtime(&st);
+        }
+        (st, alive)
+    };
     let now = time::now_u64();
     let recent_restarts = st
         .restarts

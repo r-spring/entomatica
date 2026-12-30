@@ -91,8 +91,10 @@ function runClaudeHook(event) {
   const entry = settings?.hooks?.[event.hook_event_name]?.[0]?.hooks?.[0];
   if (!entry) return;
   const res = Array.isArray(entry.args)
-    ? cp.spawnSync(entry.command, entry.args, { input: JSON.stringify(event), encoding: 'utf8' })
-    : cp.spawnSync('/bin/sh', ['-c', entry.command], { input: JSON.stringify(event), encoding: 'utf8' });
+    ? cp.spawnSync(entry.command, entry.args, { input: JSON.stringify(event), encoding: 'utf8', windowsHide: true })
+    : process.platform === 'win32'
+      ? cp.spawnSync(entry.command, { shell: true, input: JSON.stringify(event), encoding: 'utf8', windowsHide: true })
+      : cp.spawnSync('/bin/sh', ['-c', entry.command], { input: JSON.stringify(event), encoding: 'utf8' });
   if (res.status !== 0) process.stderr.write(res.stderr || '');
 }
 
@@ -213,8 +215,20 @@ function writeStandIns(dir, scriptPath) {
   const out = {};
   for (const name of ['claude', 'codex', 'grok', 'agy']) {
     if (WINDOWS) {
+      const modDir = path.join(dir, 'node_modules', 'stand-in');
+      fs.mkdirSync(modDir, { recursive: true });
+      const shimJs = path.join(modDir, `${name}.js`);
+      fs.writeFileSync(
+        shimJs,
+        `process.argv.splice(2, 0, ${JSON.stringify(name)});\nrequire(${JSON.stringify(scriptPath)});\n`,
+        'utf8',
+      );
       const file = path.join(dir, `${name}.cmd`);
-      fs.writeFileSync(file, `@echo off\r\n"${process.execPath}" "${scriptPath}" ${name} %*\r\n`, 'utf8');
+      fs.writeFileSync(
+        file,
+        `@ECHO off\r\nSETLOCAL\r\nSET "dp0=%~dp0"\r\n"${process.execPath}" "%dp0%\\node_modules\\stand-in\\${name}.js" %*\r\n`,
+        'utf8',
+      );
       out[name] = file;
     } else {
       const file = path.join(dir, name);
@@ -299,7 +313,7 @@ test('real compiled binaries + real VS Code Client execute Resume end-to-end acr
   const prevEnv = { ...process.env };
   const cleanEnv = {
     ...process.env,
-    PATH: standInDir + path.delimiter + path.dirname(bins.cli) + path.delimiter + (process.env.PATH || ''),
+    PATH: standInDir + path.delimiter + path.dirname(bins.cli) + path.delimiter + path.dirname(process.execPath) + path.delimiter + (process.env.PATH || ''),
     HOME: user,
     USERPROFILE: user,
     ENTOMATICA_HOME: home,

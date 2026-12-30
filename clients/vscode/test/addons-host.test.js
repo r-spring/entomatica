@@ -180,8 +180,8 @@ test('VSC-4: openPanel canonicalizes localResourceRoots across symlinked ancesto
   const realMedia = fs.realpathSync(path.join(bundle, 'media'));
   assert.ok(rootPaths.includes(realUi), `expected real ui root ${realUi} in ${JSON.stringify(rootPaths)}`);
   assert.ok(rootPaths.includes(realMedia), `expected real media root ${realMedia} in ${JSON.stringify(rootPaths)}`);
-  assert.match(panel.webview.html, new RegExp(`src="webview:${realUi.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/\\.\\.helper\\.js"`));
-  assert.match(panel.webview.html, new RegExp(`href="webview:${realMedia.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/app\\.css"`));
+  assert.match(panel.webview.html, new RegExp(`src="webview:${realUi.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[/\\\\]\\.\\.helper\\.js"`));
+  assert.match(panel.webview.html, new RegExp(`href="webview:${realMedia.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[/\\\\]app\\.css"`));
 
   // install rejects <repo>/..addon (must not bypass repo-containment via startsWith('..')).
   const proj = path.join(tmp, 'repo');
@@ -348,7 +348,7 @@ test('Phase 2 panel hosting: underscore panel IDs, deduplication, floating fallb
   assert.equal(panels.length, 1);
   assert.equal(p1.disposed, false);
   assert.ok(commandsRun.includes('workbench.action.moveEditorToNewWindow'));
-  assert.match(p1.webview.html, /src="webview:[^"]*media\/icon\.png"/);
+  assert.match(p1.webview.html, /src="webview:[^"]*media[/\\]icon\.png"/);
   assert.match(p1.webview.html, /src="data:image\/png;base64,AA=="/);
   assert.match(p1.webview.html, /addonId,/);
   assert.match(p1.webview.html, /panelId,/);
