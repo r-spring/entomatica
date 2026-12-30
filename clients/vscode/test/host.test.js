@@ -76,7 +76,7 @@ const noFeed = () => {
 const refuseAll = { run: (argv, done) => setImmediate(() => done(new Error('refused'), '', 'Entomatica: no command in this test')), follow: noFeed };
 let command = refuseAll;
 cp.execFile = (file, args, options, done) => (command ? command.run(args, done) : realExecFile(file, args, options, done));
-cp.spawn = (file, args, options) => (command ? (command.spawn ? command.spawn(args) : command.follow(args)) : realSpawn(file, args, options));
+cp.spawn = (file, args, options) => (command ? (command.spawn ? command.spawn(args, options) : command.follow(args, options)) : realSpawn(file, args, options));
 
 function loadExtension(vscode) {
   const file = require.resolve('../extension.js');
@@ -4596,4 +4596,132 @@ test('Linux host parity: prepareClaudePanelResume expands ~, probes ENTOMATICA_H
   s.vscode.workspace.workspaceFolders = [{ uri: { scheme: 'file', fsPath: linkWs } }];
   assert.equal(s.client.isAllowedAgyFile(insideReal), true);
   assert.equal(s.client.isAllowedAgyFile(path.join(realWs, 'new-dir', 'future.js')), true);
+});
+
+test('extension host strips ENTOMATICA_TASK/ATTEMPT/PROJECT on follow, panel, and terminal launches while preserving ENTOMATICA_HOME', async (t) => {
+  const keys = ['ENTOMATICA_TASK', 'ENTOMATICA_ATTEMPT', 'ENTOMATICA_PROJECT'];
+  const prev = Object.fromEntries(keys.map((k) => [k, Object.hasOwn(process.env, k) ? process.env[k] : undefined]));
+  process.env.ENTOMATICA_TASK = '9';
+  process.env.ENTOMATICA_ATTEMPT = '2';
+  process.env.ENTOMATICA_PROJECT = '/tmp/other';
+  t.after(() => {
+    for (const k of keys) {
+      if (prev[k] === undefined) delete process.env[k];
+      else process.env[k] = prev[k];
+    }
+  });
+
+  const spawned = [];
+  const origSpawn = cp.spawn;
+  cp.spawn = (file, args, options) => {
+    spawned.push({ args, options });
+    return origSpawn(file, args, options);
+  };
+  t.after(() => { cp.spawn = origSpawn; });
+
+  const s = await open(t, true, { command: '0.34.3' });
+  const followSpawn = spawned.find((entry) => entry.args.includes('follow'));
+  assert.ok(followSpawn, 'expected follow spawn');
+  for (const k of keys) assert.equal(Object.hasOwn(followSpawn.options.env, k), false);
+  assert.equal(followSpawn.options.env.ENTOMATICA_HOME, process.env.ENTOMATICA_HOME);
+
+  const owner = s.client.spawnOwner(1, s.root, cliFile, 'antigravity');
+  const panelSpawn = spawned.find((entry) => entry.args.includes('panel'));
+  assert.ok(panelSpawn, 'expected panel spawn');
+  for (const k of keys) assert.equal(Object.hasOwn(panelSpawn.options.env, k), false);
+  assert.equal(panelSpawn.options.env.ENTOMATICA_HOME, process.env.ENTOMATICA_HOME);
+  owner.child.emit('close', 0);
+
+  s.client.openCliTerminal({ name: 'Test CLI', args: ['watch'] });
+  const term = s.terminals.at(-1);
+  assert.ok(term, 'expected terminal launch');
+  assert.deepEqual(term.options.env, {
+    ENTOMATICA_TASK: null,
+    ENTOMATICA_ATTEMPT: null,
+    ENTOMATICA_PROJECT: null,
+  });
+
+  assert.equal(process.env.ENTOMATICA_TASK, '9');
+  assert.equal(process.env.ENTOMATICA_ATTEMPT, '2');
+  assert.equal(process.env.ENTOMATICA_PROJECT, '/tmp/other');
+});
+
+test('Antigravity followPanels and reconcileInterruptedPanels hold running for downward agents/subcards without ancestor latching', async (t) => {
+  const prevAgyHome = process.env.ENTOMATICA_AGY_HOME;
+  const emptyAgy = fs.mkdtempSync(path.join(scratch, 'agy-empty-'));
+  process.env.ENTOMATICA_AGY_HOME = emptyAgy;
+  t.after(() => {
+    if (prevAgyHome === undefined) delete process.env.ENTOMATICA_AGY_HOME;
+    else process.env.ENTOMATICA_AGY_HOME = prevAgyHome;
+  });
+
+  const s = await open(t, true, { command: '0.34.3' });
+  s.installed.add('google.google-antigravity');
+  const convs = new Map([
+    ['conv-parent', { running: false, waiting: false, killed: false, cancelled: false, failed: false, folders: [], title: 'Parent' }],
+    ['conv-child', { running: false, waiting: false, killed: false, cancelled: false, failed: false, folders: [], title: 'Child' }],
+  ]);
+  s.client.agyPanel = {
+    conversations: async () => convs,
+    stop: async () => {},
+    archive: async () => {},
+  };
+  s.fake.board.tasks = [
+    { id: 1, title: 'Parent', provider: 'antigravity', place: 'panel', session: 'conv-parent', state: 'running', group: 'running', attention: 'idle', attempt: 1 },
+    { id: 2, title: 'Child', provider: 'antigravity', place: 'panel', session: 'conv-child', state: 'running', group: 'running', attention: 'working', parent: 1, attempt: 1 },
+  ];
+  await s.say({ type: 'refresh' });
+  await new Promise((r) => setTimeout(r, 30));
+
+  const parentOwner = { id: 1, kind: 'antigravity', conversation: 'conv-parent', told: 'running', running: true, settle: 0, missing: 0, sending: 0, closing: false, gone: false, waiters: [], asked: [], child: { stdin: { write(line) { parentOwner.asked.push(JSON.parse(line)); } } } };
+  const childOwner = { id: 2, kind: 'antigravity', conversation: 'conv-child', told: 'running', running: true, settle: 0, missing: 0, sending: 0, closing: false, gone: false, waiters: [], asked: [], child: { stdin: { write(line) { childOwner.asked.push(JSON.parse(line)); } } } };
+  s.client.owners.set(1, parentOwner);
+  s.client.owners.set(2, childOwner);
+
+  // 1. Parent stays running while descendant child #2 is intrinsically active, and cancelled parent is NOT ended prematurely.
+  convs.set('conv-parent', { running: false, waiting: false, killed: false, cancelled: true, failed: false, folders: [], title: 'Parent' });
+  await s.client.followPanels();
+  assert.equal(parentOwner.running, true);
+  assert.equal(parentOwner.told, 'running');
+  assert.ok(!parentOwner.asked.some((m) => m.end), 'cancelled parent must not end while child subcard is active');
+
+  // 2. Anti-latch: parent #1 is working, but child #2 has finished its own work -> child MUST transition to idle.
+  convs.set('conv-parent', { running: false, waiting: false, killed: false, cancelled: false, failed: false, folders: [], title: 'Parent' });
+  s.fake.board.tasks[0].attention = s.client.board.tasks[0].attention = 'working';
+  s.fake.board.tasks[1].attention = s.client.board.tasks[1].attention = 'idle';
+  await s.client.followPanels();
+  assert.equal(childOwner.running, false);
+  assert.equal(childOwner.told, 'idle', 'active ancestor must never latch finished child tellState');
+
+  // 3. Live subagent in feed.js keeps parent #1 running and schedules followSoon, then releases when completed.
+  s.fake.board.tasks[0].attention = s.client.board.tasks[0].attention = 'idle';
+  let wokeFollow = 0;
+  const origFollowSoon = s.client.followSoon.bind(s.client);
+  s.client.followSoon = (ms) => { wokeFollow += 1; return origFollowSoon(ms); };
+  s.client.line(s.client.feed, { type: 'agents', id: 1, reset: true, agents: [{ id: 'a1', group: false, state: 'running' }], gone: [] });
+  assert.ok(wokeFollow >= 1, 'agents running transition must poke followSoon');
+  await s.client.followPanels();
+  assert.equal(parentOwner.running, true);
+  assert.equal(parentOwner.told, 'running');
+
+  s.client.line(s.client.feed, { type: 'agents', id: 1, reset: false, agents: [{ id: 'a1', group: false, state: 'completed' }], gone: [] });
+  await s.client.followPanels();
+  assert.equal(parentOwner.running, false);
+  assert.equal(parentOwner.told, 'idle', 'parent releases cleanly to idle once agents and descendants finish');
+
+  // 4. reconcileInterruptedPanels does not resolve an interrupted parent to review while downward work is active.
+  s.client.owners.clear();
+  const origAttach = s.client.attachAntigravityOwner.bind(s.client);
+  let attachArgs;
+  s.client.attachAntigravityOwner = async (task, conv, opts) => { attachArgs = { id: task.id, conv, initialState: opts?.initialState }; return false; };
+  s.client.agents.set(1, new Map([['a2', { id: 'a2', group: false, state: 'running' }]]));
+  s.fake.board.tasks[0].state = s.client.board.tasks[0].state = 'interrupted';
+  s.fake.board.tasks[0].group = s.client.board.tasks[0].group = 'needs-input';
+  await s.client.reconcileInterruptedPanels();
+  assert.deepEqual(attachArgs, { id: 1, conv: 'conv-parent', initialState: 'running' }, 'interrupted parent with active downward subagent re-attaches as running');
+  assert.deepEqual(s.fake.sent('resolve'), [], 'must not resolve interrupted parent with active downward subagent');
+  s.client.attachAntigravityOwner = origAttach;
+  s.client.followSoon = origFollowSoon;
+  clearTimeout(s.client.agyFollow);
+  clearTimeout(s.client.reconcileTimer);
 });

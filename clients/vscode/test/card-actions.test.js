@@ -180,3 +180,18 @@ test('Resume is never dead: with no slot it queues, and Finish says what the boa
   assert.deepEqual(page({ set: { push: 'ask' } })(mine).main, ['Resume', 'Finish…']);
   assert.match(page()({ state: 'review' }).tip('Finish'), /nothing is merged or pushed/);
 });
+
+test('when promoted to Running, Finish leaves the primary row and stays accessible under More without duplicating', () => {
+  const promoted = page({ set: { runningWhyOf: (t) => (t.id === '1' ? { kind: 'subcards', count: 1 } : null), columnOf: () => 'running' } });
+  const panel = { place: 'panel', sessionId: 'session-7', isolated: true };
+  const fromReview = promoted({ state: 'review', ...panel });
+  assert.deepEqual(fromReview.main, ['Open panel', 'Resume']);
+  assert.equal(fromReview.more.filter((l) => l === 'Finish').length, 1);
+  const fromIdle = promoted({ state: 'running', attention: 'idle', ...panel });
+  assert.deepEqual(fromIdle.main, ['Open panel']);
+  assert.equal(fromIdle.more.filter((l) => l === 'Finish').length, 1);
+  const askPush = page({ set: { push: 'ask', runningWhyOf: () => ({ kind: 'agents', count: 2 }), columnOf: () => 'running' } });
+  const asked = askPush({ state: 'review', isolated: true });
+  assert.ok(!asked.main.some((l) => l.startsWith('Finish')));
+  assert.deepEqual(asked.more.filter((l) => l.startsWith('Finish')), ['Finish…']);
+});

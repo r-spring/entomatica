@@ -191,3 +191,165 @@ test('Control Desk: podKids shows active subtasks by default, all when expanded,
   ctx.boardUi.subtasks['1'] = 0;
   assert.deepEqual(ctx.podKids('1', kids).map((k) => k.id), ['2'], 'collapsed keeps only needs-input');
 });
+
+// Running promotion across parent/subcard hierarchies and BoardAgents.
+{
+  const boardDir = here('media', 'board');
+  const readBoard = (rel) => fs.readFileSync(path.join(boardDir, rel), 'utf8').replace(/\r\n/g, '\n');
+  const extract = (src, start, endMarker = null) => {
+    const at = src.indexOf(start);
+    assert.ok(at >= 0, `missing snippet: ${start}`);
+    const rest = src.slice(at);
+    if (endMarker) {
+      const end = rest.indexOf(endMarker);
+      assert.ok(end >= 0, `unterminated snippet: ${start}`);
+      return rest.slice(0, end + endMarker.length);
+    }
+    if (start.startsWith('function ')) {
+      const end = rest.indexOf('\n}\n');
+      assert.ok(end >= 0, `unterminated function: ${start}`);
+      return rest.slice(0, end + 3);
+    }
+    const end = rest.indexOf('\n');
+    return end >= 0 ? rest.slice(0, end + 1) : rest;
+  };
+  const plain = (v) => (v == null ? v : JSON.parse(JSON.stringify(v)));
+  const task = (id, overrides = {}) => ({
+    id: String(id), n: Number(id), title: `Task ${id}`, status: 'review', state: 'review', attention: 'idle',
+    provider: 'antigravity', place: 'panel', parentId: '', runningVia: '', line: 'Last reply text', said: 'Last reply text',
+    flag: '', ticket: false, held: false, updatedAt: 1000, statusAt: 1000, turnedAt: 1000, ...overrides,
+  });
+  const loadHelpers = () => {
+    const coreSrc = readBoard('core.js'), uiSrc = readBoard('ui.js'), cardSrc = readBoard('card.js'), accountsSrc = readBoard('accounts.js');
+    const ctx = vm.createContext({
+      Map, Set, Array, Number, String, Boolean, Object, Math, JSON, Date, Intl, isFinite: Number.isFinite,
+      renderRunningWhy: new Map(), renderLiveSet: new Set(), renderOwnSet: new Set(),
+      state: { finishing: {}, pendingFinishes: {}, occupied: 0, limit: 4, trusted: true },
+      finishing: () => true, closingNow: () => false, scheduledNow: () => false, waiting: () => false,
+      panelName: () => 'Antigravity’s panel', waitsWords: () => 'Waiting on work',
+      backgroundLine: (t) => ({ kind: 'live', text: 'Waiting on background work', title: t.line || '' }),
+      isRunning: (t) => t.state === 'running' || t.state === 'starting',
+      heldForWork: (t) => (t.state === 'running' || t.state === 'starting') && t.attention === 'background',
+      el: (tag, props, ...kids) => ({ tag, props: props || {}, kids }),
+      statusIcon: () => null, statusPill: () => null, agentTag: () => null, cardChips: () => [], taskTreeInfo: () => null,
+      treeOrigin: () => null, openedUnderLine: () => null, sessionShort: () => '', providerLabel: () => 'Antigravity',
+      modelName: () => '', ageSpan: (at, form) => ({ at, form }),
+    });
+    ctx.globalThis = ctx;
+    vm.runInContext([
+      extract(coreSrc, 'const LANE_OF_STATE ='), extract(coreSrc, 'const LANES ='),
+      extract(uiSrc, 'const runningWhyOf ='), extract(uiSrc, 'const runningWhyWords =', '\n};'),
+      extract(uiSrc, 'function computeRunningWhy('), extract(uiSrc, 'const columnOf ='),
+      extract(uiSrc, 'const isEffectivelyRunning ='), extract(uiSrc, 'const turnEnded ='),
+      extract(cardSrc, 'function statusLine('), extract(cardSrc, 'function quietSince('),
+      extract(cardSrc, 'const QUIET_FLAGS ='), extract(cardSrc, 'function cardHeadEl('),
+      extract(accountsSrc, 'const runWord =', '\n};'),
+      'globalThis.runningWhyOf = runningWhyOf; globalThis.runningWhyWords = runningWhyWords; globalThis.columnOf = columnOf; globalThis.isEffectivelyRunning = isEffectivelyRunning; globalThis.turnEnded = turnEnded; globalThis.runWord = runWord;',
+    ].join('\n'), ctx);
+    const bfStart = cardSrc.indexOf('const backgroundFacts ='), bfEnd = cardSrc.indexOf('\n};\n', bfStart);
+    vm.runInContext(cardSrc.slice(bfStart, bfEnd + 4) + '\nglobalThis.backgroundFacts = backgroundFacts;', ctx);
+    return ctx;
+  };
+
+  test('adaptTask hydrates running_via and preserves reply on promoted cards', () => {
+    const coreSrc = readBoard('core.js');
+    const ctx = vm.createContext({ Map, Set, Array, Number, String, Boolean, Object, Math, JSON, Date, timelines: new Map(), adapted: new Map(), globalThis: {} });
+    vm.runInContext(extract(coreSrc, 'const swarmSig =') + '\n' + coreSrc.slice(coreSrc.indexOf('const LANE_OF_STATE ='), coreSrc.indexOf('function takeBoard(')), ctx);
+    const t = ctx.adaptTask({ id: 10, title: 'Coord', state: 'review', group: 'running', running_via: 'agents', provider: 'antigravity', place: 'panel', line: 'Waiting for workers', said: 'Initial plan done', updated: 50 });
+    assert.deepEqual([t.status, t.runningVia, t.reply], ['running', 'agents', 'Initial plan done']);
+    const idle = ctx.adaptTask({ id: 11, title: 'Idle Coord', state: 'running', attention: 'idle', group: 'running', running_via: 'subcards', provider: 'antigravity', place: 'panel', line: 'Paused', said: 'Handed off', updated: 60 });
+    assert.deepEqual([idle.status, idle.runningVia, idle.reply], ['running', 'subcards', 'Handed off']);
+  });
+
+  test('computeRunningWhy promotes review parent/subcard, keeps live presentation, and preserves done/needs-input/queued boundaries', () => {
+    const ctx = loadHelpers();
+    const tasks = [
+      task('1', { status: 'review', state: 'review', flag: 'quiet' }),
+      task('2', { parentId: '1', status: 'running', state: 'running', attention: 'working' }),
+      task('3', { parentId: '1', status: 'review', state: 'review' }),
+      task('4', { parentId: '1', status: 'needs-input', state: 'running', attention: 'asked' }),
+      task('5', { parentId: '1', status: 'queued', state: 'queued', attention: '' }),
+      task('6', { status: 'done', state: 'done', attention: '' }),
+      task('7', { parentId: '6', status: 'running', state: 'running', attention: 'working' }),
+      task('8', { parentId: '6', status: 'review', state: 'review' }),
+      task('9', { parentId: '10', status: 'review', state: 'review' }),
+      task('10', { parentId: '9', status: 'review', state: 'review' }),
+    ];
+    const why = ctx.computeRunningWhy(tasks, null, () => 0);
+    ctx.renderRunningWhy = why;
+    assert.deepEqual(plain(why.get('1')), { kind: 'subcards', count: 1 });
+    assert.equal(ctx.columnOf(tasks[0]), 'running');
+    assert.equal(ctx.isEffectivelyRunning(tasks[0]), true);
+    assert.equal(ctx.statusLine(tasks[0]).kind, 'live');
+    assert.equal(ctx.statusLine(tasks[0]).text, '1 subtask running');
+    assert.equal(ctx.cardHeadEl(tasks[0]).kids[0].kids[1].form, 'live');
+    assert.equal(ctx.quietSince(task('1', { state: 'running', attention: 'idle', flag: 'quiet' })), 0);
+    assert.equal(ctx.runWord(task('1', { state: 'running', attention: 'idle' })), '1 subtask running');
+    assert.match(ctx.backgroundFacts(tasks[0])[1], /1 subtask running keep it in Running/);
+    assert.deepEqual(plain(why.get('3')), { kind: 'parent' });
+    assert.equal(ctx.columnOf(tasks[2]), 'running');
+    assert.equal(ctx.statusLine(tasks[2]).text, 'Parent task running');
+    assert.deepEqual([ctx.columnOf(tasks[3]), ctx.columnOf(tasks[4]), ctx.columnOf(tasks[5])], ['needs-input', 'queued', 'done']);
+    assert.equal(why.has('8'), false);
+    assert.equal(ctx.columnOf(tasks[7]), 'review');
+    assert.deepEqual([why.has('9'), why.has('10')], [false, false]);
+  });
+
+  test('Antigravity BoardAgents running flips review card to running and back cleanly once agents complete', () => {
+    const ctx = loadHelpers();
+    const coord = task('1', { status: 'review', state: 'running', attention: 'idle' });
+    ctx.renderRunningWhy = ctx.computeRunningWhy([coord], null, (id) => (id === '1' ? 2 : 0));
+    assert.equal(ctx.columnOf(coord), 'running');
+    assert.deepEqual(plain(ctx.statusLine(coord)), { kind: 'live', text: '2 agents running', title: '2 agents running. Last said: Last reply text' });
+    assert.equal(ctx.runWord(coord), '2 agents running');
+    assert.equal(ctx.turnEnded(coord), false);
+    ctx.renderRunningWhy = ctx.computeRunningWhy([coord], null, () => 0);
+    assert.deepEqual([ctx.columnOf(coord), ctx.statusLine(coord).kind, ctx.runWord(coord), ctx.turnEnded(coord)], ['review', 'plain', 'Turn ended', true]);
+  });
+
+  test('Control Desk pod root renders s-running and counts effectively running members when root is idle with active subcard', () => {
+    const controlSrc = readBoard('looks/control.js');
+    const root = task('1', { status: 'review', state: 'review' }), kid = task('2', { parentId: '1', status: 'running', state: 'running', attention: 'working' });
+    const helperCtx = loadHelpers(), why = helperCtx.computeRunningWhy([root, kid], null, () => 0);
+    helperCtx.renderRunningWhy = why;
+    const madeNode = (tag, props, ...kids) => ({ tag, props: props || {}, kids: kids.flat(Infinity).filter(Boolean) });
+    const findByCls = (n, cls) => {
+      if (!n || typeof n !== 'object') return null;
+      if (String(n.props?.cls || '').split(/\s+/).includes(cls)) return n;
+      for (const k of n.kids || []) { const hit = findByCls(k, cls); if (hit) return hit; }
+      return null;
+    };
+    const ctx = vm.createContext({
+      Map, Set, Array, Number, String, Boolean, Object, Math, JSON, Date,
+      document: { createElement: () => ({}) }, registerLook: () => {}, boardUi: { sel: null, subtasks: {} },
+      STATUS_INFO: { 'needs-input': { cls: 's-needs', word: 'Needs you' }, running: { cls: 's-running', word: 'Running' }, review: { cls: 's-review', word: 'Review' }, queued: { cls: 's-queued', word: 'Queued' }, done: { cls: 's-done', word: 'Done' } },
+      columnOf: (t) => (why.has(t.id) ? 'running' : t.status), isEffectivelyRunning: (t) => (why.has(t.id) ? true : t.status === 'running'),
+      runningWhyOf: (t) => why.get(t.id) || null, providerKey: (t) => t.provider || 'antigravity', providerLabel: () => 'Antigravity',
+      modelName: () => '', effortName: (_p, e) => e, permissionAbout: () => '', permissionName: (_p, p) => p,
+      noticeChips: () => [], modeMarks: () => [], asPart: (_k, n) => n, el: madeNode,
+      icon: (name) => madeNode('svg', { cls: `ic-${name}` }), statusIcon: (st) => madeNode('span', { cls: `sti-${st}` }),
+      ageSpan: () => madeNode('span', { cls: 'age' }), statusLine: (t) => helperCtx.statusLine(Object.assign({}, t)),
+      cardActions: () => ({ main: [], stop: null }), eaCardButtons: () => [], eaPeekButton: () => null, leadButton: () => null,
+      moreButton: () => null, stopInRow: () => false, saidRepeats: () => false, saidEl: () => null,
+      BoardAgents: { strip: () => null, has: () => false, runningCount: () => 0 }, BoardTheme: { rows: (_k, n) => n },
+      partOn: () => true, summarySig: (t) => `${t.id}:${t.status}`,
+    });
+    ctx.globalThis = ctx;
+    vm.runInContext(controlSrc, ctx);
+    ctx.permPosture = ctx.ControlDesk.permPosture;
+    ctx.effortLevel = ctx.ControlDesk.effortLevel;
+    const start = controlSrc.indexOf('  function cardOrPodEl('), end = controlSrc.indexOf('\n  const COL_DEFS =', start);
+    vm.runInContext([
+      extract(controlSrc, '  const podPick ='), extract(controlSrc, '  const podKids =', '\n  };'),
+      extract(controlSrc, '  const sp ='), extract(controlSrc, '  const bt ='), extract(controlSrc, '  const dv ='), extract(controlSrc, '  const stCls ='),
+      extract(controlSrc, '  function effortMeterEl(', '\n  }'), extract(controlSrc, '  function permBadgeEl(', '\n  }'),
+      extract(controlSrc, '  const ultracodeEl ='), extract(controlSrc, '  const peekOf ='), extract(controlSrc, '  const actsRow ='), extract(controlSrc, '  const accountMark ='),
+      controlSrc.slice(start, end), 'globalThis.cardOrPodEl = cardOrPodEl;',
+    ].join('\n'), ctx);
+    const pod = ctx.cardOrPodEl(root, [kid]);
+    assert.match(pod.props.cls, /\bcd-pod\b.*\bs-running\b/);
+    assert.equal(pod.props.data.status, 'running');
+    assert.equal(findByCls(pod, 'cd-pod-track').props.title, '0 of 2 done · 2 running');
+    assert.equal(findByCls(pod, 'cd-line').props.text, '1 subtask running');
+  });
+}

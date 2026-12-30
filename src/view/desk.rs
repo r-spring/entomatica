@@ -1,5 +1,5 @@
 //! Interactive view of the same snapshot used by list and the editor feed.
-use super::{clean, flag, label, numbered, scheduled};
+use super::{clean, flag, label, numbered, scheduled, swarm_compact_tag, swarm_line};
 use crate::board::{Board, Snapshot, Task};
 use crate::util::{fsx, hash};
 use anyhow::Result;
@@ -104,9 +104,10 @@ impl Desk {
             if left.width > 0 {
                 let items = rows.iter().map(|t| {
                     let ink = self.ink(LANES[lane(t)].2);
+                    let sw = swarm_compact_tag(t).map(|s| format!("  {s}")).unwrap_or_default();
                     ListItem::new(vec![
                         Line::from(vec![Span::styled(format!("{}#{:<4} ", if t.unread > 0 { "●" } else { " " }, t.id), ink), Span::raw(clean(&t.title)).bold()]),
-                        Line::from(vec![Span::styled(format!("  {:<12} ", label(t)), ink), Span::raw(format!("{}  {}", clean(&t.provider), crate::cli::ago(t.updated.max(0) as u64)))]),
+                        Line::from(vec![Span::styled(format!("  {:<12} ", label(t)), ink), Span::raw(format!("{}{sw}  {}", clean(&t.provider), crate::cli::ago(t.updated.max(0) as u64)))]),
                         Line::default(),
                     ])
                 });
@@ -168,8 +169,26 @@ fn inspector(db: &Board, t: &Task, desk: &Desk) -> Result<Vec<Line<'static>>> {
         (!t.ready && !t.needs.is_empty()).then(|| format!("Waiting for {}", numbered(&t.needs))),
         scheduled(t).map(|s| clean(&s)),
     ].into_iter().flatten() { lines.push(opt.into()); }
+    if let Some(sw) = swarm_line(t) { lines.push(Line::styled(sw, desk.ink(Color::LightCyan))); }
     if let Some(txt) = flag(t) { lines.push(Line::styled(txt, desk.ink(Color::LightYellow))); }
     if !t.line.is_empty() { lines.push(clean(&t.line).into()); }
+    if t.swarm.is_some() && !t.session.is_empty() {
+        if let Some(detail) = crate::agy_swarm::load_detail_in(&crate::agy_swarm::stores(), &t.session, 5) {
+            lines.extend([Line::default(), head("SWARM")]);
+            if let Some(g) = detail.goal_line.as_deref().or(detail.goal_title.as_deref()).filter(|s| !s.is_empty()) {
+                lines.push(clean(g).into());
+            }
+            for m in &detail.members {
+                let extra = m.doing.as_deref().or(m.task.as_deref()).filter(|s| !s.is_empty())
+                    .map(|s| format!(" — {}", crate::util::text::truncate_chars(&clean(s), 60, "…"))).unwrap_or_default();
+                lines.push(format!("  {} [{}] ({}){extra}", clean(&m.name), clean(&m.phase), clean(&m.role)).into());
+            }
+            for p in detail.posts.iter().rev().take(3).rev() {
+                let txt = crate::util::text::truncate_chars(&clean(&p.text), 72, "…");
+                lines.push(format!("  #{} {}: {txt}", p.seq, clean(&p.agent)).into());
+            }
+        }
+    }
     let mut push_sec = |title: &'static str, body: &str| {
         lines.extend([Line::default(), head(title)]);
         lines.extend(body.lines().map(|s| Line::from(clean(s))));
@@ -195,6 +214,7 @@ enum Action { Quit, Terminated(i32), New, Command(&'static str, u32) }
 pub(super) fn needs_live_poll(board: &Snapshot) -> bool {
     board.tasks.iter().any(|t| {
         matches!(t.state.as_str(), "starting" | "running" | "interrupted")
+            || t.group == "running"
             || t.held
             || t.ticket
             || t.background.is_some()

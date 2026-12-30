@@ -71,7 +71,64 @@ const STATUS_TIPS = {
 };
 const statusIcon = (key) => el("span", { cls: `sti ${STATUS_INFO[key].cls}` }, icon(STATUS_INFO[key].icon));
 const statusPill = (key) => el("span", { cls: `pill ${STATUS_INFO[key].cls}`, title: STATUS_TIPS[key] || STATUS_INFO[key].word }, icon(STATUS_INFO[key].icon), STATUS_INFO[key].word);
-const columnOf = (t) => t.status;
+const runningWhyOf = (t) => (t && typeof renderRunningWhy !== "undefined" ? renderRunningWhy.get(t.id) || null : null);
+const runningWhyWords = (why) => {
+  if (!why) return "";
+  if (why.kind === "agents") return why.count === 1 ? "1 agent running" : why.count > 1 ? `${why.count} agents running` : "Subagents running";
+  if (why.kind === "subcards") return why.count === 1 ? "1 subtask running" : why.count > 1 ? `${why.count} subtasks running` : "Subtasks running";
+  if (why.kind === "parent") return "Parent task running";
+  return "Running";
+};
+function computeRunningWhy(tasks, kidsByParent, agentRunningCount = () => 0) {
+  const list = Array.isArray(tasks) ? tasks : [], byId = new Map(list.map((t) => [t.id, t])), kids = kidsByParent instanceof Map ? kidsByParent : new Map();
+  if (!(kidsByParent instanceof Map)) for (const t of list) if (t.parentId) (kids.get(t.parentId) || kids.set(t.parentId, []).get(t.parentId)).push(t);
+  const runState = (t) => t.state === "running" || t.state === "starting";
+  const agentCount = new Map(), ownActive = new Set();
+  for (const t of list) {
+    const canHaveAgents = t.state !== "done" && t.state !== "queued" && t.state !== "failed";
+    const ac = canHaveAgents ? Math.max(0, Number(agentRunningCount(t.id)) || 0) : 0;
+    if (ac > 0) agentCount.set(t.id, ac);
+    if ((t.status === "running" && !t.runningVia) || (runState(t) && t.attention === "background") || (runState(t) && t.attention !== "idle" && t.attention !== "asked") || ac > 0) ownActive.add(t.id);
+  }
+  const activeDescCount = new Map();
+  const countActiveDesc = (rootId) => {
+    const seen = new Set([rootId]), stack = [...(kids.get(rootId) || [])];
+    let n = 0;
+    while (stack.length) {
+      const k = stack.pop();
+      if (!k || seen.has(k.id)) continue;
+      seen.add(k.id);
+      if (ownActive.has(k.id)) n += 1;
+      for (const next of kids.get(k.id) || []) if (!seen.has(next.id)) stack.push(next);
+    }
+    return n;
+  };
+  for (const t of list) {
+    if (t.status === "done" || t.status === "queued" || t.status === "needs-input") continue;
+    const n = countActiveDesc(t.id);
+    if (n > 0) activeDescCount.set(t.id, n);
+  }
+  const hasActiveAnc = (t) => {
+    const seen = new Set([t.id]);
+    for (let p = byId.get(t.parentId); p && !seen.has(p.id); p = byId.get(p.parentId)) {
+      if (p.status === "done") return false;
+      seen.add(p.id);
+      if (ownActive.has(p.id) || (activeDescCount.get(p.id) || 0) > 0 || p.runningVia === "agents" || p.runningVia === "subcards") return true;
+    }
+    return false;
+  };
+  const why = new Map();
+  for (const t of list) {
+    if (!(t.status === "review" || (t.status === "running" && !!t.runningVia))) continue;
+    const ac = agentCount.get(t.id) || 0, dc = activeDescCount.get(t.id) || 0;
+    if (ac > 0 || t.runningVia === "agents") why.set(t.id, { kind: "agents", count: ac });
+    else if (dc > 0 || t.runningVia === "subcards") why.set(t.id, { kind: "subcards", count: dc });
+    else if (hasActiveAnc(t) || t.runningVia === "parent") why.set(t.id, { kind: "parent" });
+  }
+  return why;
+}
+const columnOf = (t) => (t && runningWhyOf(t) ? "running" : t.status);
+const isEffectivelyRunning = (t) => !!t && columnOf(t) === "running";
 const turnEnded = (t) => columnOf(t) === "review" || columnOf(t) === "needs-input";
 
 const AGENT_PROVIDERS = [["claude", "Claude"], ["codex", "Codex"], ["grok", "Grok"], ["antigravity", "Antigravity"]];
@@ -662,7 +719,7 @@ function colorPairInput({ id, label, value = "", placeholder = "Default", maxLen
 }
 
 globalThis.EntomaticaUi = {
-  ICON_MARKUP, ICONS, ICON_NS, icon, STATUS_ORDER, STATUS_INFO, STATUS_TIPS, statusIcon, statusPill, columnOf, turnEnded,
+  ICON_MARKUP, ICONS, ICON_NS, icon, STATUS_ORDER, STATUS_INFO, STATUS_TIPS, statusIcon, statusPill, runningWhyOf, runningWhyWords, computeRunningWhy, columnOf, isEffectivelyRunning, turnEnded,
   AGENT_PROVIDERS, PROVIDER_NAMES, signInValue, parseSignInValue, providerLabel, providerKey, sessionShort, EFFORT_NAMES, modelName, agentModel, agentLegend, agentTag,
   chipEl, keepChip, capChips, titledChips, countBadge, uiScale, shortAge, ageText, ageSpan, paintAges,
   dress, iconButton, actionRow, stopInRow, leadButton, newTaskBtn, emptyState, groupHead, filterChips, syncFilterChips,

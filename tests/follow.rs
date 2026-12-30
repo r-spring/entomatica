@@ -338,3 +338,129 @@ fn an_open_card_is_told_of_what_leaves_the_tasks_time_alone() {
     db.execute("INSERT INTO facts(task,key,value) VALUES (1,'checks.results','{\"passed\":true}')", []).unwrap();
     feed.find("detail", |v| v["id"] == 1 && v["results"]["passed"] == true);
 }
+
+#[test]
+fn follow_detects_newly_created_updated_and_removed_swarm_without_db_write() {
+    let temp = scratch("swarm-follow-");
+    let place = Place {
+        project: temp.path().join("project"),
+        home: temp.path().join("home"),
+    };
+    std::fs::create_dir(&place.project).unwrap();
+    ok(&place, &["init", "2"]);
+    ok(&place, &["add", "--provider", "antigravity", "--place", "panel", "Swarm Host"]);
+
+    let coord = "11111111-1111-4111-8111-111111111113";
+    let worker = "22222222-2222-4222-8222-222222222224";
+    let db = rusqlite::Connection::open(place.project.join(".entomatica").join("board.sqlite3")).unwrap();
+    db.execute(
+        "UPDATE tasks SET state='review',attempt=1,session=?1 WHERE id=1",
+        [coord],
+    ).unwrap();
+    drop(db);
+
+    let mut feed = Feed::start(&place);
+    let (_, initial) = feed.find("board", |v| v["board"]["tasks"].as_array().is_some_and(|t| t.len() == 1));
+    assert!(initial["board"]["tasks"][0].get("swarm").is_none());
+
+    // Create a swarm on disk under the existing Antigravity task WITHOUT touching board.sqlite3.
+    let store = place.home.join("user").join(".gemini").join("antigravity-cli");
+    let coord_logs = store.join("brain").join(coord).join(".system_generated").join("logs");
+    let worker_logs = store.join("brain").join(worker).join(".system_generated").join("logs");
+    let swarm_dir = store.join("brain").join(coord).join(".system_generated").join("swarm");
+    std::fs::create_dir_all(&coord_logs).unwrap();
+    std::fs::create_dir_all(&worker_logs).unwrap();
+    std::fs::create_dir_all(&swarm_dir).unwrap();
+    std::fs::write(
+        coord_logs.join("transcript.jsonl"),
+        format!(
+            "{}\n{}\n{}\n",
+            json!({ "type": "USER_INPUT", "source": "USER", "status": "DONE", "content": "Start swarm" }),
+            json!({ "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "tool_calls": [{ "name": "swarm_wait", "args": {} }] }),
+            json!({ "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": "Waiting for a message" }),
+        ),
+    ).unwrap();
+    std::fs::write(
+        worker_logs.join("transcript.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({ "type": "SYSTEM_MESSAGE", "source": "SYSTEM", "status": "DONE", "content": "Go" }),
+            json!({ "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "tool_calls": [{ "name": "read_file", "args": { "Path": "\"src/lib.rs\"" } }] }),
+        ),
+    ).unwrap();
+    std::fs::write(
+        swarm_dir.join("swarm.json"),
+        json!({ "version": 1, "backend": "local", "swarm_id": coord, "created_at": "2026-12-29T00:00:00Z" }).to_string(),
+    ).unwrap();
+    std::fs::write(
+        swarm_dir.join("plan.json"),
+        json!({ "goal": { "title": "Live watch", "line": "Detect without DB write" }, "tasks": { "alpha": "Inspect" } }).to_string(),
+    ).unwrap();
+    std::fs::write(
+        swarm_dir.join("board.jsonl"),
+        format!("{}\n", json!({ "seq": 1, "agent": "coordinator", "kind": "brief", "text": "@alpha Inspect", "time": "2026-12-29 12:00:00" })),
+    ).unwrap();
+    std::fs::write(
+        swarm_dir.join("members.json"),
+        json!({
+            "title": "Live Swarm",
+            "members": {
+                "coordinator": { "conversation_id": coord, "role": "coordinator", "phase": "RUNNING", "wake_mode": "mentions", "killed": false, "last_read_seq": 1 },
+                "alpha": { "conversation_id": worker, "role": "worker", "phase": "RUNNING", "wake_mode": "working", "killed": false }
+            }
+        }).to_string(),
+    ).unwrap();
+
+    let wait = Duration::from_secs(6);
+    let (_, sw_active) = feed.find_within("swarm", |v| v["id"] == 1 && v["swarm"]["state"] == "active", wait);
+    assert_eq!(sw_active["swarm"]["counts"]["working"], 1, "{sw_active}");
+    assert_eq!(sw_active["swarm"]["posts"].as_array().unwrap().len(), 1);
+    let (_, b_active) = feed.find_within("board", |v| v["board"]["tasks"][0]["swarm"]["state"] == "active", wait);
+    assert_eq!(b_active["board"]["tasks"][0]["group"], "running", "{b_active}");
+
+    // Transition swarm to done on disk without touching board.sqlite3.
+    std::fs::write(
+        worker_logs.join("transcript.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({ "type": "SYSTEM_MESSAGE", "source": "SYSTEM", "status": "DONE", "content": "Go" }),
+            json!({ "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "All done." }),
+        ),
+    ).unwrap();
+    std::fs::write(
+        coord_logs.join("transcript.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({ "type": "USER_INPUT", "source": "USER", "status": "DONE", "content": "Start swarm" }),
+            json!({ "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "Summary complete." }),
+        ),
+    ).unwrap();
+    std::fs::write(
+        swarm_dir.join("board.jsonl"),
+        format!(
+            "{}\n{}\n{}\n",
+            json!({ "seq": 1, "agent": "coordinator", "kind": "brief", "text": "@alpha Inspect", "time": "2026-12-29 12:00:00" }),
+            json!({ "seq": 2, "agent": "alpha", "text": "@coordinator [done] inspected", "time": "2026-12-29 12:01:00" }),
+            json!({ "seq": 3, "agent": "coordinator", "text": "[done] complete", "time": "2026-12-29 12:02:00" }),
+        ),
+    ).unwrap();
+    std::fs::write(
+        swarm_dir.join("members.json"),
+        json!({
+            "title": "Live Swarm",
+            "members": {
+                "coordinator": { "conversation_id": coord, "role": "coordinator", "phase": "RUNNING", "wake_mode": "mentions", "killed": false, "last_read_seq": 3 },
+                "alpha": { "conversation_id": worker, "role": "worker", "phase": "RUNNING", "wake_mode": "mentions", "killed": false }
+            }
+        }).to_string(),
+    ).unwrap();
+
+    feed.find_within("swarm", |v| v["id"] == 1 && v["swarm"]["state"] == "done", wait);
+    let (_, b_done) = feed.find_within("board", |v| v["board"]["tasks"][0]["swarm"]["state"] == "done", wait);
+    assert_eq!(b_done["board"]["tasks"][0]["group"], "review", "{b_done}");
+
+    // Remove swarm directory -> follow emits swarm: null and clears Task.swarm.
+    std::fs::remove_dir_all(&swarm_dir).unwrap();
+    feed.find_within("swarm", |v| v["id"] == 1 && v["swarm"].is_null(), wait);
+    feed.find_within("board", |v| v["board"]["tasks"][0].get("swarm").is_none(), wait);
+}

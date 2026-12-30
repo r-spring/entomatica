@@ -69,7 +69,7 @@
       h: el, box, text, btn, tool, icon, shape, svg, region, item, title, tint, status, provider, names, logo,
       tools: () => tools(ui), filters: () => activeExtraFilterCount(), model: null, tasks: [], selected: null, rows: [], filter: "all",
       get host() { return state; }, get board() { return boardUi; }, get inspected() { return getInspected(); }, get narrow() { return mode === "narrow"; },
-      redraw: () => render(), save: saveBoardUi, announce, place: syncChildren, isLive: (t) => renderLiveSet.has(t.id),
+      redraw: () => render(), save: saveBoardUi, announce, place: syncChildren, isLive: (t) => isEffectivelyRunning(t),
       set(patch) { Object.assign(view, patch); saveBoardUi(); render(); }, remember(lists) { for (const [k, ids] of Object.entries(lists)) seeList(def.id, k, ids); saveBoardPref(`ws.${def.id}`, lists); },
       select(t, focus = false) { if (!t) return; setInspected(t.id); saveBoardUi(); render(); if (focus) firstShown(`[data-focus-key="tt:${cssEsc(t.id)}"]`)?.focus(); },
       scope(list, selected, choose = ui.select) { ui.sequence = list; ui.selected = selected; ui.choose = choose; },

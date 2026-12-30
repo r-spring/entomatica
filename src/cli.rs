@@ -1038,12 +1038,21 @@ fn cmd_show(db: &mut Board, args: &[OsString]) -> Result<()> {
     let children = db.children(id)?;
     let lanes = activity::child_lanes(&children.iter().map(|t| activity::ChildTask { id: t.id, parent: t.parent, title: &t.title, state: &t.state, group: t.group, line: &t.line }).collect::<Vec<_>>(), id);
     if !lanes.is_empty() { more["child_lanes"] = serde_json::to_value(&lanes)?; }
+    if task.provider == "antigravity" && !task.session.is_empty() {
+        let stores = crate::agy_swarm::stores();
+        if let Some(sw) = crate::agy_swarm::load_detail_in(&stores, &task.session, 30) {
+            more["swarm"] = serde_json::to_value(&sw)?;
+        }
+    }
     if home::trusted(db).unwrap_or(false) {
         if let Some((kind, path)) = session::transcript(db, id).and_then(|(k, p)| Some((k, safe_transcript_path(&p)?))) {
             if let Ok((cursor, moved)) = transcripts::TranscriptCursor::resume(facts.get(session::TRANSCRIPT_READER).map(String::as_str), &path, kind) {
                 if moved { let _ = db.set_fact(id, session::TRANSCRIPT_READER, &serde_json::to_string(&cursor)?); }
                 cursor.fill_card(&mut more);
-                more["subagents"] = Value::Array(agents::list(db, id, matches!(task.state.as_str(), "starting" | "running" | "interrupted")));
+                let live = matches!(task.state.as_str(), "starting" | "running" | "interrupted")
+                    || task.group == "running"
+                    || task.swarm.as_ref().is_some_and(crate::agy_swarm::is_active);
+                more["subagents"] = Value::Array(agents::list(db, id, live));
             }
         }
         if task.state == "running" {
@@ -1287,6 +1296,10 @@ fn cmd_adopt(db: &mut Board, args: &[OsString]) -> Result<()> {
         crate::board::AdoptResult::Reactivated { id } => format!("#{id} reactivated"),
         crate::board::AdoptResult::Unchanged { id } => format!("#{id} unchanged"),
         crate::board::AdoptResult::Dismissed => "Session was dismissed".to_owned(),
+        crate::board::AdoptResult::FoldedWorker { coordinator_session, coordinator_task } => match coordinator_task {
+            Some(cid) => format!("Folded swarm worker into #{cid} ({coordinator_session})"),
+            None => format!("Skipped swarm worker (coordinator {coordinator_session})"),
+        },
     })
 }
 
@@ -2391,8 +2404,11 @@ fn command() -> Result<u8> {
         "context" => cmd_context(&db, args)?,
         "discover" => {
             let o = Opts::parse(args, &[], &["json", "include-inactive"])?;
-            let tracked = if o.has("include-inactive") { db.active_owned_sessions()? } else { db.sessions()? };
-            let r = discover::discover_sessions(&db.project, &discover::DiscoverConfig::for_machine(), &tracked, &tombstones_pref(&db)?);
+            let mut tracked = if o.has("include-inactive") { db.active_owned_sessions()? } else { db.sessions()? };
+            tracked.extend(db.active_in_flight_agy_sessions()?);
+            let mut cfg = discover::DiscoverConfig::for_machine();
+            cfg.own_pids.extend(db.active_owned_pids()?);
+            let r = discover::discover_sessions(&db.project, &cfg, &tracked, &tombstones_pref(&db)?);
             if !o.has("json") { for w in &r.warnings { eprintln!("Warning: {w}"); } }
             emit(o.has("json"), &r, || if r.sessions.is_empty() { "No untracked provider sessions found in this folder.".to_owned() } else { r.sessions.iter().map(|s| format!("{:?}  {}  {}", s.provider, s.session_id, s.title.as_deref().unwrap_or(""))).collect::<Vec<_>>().join("\n") })?;
         }

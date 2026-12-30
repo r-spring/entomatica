@@ -461,3 +461,160 @@ test('Orchestrator prefers Gemini Helium as default executor when offered and ig
     plannerConfig: { planModel: 'NEON_XHIGH', planExecuteConfig: { executionModel: 'HELIUM_MEDIUM' } },
   });
 });
+
+test('extraLinks propagate swarm/subagent activity and stop cancels disk-linked workers without reviving killed parents', async () => {
+  const answers = {
+    trajectorySummaries: {
+      coord: summary('c:/w/a'),
+      killedCoord: { ...summary('c:/w/b'), killed: true },
+      worker: summary('c:/w/a', { running: true }),
+      killedWorker: summary('c:/w/b', { running: true }),
+      metaChild: summary('c:/w/c', { running: true, meta: { parentConversationId: 'metaParent' } }),
+      metaParent: summary('c:/w/c'),
+      parkedWorker: summary('c:/w/a'),
+    },
+  };
+  const extraLinks = new Map([
+    ['worker', 'coord'],
+    ['killedWorker', 'killedCoord'],
+    ['metaChild', 'coord'], // must not overwrite existing trajectoryMetadata parent
+    ['parkedWorker', 'coord'],
+  ]);
+  const convs = agy.conversationsFrom(answers, 'win32', extraLinks);
+  assert.equal(convs.get('coord').running, true, 'disk-linked running worker keeps idle coordinator running');
+  assert.equal(convs.get('worker').parent, 'coord');
+  assert.equal(convs.get('killedCoord').running, false, 'killed parent must never be revived');
+  assert.equal(convs.get('metaChild').parent, 'metaParent', 'trajectoryMetadata parent takes precedence over extraLinks');
+  assert.equal(convs.get('metaParent').running, true);
+
+  const plain = agy.conversationsFrom(answers, 'win32');
+  const propagated = agy.propagateParentLinks(plain, extraLinks);
+  assert.equal(plain.get('coord').running, false, 'propagateParentLinks does not mutate input map');
+  assert.equal(propagated.get('coord').running, true);
+  assert.equal(propagated.get('killedCoord').running, false);
+
+  const f = fakeHost({ GetAllCascadeTrajectories: answers, CancelCascadeInvocation: {} });
+  await agy.create(f.host).stop('coord', extraLinks);
+  assert.deepEqual(f.posts.filter((p) => p.op === 'CancelCascadeInvocation').map((p) => p.request.cascadeId), ['worker', 'coord']);
+});
+
+test('createAgyDiskScanner tracks active vs parked swarm workers, nested subagents, killed overrides, and caches by mtime/size', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const helpers = require('../host/helpers.js');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'entomatica-agy-scan-'));
+  try {
+    const store = path.join(tmp, 'agy');
+    const writeJson = (rel, val) => {
+      const full = path.join(store, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, JSON.stringify(val), 'utf8');
+      return full;
+    };
+    const membersFile = writeJson('brain/coord1/.system_generated/swarm/members.json', {
+      title: 'Swarm',
+      members: {
+        coordinator: { conversation_id: 'coord1', role: 'coordinator', phase: 'RUNNING', wake_mode: 'mentions', killed: false },
+        active: { conversation_id: 'sw-active', role: 'worker', phase: 'RUNNING', wake_mode: 'working', killed: false },
+        parkedMentions: { conversation_id: 'sw-mentions', role: 'worker', phase: 'RUNNING', wake_mode: 'mentions', killed: false },
+        parkedWaiting: { conversation_id: 'sw-waiting', role: 'worker', phase: 'WAITING', wake_mode: 'working', killed: false },
+        stopped: { conversation_id: 'sw-stopped', role: 'worker', phase: 'STOPPED', killed: false },
+        killed: { conversation_id: 'sw-killed', role: 'worker', phase: 'KILLED', killed: true },
+        staleKilled: { conversation_id: 'sw-sub-killed', role: 'worker', phase: 'RUNNING', wake_mode: 'working', killed: false },
+        nestedHelper: { conversation_id: 'sw-helper', role: 'worker', phase: 'RUNNING', wake_mode: 'working', killed: false },
+      },
+    });
+    writeJson('brain/coord1/.system_generated/subagents/sw-sub-killed.json', {
+      conversationId: 'sw-sub-killed', state: 'SUBAGENT_STATE_KILLED',
+    });
+    writeJson('brain/sw-active/.system_generated/subagents/sw-helper.json', {
+      conversationId: 'sw-helper', state: 'SUBAGENT_STATE_ALIVE',
+    });
+
+    const scanner = helpers.createAgyDiskScanner();
+    const env = { ENTOMATICA_AGY_HOME: store };
+    assert.deepEqual(helpers.agyStoreDirs(env), [store]);
+
+    const res1 = scanner.scan(['coord1'], { env });
+    assert.deepEqual([...res1.diskActive].sort(), ['sw-active', 'sw-helper']);
+    assert.equal(res1.extraLinks.get('sw-active'), 'coord1');
+    assert.equal(res1.extraLinks.get('sw-helper'), 'sw-active', 'nested subagent link takes precedence over flat members.json');
+    assert.equal(res1.extraLinks.get('sw-mentions'), 'coord1', 'parked workers remain linked for RPC propagation');
+    assert.equal(res1.extraLinks.get('sw-waiting'), 'coord1');
+    assert.equal(res1.extraLinks.get('sw-stopped'), 'coord1', 'stopped worker keeps parent edge to avoid orphan leak');
+    assert.equal(res1.extraLinks.get('sw-killed'), 'coord1', 'killed worker keeps parent edge to avoid orphan leak');
+    assert.equal(res1.extraLinks.get('sw-sub-killed'), 'coord1', 'subagent-killed worker keeps parent edge to avoid orphan leak');
+    assert.deepEqual([...res1.killedIds].sort(), ['sw-killed', 'sw-stopped', 'sw-sub-killed']);
+
+    const transientRpc = agy.conversationsFrom({
+      trajectorySummaries: {
+        coord1: summary('c:/w/a'),
+        'sw-killed': summary('c:/w/a', { running: true }),
+        'sw-sub-killed': summary('c:/w/a', { running: true }),
+      },
+    }, 'win32', res1.extraLinks, res1.killedIds);
+    assert.equal(transientRpc.get('coord1').running, false, 'disk-killed workers must never revive parent even if RPC transiently says running');
+    assert.equal(transientRpc.get('sw-killed').parent, 'coord1');
+    assert.deepEqual(helpers.selectActiveAgyConversations(transientRpc, 'c:/w/a', 'win32', new Set(), { extraLinks: res1.extraLinks, diskActive: new Set(), killedIds: res1.killedIds }), [], 'disk-killed workers must never leak top-level or wake idle coordinator');
+    assert.equal(agy.propagateParentLinks(agy.conversationsFrom({
+      trajectorySummaries: { coord1: summary('c:/w/a'), 'sw-killed': summary('c:/w/a', { running: true }) },
+    }, 'win32'), res1.extraLinks, res1.killedIds).get('coord1').running, false);
+
+    assert.equal(helpers.hasDiskActiveInSubtree('coord1', res1.diskActive, res1.extraLinks, new Map(), res1.killedIds), true);
+    assert.equal(helpers.hasDiskActiveInSubtree('coord1', res1.diskActive, res1.extraLinks, new Map([['coord1', { killed: true }]]), res1.killedIds), false);
+    assert.equal(helpers.hasDiskActiveInSubtree('coord1', new Set(['sw-active']), res1.extraLinks, new Map([['sw-active', { cancelled: true }]]), res1.killedIds), false);
+    assert.equal(helpers.hasDiskActiveInSubtree('coord1', new Set(['sw-grand']), new Map([['sw-mid', 'coord1'], ['sw-grand', 'sw-mid']]), new Map(), new Set(['sw-mid'])), false, 'killed intermediate must not bridge active grandchild');
+
+    // Updating members.json invalidates the cache and releases the coordinator when workers park.
+    writeJson('brain/coord1/.system_generated/swarm/members.json', {
+      title: 'Swarm',
+      members: {
+        coordinator: { conversation_id: 'coord1', role: 'coordinator', phase: 'RUNNING', wake_mode: 'mentions', killed: false },
+        active: { conversation_id: 'sw-active', role: 'worker', phase: 'RUNNING', wake_mode: 'mentions', killed: false },
+      },
+    });
+    const future = new Date(Date.now() + 2000);
+    fs.utimesSync(membersFile, future, future);
+    const res2 = scanner.scan(['coord1'], { env });
+    assert.deepEqual([...res2.diskActive], []);
+    assert.equal(helpers.hasDiskActiveInSubtree('coord1', res2.diskActive, res2.extraLinks, new Map()), false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('conversationsFrom tags CLI and nonTopLevel trajectories and selectActiveAgyConversations excludes them', () => {
+  const helpers = require('../host/helpers.js');
+  const convs = agy.conversationsFrom({
+    trajectorySummaries: {
+      panelTop: summary('c:/w/a', { running: true, meta: { appDataDir: 'antigravity' } }),
+      cliTop: summary('c:/w/a', { running: true, meta: { source: 'CORTEX_TRAJECTORY_SOURCE_CLI', appDataDir: 'antigravity-cli' } }),
+      cliTopField: summary('c:/w/a', { running: true }),
+      nonTop: summary('c:/w/a', { running: true }),
+    },
+  }, 'win32');
+  // Test top-level field parsing via explicit raw object.
+  const raw = agy.conversationsFrom({
+    trajectorySummaries: {
+      panelTop: { status: 'CASCADE_RUN_STATUS_RUNNING', workspaces: [{ workspaceFolderAbsoluteUri: 'file:///c:/w/a' }], appDataDir: 'antigravity' },
+      cliBySource: { status: 'CASCADE_RUN_STATUS_RUNNING', workspaces: [{ workspaceFolderAbsoluteUri: 'file:///c:/w/a' }], source: 'CORTEX_TRAJECTORY_SOURCE_CLI' },
+      cliByDir: { status: 'CASCADE_RUN_STATUS_RUNNING', workspaces: [{ workspaceFolderAbsoluteUri: 'file:///c:/w/a' }], trajectoryMetadata: { appDataDir: 'antigravity-cli' } },
+      nonTopTop: { status: 'CASCADE_RUN_STATUS_RUNNING', workspaces: [{ workspaceFolderAbsoluteUri: 'file:///c:/w/a' }], nonTopLevel: true },
+      nonTopMeta: { status: 'CASCADE_RUN_STATUS_RUNNING', workspaces: [{ workspaceFolderAbsoluteUri: 'file:///c:/w/a' }], trajectoryMetadata: { nonTopLevel: true } },
+    },
+  }, 'win32');
+  assert.equal(convs.get('cliTop').isCli, true);
+  assert.equal(raw.get('panelTop').isCli, undefined);
+  assert.equal(raw.get('cliBySource').isCli, true);
+  assert.equal(raw.get('cliByDir').isCli, true);
+  assert.equal(raw.get('nonTopTop').nonTopLevel, true);
+  assert.equal(raw.get('nonTopMeta').nonTopLevel, true);
+
+  const selected = helpers.selectActiveAgyConversations(raw, 'c:/w/a', 'win32', new Set(['cliBySource', 'nonTopTop']));
+  assert.deepEqual(selected.map((x) => x.id).sort(), ['cliBySource', 'panelTop']);
+  assert.equal(selected.find((x) => x.id === 'cliBySource').open, true, 'open tab CLI session remains selectable');
+  assert.equal(selected.some((x) => x.id === 'cliByDir'), false, 'unopened CLI session must not adopt as panel');
+  assert.equal(selected.some((x) => x.id === 'nonTopTop'), false, 'nonTopLevel must never adopt even if open');
+  assert.equal(selected.some((x) => x.id === 'nonTopMeta'), false, 'nonTopLevel metadata must never adopt');
+});

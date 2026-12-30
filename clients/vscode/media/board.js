@@ -3,13 +3,15 @@
 // GNU GPL version 3): media/board.js.
 // Changed: pushed CLI lines; single visibility-aware tick scheduler with cached [data-bg] parse;
 // clears per-task UI state on mode/folder switch; click-away unified via openLayers().
-let indexedBoardRev = -1, indexedHere, indexedClosing, hostFrame, blankFor = "", workspaceSig = "", lastLook = "", renderHeld = false, tickCount = 0;
+let indexedBoardRev = -1, indexedAgentsRunRev = -1, indexedHere, indexedClosing, hostFrame, blankFor = "", workspaceSig = "", lastLook = "", renderHeld = false, tickCount = 0;
 const directDirty = { screens: false, chat: false, notif: false };
 
 function syncRenderIndexes() {
-  if (indexedBoardRev !== boardTasksRev) {
-    indexedBoardRev = boardTasksRev; renderTasksById = new Map(); renderKidsByParent = new Map(); renderLiveSet = new Set(state.live || []);
+  const agRunRev = typeof BoardAgents === "object" ? BoardAgents.runningRev || 0 : 0;
+  if (indexedBoardRev !== boardTasksRev || indexedAgentsRunRev !== agRunRev) {
+    indexedBoardRev = boardTasksRev; indexedAgentsRunRev = agRunRev; renderTasksById = new Map(); renderKidsByParent = new Map(); renderLiveSet = new Set(state.live || []);
     for (const t of state.tasks || []) { renderTasksById.set(t.id, t); if (t.parentId) pushMap(renderKidsByParent, t.parentId, t); }
+    renderRunningWhy = computeRunningWhy(state.tasks || [], renderKidsByParent, (id) => (typeof BoardAgents === "object" && BoardAgents.runningCount ? BoardAgents.runningCount(id) : 0));
   }
   if (indexedHere !== state.here) { indexedHere = state.here; renderOwnSet = new Set((state.here || []).map(String)); drawnKey = ""; }
   if (indexedClosing !== state.closing) { indexedClosing = state.closing; renderClosingSet = new Set((state.closing || []).map(String)); drawnKey = ""; }
@@ -150,7 +152,7 @@ function pruneDeletedTasks(ids) {
 }
 function clearBoardRuntime() {
   state.addon = null; state.addonSlots = []; state.addonSlotsSig = ""; state.addonSlotsRev = (state.addonSlotsRev || 0) + 1; state.measure = null;
-  snapshotReady = false; bumpBoardTasksRev(); indexedBoardRev = -1;
+  snapshotReady = false; bumpBoardTasksRev(); indexedBoardRev = -1; indexedAgentsRunRev = -1; renderRunningWhy = new Map();
   for (const c of [timelines, adapted, changesAsked, delegationSeen, delegationAsked, detailRevs, changesRevs, openPrompts, showAll, detailOpen, briefOpen, turnsAll, openTimelines, openDelegationLogs, typeof openLoose !== "undefined" ? openLoose : null, partsOpen, cardTermFellBack, typeDrafts, typeSent, signInOpen, dailySignIns]) c?.clear?.();
   if (typeof delegationRevs !== "undefined") delegationRevs.clear();
   if (typeof disposeCardTerminals === "function") disposeCardTerminals();
@@ -186,7 +188,7 @@ const RENDER_MSG = {
   models: (m) => { state = { ...state, models: m.providers && typeof m.providers === "object" && !Array.isArray(m.providers) ? m.providers : {}, modelAsks: Array.isArray(m.asking) ? m.asking : [], modelFails: m.failed && typeof m.failed === "object" ? m.failed : {} }; modelsRev += 1; },
   usage: (m) => { state = { ...state, usage: filterProv(m.usage) }; }, limits: (m) => { state = { ...state, limits: filterProv(m.limits) }; },
   usageBusy: (m) => { state = { ...state, usageBusy: m.busy === true }; },
-  detail: byId((m, id) => { const hash = rawHash(m); if (state.details[id]?.hash === hash) return false; state = { ...state, details: { ...state.details, [id]: { data: m, hash } } }; detailRevs.set(id, (detailRevs.get(id) || 0) + 1); if (typeof editorDetailArrived === "function") editorDetailArrived(id, m); }),
+  detail: byId((m, id) => { const hash = rawHash(m); if (state.details[id]?.hash === hash) return false; state = { ...state, details: { ...state.details, [id]: { data: m, hash } } }; detailRevs.set(id, (detailRevs.get(id) || 0) + 1); if (Object.hasOwn(m, "swarm")) BoardAgents.receive({ type: "swarm", id: m.id, swarm: m.swarm }); if (typeof editorDetailArrived === "function") editorDetailArrived(id, m); }),
   changes: byId((m, id) => { const data = m.changes && typeof m.changes === "object" ? m.changes : null, error = typeof m.error === "string" ? m.error : "", hash = rawHash([data, error]); if (state.changes[id]?.hash === hash) return false; state = { ...state, changes: { ...state.changes, [id]: { data, error, hash } } }; changesRevs.set(id, (changesRevs.get(id) || 0) + 1); }),
   delegationLog: byId((m) => takeDelegationLog(m)),
   ended: byId((_, id) => { changesAsked.delete(id); changesRevs.set(id, (changesRevs.get(id) || 0) + 1); }),
@@ -243,7 +245,7 @@ const DIRECT_MSG = {
 };
 for (const [types, fn] of [
   [["refining", "refined", "refineFailed"], (m) => (typeof takeRefine === "function" ? takeRefine(m) : ensureRefine().then(() => typeof takeRefine === "function" && takeRefine(m)))],
-  [["agents", "agent_log", "agentsClear", "processes"], (m) => BoardAgents.receive(m)],
+  [["agents", "agent_log", "agentsClear", "processes", "swarm"], (m) => BoardAgents.receive(m)],
   [["prList", "prConfig", "prSeen", "prTackled", "prTackleError", "prPreview", "prCreated", "prCreateError", "prStatus"], (m) => {
     if (typeof BoardPr === "object" && BoardPr.receive) { BoardPr.receive(m); return; }
     if (typeof takeLazyPrBadge === "function") takeLazyPrBadge(m);

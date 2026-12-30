@@ -10,7 +10,7 @@ const Entomatica = (() => {
   const stored = savedDrafts.boardUi?.edition?.workspaces || {};
   const themes = new Map(), profiles = new Map(Object.entries(stored.profiles || {})), views = new Map(Object.entries(stored.views || {})), listsSeen = new Map();
   let rawProfiles = {}, rawLists = {}, inspected = stored.inspected || "";
-  const logo = () => svgEl("svg", { class: "ws-emblem", viewBox: "0 0 36 36", "aria-hidden": "true" },
+  const logo = () => svgEl("svg", { class: "ws-emblem", width: "18", height: "18", viewBox: "0 0 36 36", "aria-hidden": "true" },
     ["#55e0df", "#a887ff", "#ff856c", "#ffd36e"].map((fill, i) => svgEl("path", { d: "M16.5 16.5C6 16.5 2 13 2 2c10.4 0 14.5 4.3 14.5 14.5Z", fill, transform: `rotate(${i * 90} 18 18)` })));
   const loadProfiles = (recs) => {
     rawProfiles = recs && typeof recs === "object" ? recs : {};
@@ -83,7 +83,7 @@ const overlayResetPatch = (except = "") => ({
 });
 const closeAllOverlays = (except = "") => { Object.assign(boardUi, overlayResetPatch(except)); };
 let lastMode = "wide", lastWidth = 0, composerOpener = null, scrollDirty = false, mounted = null, drawnKey = "", boardUiSaveQueued = false;
-let renderTasksById = new Map(), renderKidsByParent = new Map(), renderLiveSet = new Set(), renderOwnSet = new Set(), renderClosingSet = new Set();
+let renderTasksById = new Map(), renderKidsByParent = new Map(), renderLiveSet = new Set(), renderOwnSet = new Set(), renderClosingSet = new Set(), renderRunningWhy = new Map();
 const isShown = (n) => n.getClientRects().length > 0, firstShown = (sel) => [...document.querySelectorAll(sel)].find(isShown);
 const liveAnnouncer = el("div", { cls: "vh", role: "status", attr: { "aria-live": "polite", "aria-atomic": "true" } });
 document.body.append(liveAnnouncer);
@@ -216,7 +216,8 @@ function orderedCards(key, cards) {
 
 let cachedBoardModel = null, cachedBoardModelDeps = null;
 function boardModel(look, mode) {
-  const tasks = state.tasks || [], deps = [look, mode, boardTasksRev, snapshotReady, boardUi.query, boardUi.provider, boardUi.account, boardUi.stateFilter, boardUi.order, boardUi.subtasks, Object.values(boardUi.subtasks).includes(0) ? boardUi.sel : null, Math.floor(Date.now() / 60_000), modelsRev];
+  const tasks = state.tasks || [], agRunRev = typeof BoardAgents === "object" ? BoardAgents.runningRev || 0 : 0;
+  const deps = [look, mode, boardTasksRev, agRunRev, snapshotReady, boardUi.query, boardUi.provider, boardUi.account, boardUi.stateFilter, boardUi.order, boardUi.subtasks, Object.values(boardUi.subtasks).includes(0) ? boardUi.sel : null, Math.floor(Date.now() / 60_000), modelsRev];
   if (cachedBoardModel && sameRefs(deps, cachedBoardModelDeps)) { const open = renderTasksById.get(boardUi.sel) || null; return cachedBoardModel.open === open && cachedBoardModel.tasks === tasks ? cachedBoardModel : (cachedBoardModel = { ...cachedBoardModel, tasks, open }); }
   const words = boardUi.query ? String(boardUi.query).toLowerCase().split(/\s+/).filter(Boolean) : [], treeIndex = buildTreeIndex(tasks), buckets = Object.create(null);
   for (const k of STATUS_ORDER) buckets[k] = { cards: [], total: 0 };
@@ -236,9 +237,11 @@ function boardModel(look, mode) {
 const groupsFor = (m, f) => (f === "all" ? m.groups : [m.byKey[f]].filter(Boolean));
 
 function summarySig(t, { kid = false, narrow = false, tree = null } = {}) {
-  const id = t.id, cf = typeof conflictOf === "function" ? conflictOf(t) : null, pf = state.pendingFinishes?.[id], stopped = typeof finishStopped === "function" ? finishStopped(t) : null;
+  const id = t.id, col = columnOf(t), rw = runningWhyOf(t), agRun = typeof BoardAgents === "object" && BoardAgents.runningCount ? BoardAgents.runningCount(id) : 0;
+  const cf = typeof conflictOf === "function" ? conflictOf(t) : null, pf = state.pendingFinishes?.[id], stopped = typeof finishStopped === "function" ? finishStopped(t) : null;
   return [
-    taskRawSig(t), `${boardUi.sel === id ? 1 : 0}${kid ? 1 : 0}${narrow ? 1 : 0}${renderOwnSet.has(id) ? 1 : 0}${state.occupied < state.limit ? 1 : `f${state.limit}`}${state.trusted ? 1 : 0}`, state.command || "",
+    taskRawSig(t), `col:${col}`, rw && `rw:${rw.kind}:${rw.count || 0}`, agRun > 0 && `ar:${agRun}`,
+    `${boardUi.sel === id ? 1 : 0}${kid ? 1 : 0}${narrow ? 1 : 0}${renderOwnSet.has(id) ? 1 : 0}${state.occupied < state.limit ? 1 : `f${state.limit}`}${state.trusted ? 1 : 0}`, state.command || "",
     detailRevs.has(id) && `dt${detailRevs.get(id)}`,
     state.cardClick === "card" && "click", `p${partsSig()}`, BoardTheme.cardsKey() && `d${BoardTheme.cardsKey()}`, (t.model || t.effort || t.permission) && `m${modelsRev}`, quietSince(t) && "quiet", tree && `tr${treeSig(tree)}`,
     t.state === "queued" && !t.ready && `w${waitsFor(t).join(",")}`, t.schedule && `sch${scheduleDue(t) ? 1 : 0}${commandTime(t.schedule.at)}|${scheduleHeldWhy(t)}`,
@@ -260,7 +263,7 @@ function openCardSig(t, { brief = false, nohead = false, pagerSig = "", sSig = u
   const id = t.id, tree = taskTreeInfo(t), agent = BoardAgents.sig(id);
   if (agent) return agent;
   const actEv = partValue("open.activity") === "hidden" ? "" : (t._evSig || "");
-  return `${sSig ?? summarySig(t)}|ev${actEv}|${brief ? 1 : 0}${nohead ? 1 : 0}|${pagerSig}|${tree ? treeSig({ depth: 0, guides: [], ...tree }) : ""}|ui:${openPrompts.has(id) ? 1 : 0}${showAll.has(id) ? 1 : 0}${detailOpen.has(id) ? 1 : 0}${briefOpen.has(id) ? 1 : 0}${turnsAll.has(id) ? 1 : 0}|v${state.command || ""}|d${detailRevs.get(id) || 0}|c${changesRevs.get(id) || 0}|r${state.readsItself ? 1 : 0}|g${rawHash(state.goals?.[id] || null)}|ag${BoardAgents.has(id) ? 1 : 0}|pl${state.codexPanel || ""}:${state.grokPanel || ""}|ct${rawHash(cardTermSettings())}`;
+  return `${sSig ?? summarySig(t)}|ev${actEv}|${brief ? 1 : 0}${nohead ? 1 : 0}|${pagerSig}|${tree ? treeSig({ depth: 0, guides: [], ...tree }) : ""}|ui:${openPrompts.has(id) ? 1 : 0}${showAll.has(id) ? 1 : 0}${detailOpen.has(id) ? 1 : 0}${briefOpen.has(id) ? 1 : 0}${turnsAll.has(id) ? 1 : 0}|v${state.command || ""}|d${detailRevs.get(id) || 0}|c${changesRevs.get(id) || 0}|r${state.readsItself ? 1 : 0}|g${rawHash(state.goals?.[id] || null)}|ag${BoardAgents.has(id) ? 1 : 0}:${BoardAgents.runningCount?.(id) || 0}|sw${BoardAgents.swarmSig?.(id, t.swarm) || ""}|pl${state.codexPanel || ""}:${state.grokPanel || ""}|ct${rawHash(cardTermSettings())}`;
 }
 
 function reconcileChildren(c, nodes, after = null, end = null) {
@@ -578,12 +581,12 @@ function paintUsage() {
   if (reading) { if (accountsPop.firstElementChild !== signInsBox) accountsPop.replaceChildren(signInsBox); paintSignIns(); }
   else if (accountsPop.firstElementChild !== accountsHead) accountsPop.replaceChildren(accountsHead, accountsList);
   if (mounted) LOOK_IMPLS[mounted.look]?.paintUsage?.(mounted.slots);
-  const deps = [reading, state.usage, state.limits, boardTasksRev, state.live, state.accounts, state.limit, state.occupied, boardUi.provider, boardUi.accounts, boardUi.accountsProvider, currentLook(), state.look?.meters, partsSig(), minBucket];
+  const deps = [reading, state.usage, state.limits, boardTasksRev, typeof BoardAgents === "object" ? BoardAgents.runningRev || 0 : 0, state.live, state.accounts, state.limit, state.occupied, boardUi.provider, boardUi.accounts, boardUi.accountsProvider, currentLook(), state.look?.meters, partsSig(), minBucket];
   if (sameRefs(deps, lastUsageDeps)) return;
   lastUsageDeps = deps;
   const entries = {}, counts = Object.create(null);
   if (reading) for (const [k] of AGENT_PROVIDERS) entries[k] = stripEntry(k, now);
-  for (const t of state.tasks || []) { const k = providerKey(t), c = counts[k] || (counts[k] = { total: 0, running: 0 }); c.total++; if (renderLiveSet.has(t.id)) c.running++; }
+  for (const t of state.tasks || []) { const k = providerKey(t), c = counts[k] || (counts[k] = { total: 0, running: 0 }); c.total++; if (isEffectivelyRunning(t)) c.running++; }
   const acctProvs = new Set((state.accounts || []).map((a) => a.provider));
   const rows = [...AGENT_PROVIDERS, ["none", "Terminal"]].map(([k, n]) => { const c = counts[k] || { total: 0, running: 0 }; return [k, n, c.running, c.total, acctProvs.has(k) || !!entries[k]?.count]; }).filter(([, , , tot, named]) => tot || named);
   const sig = JSON.stringify([rows, state.limit, state.occupied, boardUi.provider, boardUi.accounts, boardUi.accountsProvider, state.accounts, currentLook(), reading ? entries : null, partsSig()]);

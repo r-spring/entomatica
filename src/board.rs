@@ -94,8 +94,10 @@ pub struct Task {
     #[serde(skip_serializing_if = "std::ops::Not::not")] pub goal_mode: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")] pub swarm_mode: bool,
     #[serde(skip_serializing_if = "Option::is_none")] pub agy_orchestrator: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub swarm: Option<crate::agy_swarm::SwarmSummary>,
     #[serde(skip_serializing_if = "String::is_empty")] pub grade: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")] pub reattaching: bool,
+    #[serde(skip_serializing_if = "Option::is_none")] pub running_via: Option<&'static str>,
     #[serde(skip)] hold: Option<Value>, #[serde(skip)] agents: Value, #[serde(skip)] held_by: Option<String>,
     #[serde(skip)] reports: bool, #[serde(skip)] counted: Count, #[serde(skip)] turn_over: bool, #[serde(skip)] agents_open: i64,
     #[serde(skip)] detached_at: Option<i64>, #[serde(skip)] external_session: bool,
@@ -171,6 +173,11 @@ pub enum AdoptResult {
     Reactivated { id: u32 },
     Unchanged { id: u32 },
     Dismissed,
+    FoldedWorker {
+        coordinator_session: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        coordinator_task: Option<u32>,
+    },
 }
 
 // --- Shared SQLite & JSON helpers ---
@@ -377,6 +384,116 @@ fn group(state: &str, attention: &str) -> &'static str {
         ("done", _) => "done",
         _ => "queued",
     }
+}
+
+struct GraphNode<'a> {
+    id: u32,
+    parent: Option<u32>,
+    state: &'a str,
+    attention: &'a str,
+    provider: &'a str,
+    session: &'a str,
+    agents_open: i64,
+    reattaching: bool,
+    base_group: &'static str,
+}
+
+fn compute_running_via(nodes: &[GraphNode<'_>], agy_active: impl Fn(&GraphNode<'_>) -> bool) -> Vec<Option<&'static str>> {
+    let n = nodes.len();
+    let idx_of: HashMap<u32, usize> = nodes.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
+    let has_live_agents: Vec<bool> = nodes.iter().map(|t| {
+        !matches!(t.state, "done" | "queued" | "failed")
+            && (t.agents_open > 0
+                || (t.provider == "antigravity"
+                    && !t.session.is_empty()
+                    && matches!(t.state, "starting" | "running" | "review")
+                    && agy_active(t)))
+    }).collect();
+    let own_active: Vec<bool> = nodes.iter().enumerate().map(|(i, t)| {
+        (matches!(t.state, "starting" | "running") && t.attention != "idle")
+            || (t.state == "interrupted" && t.reattaching)
+            || has_live_agents[i]
+    }).collect();
+    let mut has_active_descendant = vec![false; n];
+    for (start, &active) in own_active.iter().enumerate() {
+        if !active { continue; }
+        let mut seen = HashSet::from([nodes[start].id]);
+        let mut cur = nodes[start].parent;
+        while let Some(pid) = cur {
+            if !seen.insert(pid) { break; }
+            let Some(&pidx) = idx_of.get(&pid) else { break };
+            has_active_descendant[pidx] = true;
+            cur = nodes[pidx].parent;
+        }
+    }
+    let is_active_node: Vec<bool> = (0..n).map(|i| own_active[i] || has_active_descendant[i]).collect();
+    let mut out = vec![None; n];
+    for (i, t) in nodes.iter().enumerate() {
+        if t.base_group != "review" { continue; }
+        if has_live_agents[i] {
+            out[i] = Some("agents");
+        } else if has_active_descendant[i] {
+            out[i] = Some("subcards");
+        } else {
+            let mut seen = HashSet::from([t.id]);
+            let mut cur = t.parent;
+            while let Some(pid) = cur {
+                if !seen.insert(pid) { break; }
+                let Some(&pidx) = idx_of.get(&pid) else { break };
+                if nodes[pidx].state == "done" { break; }
+                if is_active_node[pidx] {
+                    out[i] = Some("parent");
+                    break;
+                }
+                cur = nodes[pidx].parent;
+            }
+        }
+    }
+    out
+}
+
+type GraphRow = (u32, Option<u32>, String, String, String, String, i64, bool, &'static str);
+
+fn load_graph_rows(conn: &Connection, state_dir: &Path, now: i64) -> Result<Vec<GraphRow>> {
+    let raw = query_vec(
+        conn,
+        "SELECT id,parent,state,attention,provider,place,session,attempt,pid,\
+                EXISTS(SELECT 1 FROM tickets k WHERE k.task=tasks.id AND k.attempt=tasks.attempt AND k.claimed IS NULL),\
+                (SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='agents.open' AND json_valid(f.value) AND json_extract(f.value,'$.attempt')=tasks.attempt),\
+                (SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='panel.detached' AND json_valid(f.value) AND json_extract(f.value,'$.attempt')=tasks.attempt),\
+                (SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='pid.start'),\
+                (SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='external.session')\
+         FROM tasks ORDER BY id",
+        [],
+        |r| Ok((
+            r.get::<_, u32>(0)?, r.get::<_, Option<u32>>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?, r.get::<_, String>(5)?, r.get::<_, String>(6)?, r.get::<_, u32>(7)?,
+            r.get::<_, Option<u32>>(8)?, r.get::<_, bool>(9)?, r.get::<_, Option<String>>(10)?,
+            r.get::<_, Option<String>>(11)?, r.get::<_, Option<String>>(12)?, r.get::<_, Option<String>>(13)?,
+        )),
+    )?;
+    let mut rows = Vec::with_capacity(raw.len());
+    for (id, parent, mut state, mut attention, provider, place, session, attempt, pid, ticket, agents_raw, detached_raw, pid_start_raw, ext_raw) in raw {
+        let mut reattaching = false;
+        if matches!(state.as_str(), "starting" | "running") && !ticket && is_unowned_readonly(state_dir, id)? {
+            let pid_start = parse_pid_start(pid_start_raw.as_deref(), attempt, pid);
+            if detached_within_grace(parse_detached_at(detached_raw.as_deref(), attempt), now) {
+                reattaching = true;
+            } else if ext_raw.as_deref() == Some("1") && pid_alive_verified(pid, pid_start) {
+                // External live PID remains running.
+            } else if over_verified(&provider, &place, pid, pid_start) {
+                state = "review".to_owned();
+                attention.clear();
+            } else {
+                state = "interrupted".to_owned();
+            }
+        }
+        let agents_val = parse_obj(agents_raw).unwrap_or_else(|| json!({}));
+        let agents_open = background::live(&agents_val, now);
+        let base_group = group(&state, &attention);
+        rows.push((id, parent, state, attention, provider, session, agents_open, reattaching, base_group));
+    }
+    Ok(rows)
 }
 
 fn trusted_conn(project: &Path, conn: &Connection) -> bool {
@@ -875,6 +992,59 @@ impl Board {
         }
         Ok(out)
     }
+    pub fn active_owned_pids(&self) -> Result<HashSet<u32>> {
+        type Row = (u32, u32, Option<u32>, Option<String>);
+        let rows: Vec<Row> = query_vec(
+            &self.db,
+            "SELECT id, attempt, pid, (SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='pid.start') \
+             FROM tasks WHERE state IN ('starting','running') AND pid IS NOT NULL",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        let mut out = HashSet::new();
+        for (id, attempt, pid, pid_start_raw) in rows {
+            if is_unowned_readonly(&self.state, id)? { continue; }
+            let ps = parse_pid_start(pid_start_raw.as_deref(), attempt, pid);
+            if let Some(p) = pid.filter(|_| pid_alive_verified(pid, ps)) {
+                out.insert(p);
+            }
+        }
+        Ok(out)
+    }
+    pub fn active_in_flight_agy_sessions(&self) -> Result<HashSet<String>> {
+        type Row = (u32, u32, Option<u32>, Option<i64>, i64, Option<String>, Option<String>);
+        let rows: Vec<Row> = query_vec(
+            &self.db,
+            "SELECT id, attempt, pid, began, created, \
+                    (SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='pid.start'), \
+                    (SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='agy.read') \
+             FROM tasks WHERE provider='antigravity' AND state IN ('starting','running') AND session=''",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+        )?;
+        let cli_store = crate::agy::store().filter(|p| p.is_dir());
+        let mut log_cache = HashMap::new();
+        let mut out = HashSet::new();
+        for (id, attempt, pid, began, created, pid_start_raw, agy_read_raw) in rows {
+            if is_unowned_readonly(&self.state, id)? { continue; }
+            if let Some(conv) = agy_read_raw.as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .and_then(|v| v.get("conversation").and_then(Value::as_str).map(str::to_owned))
+                .filter(|s| !s.is_empty())
+            {
+                out.insert(conv);
+                continue;
+            }
+            let ps = parse_pid_start(pid_start_raw.as_deref(), attempt, pid);
+            if let (Some(p), Some(store)) = (pid.filter(|_| pid_alive_verified(pid, ps)), cli_store.as_deref()) {
+                let from = began.unwrap_or(created).saturating_sub(60);
+                if let Some(conv) = crate::agy::conversation_for_pid(store, p, from, &mut log_cache) {
+                    out.insert(conv);
+                }
+            }
+        }
+        Ok(out)
+    }
     pub fn listens(&self, lease: &Claim, owner: &str) -> Result<()> { set_fact(&self.db, lease.id, "stop.listens", &format!("{} {owner}", lease.attempt)) }
     pub fn in_claude_panel(&self, task: &Task) -> Result<bool> {
         Ok(task.state == "running" && fact(&self.db, task.id, "stop.listens")?.is_some_and(|s| s == format!("{} claude", task.attempt)))
@@ -1231,12 +1401,45 @@ impl Board {
             query_vec(conn, "SELECT task, value FROM facts WHERE key='pid.start'", [], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?)))?
                 .into_iter().collect()
         } else { HashMap::new() };
-        let (mut occupied, mut closed) = (0usize, Vec::new());
+        let mut occupied = 0usize;
+        let mut closed = Vec::new();
         for t in &mut tasks {
             let ps = parse_pid_start(pid_starts.get(&t.id).map(String::as_str), t.attempt, t.pid);
             let (occ, dead) = finalize_task(project, state, t, now, readonly, probe_fs, ps)?;
             if occ { occupied += 1; }
             if dead { closed.push(t.id); }
+        }
+        let agy_stores = if tasks.iter().any(|t| t.provider == "antigravity" && !t.session.is_empty()) {
+            crate::agy_swarm::stores()
+        } else {
+            Vec::new()
+        };
+        if !agy_stores.is_empty() {
+            for t in &mut tasks {
+                if t.provider == "antigravity" && !t.session.is_empty() {
+                    t.swarm = crate::agy_swarm::load_summary_in(&agy_stores, &t.session);
+                }
+            }
+        }
+        let swarm_active_by_id: HashMap<u32, bool> = tasks.iter()
+            .filter_map(|t| t.swarm.as_ref().map(|s| (t.id, crate::agy_swarm::is_active(s))))
+            .collect();
+        let nodes: Vec<GraphNode<'_>> = tasks.iter().map(|t| GraphNode {
+            id: t.id, parent: t.parent, state: &t.state, attention: &t.attention,
+            provider: &t.provider, session: &t.session, agents_open: t.agents_open,
+            reattaching: t.reattaching, base_group: t.group,
+        }).collect();
+        let promoted = compute_running_via(&nodes, |n| {
+            swarm_active_by_id.get(&n.id).copied().unwrap_or(false)
+                || crate::discover::agy_has_active_work_in(&agy_stores, n.session)
+        });
+        for (t, via) in tasks.iter_mut().zip(promoted) {
+            if let Some(reason) = via {
+                t.group = "running";
+                t.running_via = Some(reason);
+            } else {
+                t.running_via = None;
+            }
         }
         let unfinished: HashSet<u32> = tasks.iter().filter(|t| t.state != "done").map(|t| t.id).collect();
         for t in &mut tasks { t.ready = !t.needs.iter().any(|n| unfinished.contains(n)); }
@@ -1262,8 +1465,118 @@ impl Board {
         self.snapshot_readonly_with_trust(trusted_conn(&self.project, &self.db))
     }
 
+    fn reconcile_agy_live_with_trust(&mut self, trusted: bool) -> Result<()> {
+        if !trusted { return Ok(()); }
+        type CandRow = (u32, u32, bool, String, String, String, Option<u32>, i64, Option<i64>, i64, Option<String>, Option<String>, Option<String>);
+        let rows: Vec<CandRow> = query_vec(
+            &self.db,
+            "SELECT id, attempt, isolated, state, attention, session, pid, updated, began, created, \
+                    (SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='pid.start'), \
+                    (SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='agy.read'), \
+                    (SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='external.session') \
+             FROM tasks \
+             WHERE provider='antigravity' \
+               AND state IN ('starting','running') \
+               AND place <> 'panel' \
+               AND NOT EXISTS (SELECT 1 FROM tickets k WHERE k.task=tasks.id AND k.attempt=tasks.attempt AND k.claimed IS NULL)",
+            [],
+            |r| Ok((
+                r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?,
+                r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?,
+            )),
+        )?;
+        if rows.is_empty() { return Ok(()); }
+        let Some(cli_store) = crate::agy::store().filter(|p| p.is_dir()) else { return Ok(()) };
+        let mut claimed = self.sessions()?;
+        let now = crate::util::time::now_i64();
+        let mut log_cache = HashMap::new();
+        for (id, attempt, isolated, _state, attention, session, pid, updated, began, created, pid_start_raw, agy_read_raw, ext_raw) in rows {
+            let ps = parse_pid_start(pid_start_raw.as_deref(), attempt, pid);
+            if !pid_alive_verified(pid, ps) { continue; }
+            let is_external = ext_raw.as_deref() == Some("1");
+            let read_val = agy_read_raw.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok());
+            let read_conv = read_val.as_ref().and_then(|v| v.get("conversation").and_then(Value::as_str)).filter(|s| !s.is_empty()).map(str::to_owned);
+            let read_pos = read_val.as_ref().and_then(|v| v.get("position").and_then(Value::as_u64)).unwrap_or(0);
+            let (conv, need_attach) = if !session.is_empty() {
+                (session, false)
+            } else if let Some(rc) = read_conv.as_deref().filter(|rc| !claimed.contains(*rc)) {
+                (rc.to_owned(), true)
+            } else if let Some(p) = pid {
+                if !is_external && now.saturating_sub(updated) < 15 { continue; }
+                let from = began.unwrap_or(created).saturating_sub(60);
+                let Some(found) = crate::agy::conversation_for_pid(&cli_store, p, from, &mut log_cache) else { continue };
+                if claimed.contains(&found) { continue; }
+                (found, true)
+            } else {
+                continue;
+            };
+            let summary = crate::discover::agy_summary_state_for(&cli_store, &conv);
+            let sub_active = crate::agy_swarm::load_summary(&cli_store, &conv).is_some_and(|s| crate::agy_swarm::is_active(&s))
+                || crate::discover::agy_has_active_work_in(std::slice::from_ref(&cli_store), &conv);
+            let tx_info = crate::discover::agy_transcript_status_of(&cli_store, &conv);
+            let tx_len = crate::agy::transcript(&cli_store, &conv).and_then(|p| fs::metadata(p).ok()).map_or(0, |m| m.len());
+            let start_pos = if read_conv.as_deref() == Some(conv.as_str()) { read_pos } else { 0 };
+            let folder = if isolated {
+                let wt = crate::session::folder(&self.project, id);
+                if wt.is_dir() { wt } else { self.project.clone() }
+            } else {
+                self.project.clone()
+            };
+            let folder_str = folder.to_string_lossy();
+            if attention != "idle" && attention != "asked" {
+                if sub_active || summary.as_ref().is_some_and(|s| s.busy || s.waiting) { continue; }
+                let quiet_ok = is_external || need_attach || now.saturating_sub(updated) >= 15;
+                let tx_review = matches!(tx_info, Some((crate::discover::FoundStatus::Review, mt)) if now >= (mt as i64).saturating_add(5)) && quiet_ok;
+                let summary_idle = summary.as_ref().is_some_and(|s| s.explicit_idle && !s.busy && !s.waiting)
+                    && tx_info.is_some_and(|(_, mt)| now >= (mt as i64).saturating_add(15))
+                    && quiet_ok
+                    && !pid.is_some_and(|p| crate::agy::pid_has_open_conv_db(&cli_store, p, &conv));
+                if !tx_review && !summary_idle { continue; }
+                let (mut events, new_pos) = if start_pos > 0 && tx_len > start_pos && tx_len - start_pos <= 64 * 1024 {
+                    match crate::agy::read_settled(&cli_store, &conv, start_pos, None, true, true) {
+                        Some(r) => (r.events, r.position),
+                        None => (Vec::new(), tx_len),
+                    }
+                } else if tx_len > start_pos {
+                    match crate::agy::last_settled_event(&cli_store, &conv) {
+                        Some((ev, len)) => (ev.into_iter().collect(), len),
+                        None => (Vec::new(), tx_len),
+                    }
+                } else {
+                    (Vec::new(), tx_len)
+                };
+                if !matches!(events.last(), Some(crate::agy::Event::Ended(_) | crate::agy::Event::Error(_))) {
+                    events.push(crate::agy::Event::Ended(String::new()));
+                }
+                let told_items: Vec<_> = events.iter().map(|ev| crate::heard::report(ev, &folder_str)).collect();
+                let reports: Vec<_> = told_items.iter().map(|(_, item)| item.hooked()).collect();
+                let at = json!({ "conversation": &conv, "position": new_pos }).to_string();
+                if self.polled(id, attempt, &reports, ("agy.read", &at), need_attach.then_some(conv.as_str()))? {
+                    if need_attach { claimed.insert(conv.clone()); }
+                    for (name, item) in &told_items {
+                        let _ = crate::hooks::after_ingested(self, "antigravity", id, name, item);
+                    }
+                }
+            } else if attention == "idle" {
+                let Some(ref sum) = summary else { continue };
+                if sum.killed || !(sum.busy || sum.waiting) || tx_len <= start_pos { continue; }
+                if !is_external && !sum.last_user_input.is_some_and(|lui| now >= lui.saturating_add(3)) { continue; }
+                let ev = if sum.waiting { crate::agy::Event::Waiting(String::new()) } else { crate::agy::Event::Prompt(String::new()) };
+                let (name, item) = crate::heard::report(&ev, &folder_str);
+                let reports = [item.hooked()];
+                let at = json!({ "conversation": &conv, "position": tx_len }).to_string();
+                if self.polled(id, attempt, &reports, ("agy.read", &at), need_attach.then_some(conv.as_str()))? {
+                    if need_attach { claimed.insert(conv.clone()); }
+                    let _ = crate::hooks::after_ingested(self, "antigravity", id, name, &item);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn snapshot_with_trust(&mut self, trusted: bool) -> Result<Snapshot> {
         self.release_holds_with_trust(trusted)?;
+        let _ = self.reconcile_agy_live_with_trust(trusted);
         // Probe locks read-only first so we never create task-*.lock files for live/queued tasks.
         let tx = self.db.transaction()?;
         let (mut snap, closed) = Self::snapshot_inner(&self.project, &self.state, &tx, true, trusted)?;
@@ -1292,6 +1605,37 @@ impl Board {
         let mut t = load_tasks_bulk(db, Some(id))?.into_iter().next().context("Unknown task")?;
         let ps = parse_pid_start(fact(db, id, "pid.start")?.as_deref(), t.attempt, t.pid);
         let (_, dead) = finalize_task(project, state, &mut t, now, true, probe_fs, ps)?;
+        let agy_stores = if t.provider == "antigravity" && !t.session.is_empty() {
+            let stores = crate::agy_swarm::stores();
+            t.swarm = crate::agy_swarm::load_summary_in(&stores, &t.session);
+            Some(stores)
+        } else {
+            None
+        };
+        if t.group == "review" {
+            let rows = load_graph_rows(db, state, now)?;
+            let stores = agy_stores.unwrap_or_else(|| {
+                if rows.iter().any(|r| r.4 == "antigravity" && !r.5.is_empty()) {
+                    crate::agy_swarm::stores()
+                } else {
+                    Vec::new()
+                }
+            });
+            let self_swarm_active = t.swarm.as_ref().is_some_and(crate::agy_swarm::is_active);
+            let nodes: Vec<GraphNode<'_>> = rows.iter().map(|r| GraphNode {
+                id: r.0, parent: r.1, state: &r.2, attention: &r.3,
+                provider: &r.4, session: &r.5, agents_open: r.6,
+                reattaching: r.7, base_group: r.8,
+            }).collect();
+            let promoted = compute_running_via(&nodes, |n| {
+                (n.id == t.id && self_swarm_active)
+                    || crate::discover::agy_has_active_work_in(&stores, n.session)
+            });
+            if let Some(Some(reason)) = rows.iter().position(|r| r.0 == t.id).and_then(|i| promoted.get(i).copied()) {
+                t.group = "running";
+                t.running_via = Some(reason);
+            }
+        }
         if !t.needs.is_empty() {
             t.ready = !db.prepare(&format!("SELECT EXISTS(SELECT 1 FROM tasks WHERE state<>'done' AND id IN ({}))", placeholders(t.needs.len())))?.query_row(params_from_iter(t.needs.iter()), |r| r.get::<_, bool>(0))?;
         }
@@ -1553,14 +1897,16 @@ impl Board {
         ensure!(matches!(status, "running" | "needs-input" | "review"), "Invalid status {status}");
         let (attention, default_line) = match status {
             "needs-input" => ("asked", match provider {
-                "antigravity" => "Waiting for you in Antigravity's panel",
+                "antigravity" if place == "panel" => "Waiting for you in Antigravity's panel",
+                "antigravity" => "Waiting for you in Antigravity",
                 "codex" => "Waiting for you in Codex",
                 "grok" => "Waiting for you in Grok",
                 _ => "Waiting for you in Claude",
             }),
             "review" => ("idle", ""),
             _ => ("working", match provider {
-                "antigravity" => "Working in Antigravity's panel",
+                "antigravity" if place == "panel" => "Working in Antigravity's panel",
+                "antigravity" => "Working in Antigravity",
                 "codex" => "Working in Codex",
                 "grok" => "Working in Grok",
                 _ => "Working in Claude",
@@ -1574,8 +1920,76 @@ impl Board {
         let transcript = req.transcript.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
         let cwd = req.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
         let is_panel_owned = place == "panel" && matches!(provider, "antigravity" | "codex" | "grok");
+        if provider == "antigravity" {
+            let agy_stores = crate::agy_swarm::stores();
+            let parent_id = crate::agy_swarm::coordinator_of(&agy_stores, session)
+                .map(|link| link.coordinator_id)
+                .or_else(|| crate::discover::agy_parent_of(&agy_stores, session));
+            if let Some(coordinator_session) = parent_id {
+                let coordinator_task = self.tx(|tx| {
+                    query_opt(
+                        tx,
+                        "SELECT id FROM tasks WHERE session=?1 ORDER BY updated DESC, id DESC LIMIT 1",
+                        [&coordinator_session],
+                        |r| r.get(0),
+                    )
+                })?;
+                return Ok(AdoptResult::FoldedWorker {
+                    coordinator_session,
+                    coordinator_task,
+                });
+            }
+        }
         let pid_start = req.pid.and_then(crate::program::process_start);
         let state_dir = self.state.clone();
+        // Match active lock-owned unattached tasks outside the SQLite write transaction so FS/proc
+        // lookups never hold the write lock.
+        let matched_live_id: Option<u32> = {
+            type LiveRow = (u32, u32, String, Option<u32>, Option<i64>, i64, Option<String>, Option<String>);
+            let live_rows: Vec<LiveRow> = query_vec(
+                &self.db,
+                "SELECT id, attempt, provider, pid, began, created, \
+                        (SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='pid.start'), \
+                        (SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='agy.read') \
+                 FROM tasks WHERE state IN ('starting','running') AND session=''",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+            )?;
+            let cli_store = (provider == "antigravity").then(crate::agy::store).flatten().filter(|p| p.is_dir());
+            let mut log_cache = HashMap::new();
+            let mut found = None;
+            for (id, attempt, row_provider, row_pid, began, created, ps_raw, agy_read_raw) in live_rows {
+                if is_unowned_readonly(&state_dir, id)? { continue; }
+                let row_ps = parse_pid_start(ps_raw.as_deref(), attempt, row_pid);
+                if let (Some(rp), Some(lp)) = (req.pid, row_pid) {
+                    if rp == lp
+                        && pid_start.zip(row_ps).is_none_or(|(a, b)| a == b)
+                        && pid_alive_verified(Some(lp), row_ps)
+                    {
+                        found = Some(id);
+                        break;
+                    }
+                }
+                if provider == "antigravity" && row_provider == "antigravity" {
+                    let read_match = agy_read_raw.as_deref()
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                        .and_then(|v| v.get("conversation").and_then(Value::as_str).map(|c| c == session))
+                        .unwrap_or(false);
+                    if read_match {
+                        found = Some(id);
+                        break;
+                    }
+                    if let (Some(lp), Some(store)) = (row_pid.filter(|_| pid_alive_verified(row_pid, row_ps)), cli_store.as_deref()) {
+                        let from = began.unwrap_or(created).saturating_sub(60);
+                        if crate::agy::conversation_for_pid(store, lp, from, &mut log_cache).as_deref() == Some(session) {
+                            found = Some(id);
+                            break;
+                        }
+                    }
+                }
+            }
+            found
+        };
         self.tx(|tx| {
             let existing: Option<(u32, String, String, String, u32, String)> = query_opt(
                 tx,
@@ -1631,6 +2045,16 @@ impl Board {
                     return Ok(AdoptResult::Reactivated { id });
                 }
                 return Ok(AdoptResult::Unchanged { id });
+            }
+            if let Some(live_id) = matched_live_id {
+                let still_live = exists(
+                    tx,
+                    "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND state IN ('starting','running') AND session='')",
+                    [live_id],
+                )?;
+                if still_live && try_owner(&state_dir, live_id)?.is_none() {
+                    return Ok(AdoptResult::AlreadyLive { id: live_id });
+                }
             }
             let dismissed = query_opt(tx, "SELECT value FROM prefs WHERE key='dismissed'", [], |r| r.get::<_, String>(0))?
                 .map(|raw| crate::discover::Tombstones::from_json_str(&raw))
@@ -1754,17 +2178,28 @@ impl Board {
         Ok((pts, older))
     }
     pub fn children(&self, parent: u32) -> Result<Vec<Child>> {
-        let raw = query_vec(&self.db,
-            "SELECT id,parent,title,state,attention,line,EXISTS(SELECT 1 FROM tickets k WHERE k.task=tasks.id AND k.attempt=tasks.attempt AND k.claimed IS NULL),provider,place,pid FROM tasks WHERE parent=?1 ORDER BY id",
-            [parent], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, Option<u32>>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?, r.get::<_, bool>(6)?, r.get::<_, String>(7)?, r.get::<_, String>(8)?, r.get::<_, Option<u32>>(9)?)))?;
-        let mut kids = Vec::with_capacity(raw.len());
-        for (id, parent, title, mut state, mut attention, line, ticket, provider, place, pid) in raw {
-            if matches!(state.as_str(), "starting" | "running") && !ticket && try_owner(&self.state, id)?.is_some() {
-                if over(&provider, &place, pid) { state = "review".into(); attention.clear(); } else { state = "interrupted".into(); }
-            }
-            let grp = group(&state, &attention);
-            kids.push(Child { id, parent, title, state, group: grp, line });
-        }
+        let now = crate::util::time::now_i64();
+        let rows = load_graph_rows(&self.db, &self.state, now)?;
+        let nodes: Vec<GraphNode<'_>> = rows.iter().map(|r| GraphNode {
+            id: r.0, parent: r.1, state: &r.2, attention: &r.3,
+            provider: &r.4, session: &r.5, agents_open: r.6,
+            reattaching: r.7, base_group: r.8,
+        }).collect();
+        let agy_stores = if rows.iter().any(|r| r.4 == "antigravity" && !r.5.is_empty()) {
+            crate::agy_swarm::stores()
+        } else {
+            Vec::new()
+        };
+        let promoted = compute_running_via(&nodes, |n| crate::discover::agy_has_active_work_in(&agy_stores, n.session));
+        let eff_group: HashMap<u32, (String, &'static str)> = rows.iter().zip(promoted).map(|(r, via)| {
+            (r.0, (r.2.clone(), if via.is_some() { "running" } else { r.8 }))
+        }).collect();
+        let raw = query_vec(&self.db, "SELECT id,parent,title,state,line FROM tasks WHERE parent=?1 ORDER BY id", [parent],
+            |r| Ok((r.get::<_, u32>(0)?, r.get::<_, Option<u32>>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?)))?;
+        let kids = raw.into_iter().map(|(id, parent, title, fallback_state, line)| {
+            let (state, grp) = eff_group.get(&id).cloned().unwrap_or((fallback_state, "queued"));
+            Child { id, parent, title, state, group: grp, line }
+        }).collect();
         Ok(kids)
     }
     pub fn billing_at_start(&self, id: u32, line: &str) -> Result<()> {
@@ -2117,5 +2552,137 @@ mod tests {
         assert_eq!(got[&t3].len(), 1);
         assert!(db.events_for_tasks(&[], 5).unwrap().is_empty());
         assert!(db.events_for_tasks(&[t1], 0).unwrap().is_empty());
+    }
+
+    fn mk_node<'a>(id: u32, parent: Option<u32>, state: &'a str, attention: &'a str, agents_open: i64, reattaching: bool) -> GraphNode<'a> {
+        GraphNode {
+            id, parent, state, attention, provider: "claude", session: "s",
+            agents_open, reattaching, base_group: group(state, attention),
+        }
+    }
+
+    #[test]
+    fn running_via_promotes_review_families_without_promoting_other_lanes() {
+        // Parent review/idle + running subcard; review sibling; deep grandparent/grandchild.
+        let nodes = vec![
+            mk_node(1, None, "review", "", 0, false),
+            mk_node(2, Some(1), "running", "idle", 0, false),
+            mk_node(3, Some(2), "running", "working", 0, false),
+            mk_node(4, Some(1), "review", "", 0, false),
+            mk_node(5, Some(1), "queued", "", 0, false),
+            mk_node(6, Some(1), "done", "", 0, false),
+            mk_node(7, Some(1), "running", "asked", 0, false),
+            mk_node(8, Some(1), "failed", "", 0, false),
+        ];
+        assert_eq!(
+            compute_running_via(&nodes, |_| false),
+            vec![Some("subcards"), Some("subcards"), None, Some("parent"), None, None, None, None]
+        );
+
+        // Active parent promotes review child and grandchild; done parent does NOT bridge siblings.
+        let nodes = vec![
+            mk_node(10, None, "running", "working", 0, false),
+            mk_node(11, Some(10), "review", "", 0, false),
+            mk_node(12, Some(11), "review", "", 0, false),
+            mk_node(20, None, "done", "", 0, false),
+            mk_node(21, Some(20), "running", "working", 0, false),
+            mk_node(22, Some(20), "review", "", 0, false),
+            mk_node(30, None, "review", "", 0, false),
+            mk_node(31, Some(30), "done", "", 0, false),
+            mk_node(32, Some(31), "running", "working", 0, false),
+        ];
+        assert_eq!(
+            compute_running_via(&nodes, |_| false),
+            vec![None, Some("parent"), Some("parent"), None, None, None, Some("subcards"), None, None]
+        );
+
+        // Priority: agents > subcards > parent; needs-input subcard is own_active; reattaching interrupted counts.
+        let nodes = vec![
+            mk_node(40, None, "review", "", 1, false),
+            mk_node(41, Some(40), "running", "asked", 0, false),
+            mk_node(42, None, "review", "", 0, false),
+            mk_node(43, Some(42), "interrupted", "", 0, true),
+            mk_node(44, None, "review", "", 0, false),
+            mk_node(45, Some(44), "interrupted", "", 0, false),
+        ];
+        assert_eq!(
+            compute_running_via(&nodes, |_| false),
+            vec![Some("agents"), None, Some("subcards"), None, None, None]
+        );
+
+        // Cycle safety: self/mutual parent loop terminates cleanly.
+        let nodes = vec![
+            mk_node(50, Some(51), "review", "", 0, false),
+            mk_node(51, Some(50), "running", "working", 0, false),
+        ];
+        assert_eq!(compute_running_via(&nodes, |_| false), vec![Some("subcards"), None]);
+    }
+
+    #[test]
+    fn snapshot_task_and_children_agree_and_preserve_said() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        Board::init(&root, 4).unwrap();
+        let mut db = Board::open(&root).unwrap();
+        let parent = db.add(Some("Parent"), true, false, &Fields::default()).unwrap();
+        let child = db.add(Some("Child"), true, false, &Fields { parent: Some(parent), ..Fields::default() }).unwrap();
+        let sibling = db.add(Some("Sibling"), true, false, &Fields { parent: Some(parent), ..Fields::default() }).unwrap();
+        let my_pid = std::process::id();
+        let my_start = crate::program::process_start(my_pid).unwrap();
+        db.db.execute("UPDATE tasks SET state='review',attempt=1,session='p' WHERE id=?1", [parent]).unwrap();
+        db.db.execute("INSERT INTO turns(task,attempt,prompt,reply,replied) VALUES (?1,1,'hi','Parent summary',unixepoch())", [parent]).unwrap();
+        db.db.execute("UPDATE tasks SET state='running',attempt=1,pid=?2,attention='working',session='c' WHERE id=?1", params![child, my_pid]).unwrap();
+        db.set_fact(child, "external.session", "1").unwrap();
+        db.set_fact(child, "pid.start", &json!({ "pid": my_pid, "attempt": 1, "start": my_start }).to_string()).unwrap();
+        db.db.execute("UPDATE tasks SET state='review',attempt=1,session='s' WHERE id=?1", [sibling]).unwrap();
+        db.db.execute("INSERT INTO turns(task,attempt,prompt,reply,replied) VALUES (?1,1,'hi','Sibling summary',unixepoch())", [sibling]).unwrap();
+
+        let snap = db.snapshot_readonly().unwrap();
+        let tp = snap.tasks.iter().find(|t| t.id == parent).unwrap();
+        let ts = snap.tasks.iter().find(|t| t.id == sibling).unwrap();
+        assert_eq!((tp.group, tp.running_via, tp.said.as_deref()), ("running", Some("subcards"), Some("Parent summary")));
+        assert_eq!((ts.group, ts.running_via, ts.said.as_deref()), ("running", Some("parent"), Some("Sibling summary")));
+
+        let shown_p = db.task_readonly(parent).unwrap();
+        let shown_s = db.task_readonly(sibling).unwrap();
+        assert_eq!((shown_p.group, shown_p.running_via, shown_p.said.as_deref()), ("running", Some("subcards"), Some("Parent summary")));
+        assert_eq!((shown_s.group, shown_s.running_via, shown_s.said.as_deref()), ("running", Some("parent"), Some("Sibling summary")));
+
+        let kids = db.children(parent).unwrap();
+        let ks = kids.iter().find(|k| k.id == sibling).unwrap();
+        assert_eq!(ks.group, "running");
+    }
+
+    #[test]
+    fn active_owned_pids_and_in_flight_agy_exclude_external_sessions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        Board::init(&root, 4).unwrap();
+        let mut db = Board::open(&root).unwrap();
+        let my_pid = std::process::id();
+        let my_start = crate::program::process_start(my_pid).unwrap();
+        let fields = Fields { provider: Some("antigravity".into()), place: Some("terminal".into()), ..Fields::default() };
+
+        // Owned unattached Antigravity task with agy.read.
+        let owned = db.add(Some("Owned"), true, false, &fields).unwrap();
+        let claim = db.claim(Some(owned)).unwrap();
+        db.running(&claim, my_pid, true).unwrap();
+        db.set_fact(owned, "pid.start", &json!({ "pid": my_pid, "attempt": claim.attempt, "start": my_start }).to_string()).unwrap();
+        db.set_fact(owned, "agy.read", &json!({ "conversation": "conv-in-flight", "position": 0 }).to_string()).unwrap();
+
+        // External (unowned) task must NOT appear in active_owned_pids or active_in_flight_agy_sessions.
+        let ext = db.add(Some("External"), true, false, &fields).unwrap();
+        db.db.execute("UPDATE tasks SET state='running', attempt=1, pid=?2, session='' WHERE id=?1", params![ext, my_pid]).unwrap();
+        db.set_fact(ext, "external.session", "1").unwrap();
+        db.set_fact(ext, "agy.read", &json!({ "conversation": "conv-external", "position": 0 }).to_string()).unwrap();
+
+        let owned_pids = db.active_owned_pids().unwrap();
+        let in_flight = db.active_in_flight_agy_sessions().unwrap();
+        assert!(owned_pids.contains(&my_pid));
+        assert!(in_flight.contains("conv-in-flight"));
+        assert!(!in_flight.contains("conv-external"));
+        drop(claim);
+        assert!(db.active_owned_pids().unwrap().is_empty());
+        assert!(db.active_in_flight_agy_sessions().unwrap().is_empty());
     }
 }

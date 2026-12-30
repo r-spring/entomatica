@@ -23,7 +23,7 @@ const SETTINGS_HERE = require('../package.json').contributes.configuration.prope
 const agy = require('../antigravity.js');
 const grokPanel = require('../grok-panel.js');
 const {
-  atLeast, compareVersions, isFile, isLinuxZombie, isObj, isPosInt, isUncPath, parseJson, parseVersion,
+  atLeast, cliEnv, compareVersions, isFile, isLinuxZombie, isObj, isPosInt, isUncPath, parseJson, parseVersion,
   readJson, readJsonc, reason, samePath, stripErr, writeAtomicAsync,
 } = require('../host-util.js');
 
@@ -419,7 +419,7 @@ function exec(file, args, timeout = 15000) {
       r({ ok: !err, code: !err ? 0 : Number.isInteger(err.code) ? err.code : 1, stdout: String(out || ''), error: said || (err ? err.message : '') });
     };
     // Windows refuses a half-written program, or one its installer holds, by throwing here and not in the answer.
-    try { cp.execFile(file, args, { windowsHide: true, timeout, maxBuffer: 16 * 1024 * 1024 }, answer); } catch (err) { answer(err); }
+    try { cp.execFile(file, args, { env: cliEnv(), windowsHide: true, timeout, maxBuffer: 16 * 1024 * 1024 }, answer); } catch (err) { answer(err); }
   });
 }
 
@@ -442,7 +442,7 @@ function streamCommand(file, args, cwd, onLine) {
       resolve(res);
     };
     let child;
-    try { child = cp.spawn(file, args, { cwd, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }); }
+    try { child = cp.spawn(file, args, { cwd, env: cliEnv(), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }); }
     catch (e) { return done({ ok: false, code: 1, stdout: '', stderr: reason(e), error: reason(e) }); }
     for (const s of ['stdout', 'stderr']) if (child[s]) child[s].on('data', (c) => pump(s, c));
     child.on('error', (e) => done({ ok: false, code: 1, stdout: tails.stdout, stderr: tails.stderr, error: reason(e) }));
@@ -786,7 +786,7 @@ function syncCoveredBy(active, req) {
 const sinkVisible = (s) => !s || typeof s.visible !== 'function' || s.visible() !== false;
 const ALL_SINK_TYPES = new Set([
   'state', 'board', 'events', 'prStatus', 'prList', 'prefs', 'look', 'accounts', 'limits', 'usage',
-  'prompts', 'horizon', 'chat', 'models', 'screen', 'detail', 'agents', 'processes', 'finishing',
+  'prompts', 'horizon', 'chat', 'models', 'screen', 'detail', 'agents', 'swarm', 'processes', 'finishing',
   'pendingFinishes', 'finishLog', 'conflicts', 'addonSlots',
 ]);
 const DEFER_WHEN_HIDDEN = new Set([...ALL_SINK_TYPES, 'changes', 'agent_log']);
@@ -907,14 +907,218 @@ function matchesWorkspaceFolder(folder, root, platform = process.platform) {
   return true;
 }
 
-function selectActiveAgyConversations(all, root, platform = process.platform, openTabs = new Set()) {
+const SAFE_AGY_CONV_ID = /^[A-Za-z0-9._-]+$/;
+const AGY_SCAN_MAX_DEPTH = 6, AGY_SCAN_MAX_CONVS = 500, AGY_CACHE_MAX_FILES = 1024, AGY_CACHE_MAX_DIRS = 512, AGY_MAX_JSON_BYTES = 4 * 1024 * 1024;
+const isSafeAgyConvId = (id) => typeof id === 'string' && id !== '.' && id !== '..' && SAFE_AGY_CONV_ID.test(id);
+
+function agyStoreDirs(env = process.env) {
+  const override = env && typeof env.ENTOMATICA_AGY_HOME === 'string' ? env.ENTOMATICA_AGY_HOME.trim() : '';
+  if (override) {
+    const resolved = expandHome(override, env);
+    return [path.isAbsolute(resolved) ? resolved : path.resolve(resolved)];
+  }
+  const base = userHome(env);
+  return [path.join(base, '.gemini', 'antigravity'), path.join(base, '.gemini', 'antigravity-cli')];
+}
+
+function createAgyDiskScanner({ fs: fsMod = fs } = {}) {
+  const jsonCache = new Map(), dirCache = new Map();
+  const trim = (map, max) => { while (map.size > max) map.delete(map.keys().next().value); };
+  const readJsonCached = (filePath) => {
+    let st;
+    try { st = fsMod.statSync(filePath); } catch { jsonCache.delete(filePath); return undefined; }
+    if (!st.isFile() || st.size > AGY_MAX_JSON_BYTES) return undefined;
+    const hit = jsonCache.get(filePath);
+    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size && hit.ctimeMs === st.ctimeMs) {
+      jsonCache.delete(filePath); jsonCache.set(filePath, hit);
+      return hit.data;
+    }
+    let data;
+    try { data = parseJson(fsMod.readFileSync(filePath, 'utf8'), undefined); } catch { return undefined; }
+    jsonCache.delete(filePath);
+    jsonCache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, ctimeMs: st.ctimeMs, data });
+    trim(jsonCache, AGY_CACHE_MAX_FILES);
+    return data;
+  };
+  const readDirCached = (dirPath, { dirsOnly = false } = {}) => {
+    let st;
+    try { st = fsMod.statSync(dirPath); } catch { dirCache.delete(dirPath); return []; }
+    if (!st.isDirectory()) return [];
+    const hit = dirCache.get(dirPath);
+    if (hit && hit.mtimeMs === st.mtimeMs && hit.ctimeMs === st.ctimeMs && hit.dirsOnly === dirsOnly) {
+      dirCache.delete(dirPath); dirCache.set(dirPath, hit);
+      return hit.entries;
+    }
+    let entries = [];
+    try {
+      entries = dirsOnly
+        ? fsMod.readdirSync(dirPath, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name).sort()
+        : fsMod.readdirSync(dirPath).filter((n) => n.endsWith('.json')).sort();
+    } catch { return []; }
+    dirCache.delete(dirPath);
+    dirCache.set(dirPath, { mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, dirsOnly, entries });
+    trim(dirCache, AGY_CACHE_MAX_DIRS);
+    return entries;
+  };
+  return {
+    clear() { jsonCache.clear(); dirCache.clear(); },
+    scan(seedIds, opts = {}) {
+      const stores = Array.isArray(opts.stores) ? opts.stores : agyStoreDirs(opts.env || process.env);
+      const extraLinks = new Map(), subagentLinks = new Map(), diskActive = new Set(), killedIds = new Set();
+      const queue = [], queued = new Set(), seen = new Set();
+      const enqueue = (id, depth) => {
+        if (!isSafeAgyConvId(id) || seen.has(id) || queued.has(id) || queued.size + seen.size >= AGY_SCAN_MAX_CONVS) return;
+        queued.add(id); queue.push({ id, depth });
+      };
+      if (seedIds !== undefined && seedIds !== null) {
+        for (const id of seedIds) enqueue(id, 0);
+      } else {
+        for (const store of stores) {
+          for (const id of readDirCached(path.join(store, 'brain'), { dirsOnly: true })) enqueue(id, 0);
+        }
+      }
+      for (let i = 0; i < queue.length && seen.size < AGY_SCAN_MAX_CONVS; i += 1) {
+        const { id: conv, depth } = queue[i];
+        seen.add(conv);
+        for (const store of stores) {
+          const sysDir = path.join(store, 'brain', conv, '.system_generated');
+          const subDir = path.join(sysDir, 'subagents');
+          for (const name of readDirCached(subDir)) {
+            const j = readJsonCached(path.join(subDir, name));
+            if (!isObj(j)) continue;
+            const cid = (typeof j.conversationId === 'string' && j.conversationId.trim()) || name.slice(0, -5);
+            if (!isSafeAgyConvId(cid) || cid === conv) continue;
+            const state = typeof j.state === 'string' ? j.state.trim().toUpperCase() : '';
+            if (!subagentLinks.has(cid)) subagentLinks.set(cid, conv);
+            if (state === 'SUBAGENT_STATE_KILLED') { killedIds.add(cid); continue; }
+            if (depth < AGY_SCAN_MAX_DEPTH) enqueue(cid, depth + 1);
+          }
+          const swarm = readJsonCached(path.join(sysDir, 'swarm', 'members.json'));
+          if (!isObj(swarm) || !isObj(swarm.members)) continue;
+          for (const m of Object.values(swarm.members)) {
+            if (!isObj(m)) continue;
+            if (typeof m.role === 'string' && m.role.trim().toLowerCase() === 'coordinator') continue;
+            const cid = typeof m.conversation_id === 'string' ? m.conversation_id.trim() : '';
+            if (!isSafeAgyConvId(cid) || cid === conv) continue;
+            const phase = typeof m.phase === 'string' ? m.phase.trim().toUpperCase() : '';
+            const desired = typeof m.desired_state === 'string' ? m.desired_state.trim().toUpperCase() : '';
+            const wake = typeof m.wake_mode === 'string' ? m.wake_mode.trim().toLowerCase() : '';
+            if (!extraLinks.has(cid)) extraLinks.set(cid, conv);
+            if (m.killed === true || phase === 'KILLED' || desired === 'KILLED' || phase === 'STOPPED') {
+              killedIds.add(cid);
+              continue;
+            }
+            if (phase === 'RUNNING' && wake !== 'mentions' && wake !== 'anything') diskActive.add(cid);
+            if (depth < AGY_SCAN_MAX_DEPTH) enqueue(cid, depth + 1);
+          }
+        }
+      }
+      const mergedLinks = new Map(subagentLinks);
+      for (const [child, parent] of extraLinks.entries()) {
+        if (!mergedLinks.has(child)) mergedLinks.set(child, parent);
+      }
+      for (const kid of killedIds) diskActive.delete(kid);
+      return { extraLinks: mergedLinks, diskActive, killedIds };
+    },
+  };
+}
+
+function hasDiskActiveInSubtree(convId, diskActive, extraLinks, convs, killedIds) {
+  if (!convId || !(diskActive instanceof Set) || !diskActive.size) return false;
+  const terminated = (id) => {
+    if (killedIds instanceof Set && killedIds.has(id)) return true;
+    const c = convs instanceof Map ? convs.get(id) : undefined;
+    return Boolean(c && (c.killed || c.cancelled || c.failed));
+  };
+  if (terminated(convId)) return false;
+  if (diskActive.has(convId)) return true;
+  const children = new Map();
+  const add = (child, parent) => {
+    if (!child || !parent || child === parent) return;
+    let list = children.get(parent);
+    if (!list) children.set(parent, (list = []));
+    if (!list.includes(child)) list.push(child);
+  };
+  if (convs instanceof Map) {
+    for (const [id, c] of convs.entries()) {
+      if (!c || terminated(id)) continue;
+      if (c.parent) add(id, c.parent);
+      if (c.root) add(id, c.root);
+    }
+  }
+  if (extraLinks instanceof Map) {
+    for (const [child, parent] of extraLinks.entries()) {
+      if (terminated(child)) continue;
+      add(child, parent);
+    }
+  }
+  const seen = new Set([convId]), stack = [convId];
+  while (stack.length) {
+    const cur = stack.pop();
+    for (const kid of children.get(cur) || []) {
+      if (seen.has(kid)) continue;
+      seen.add(kid);
+      if (terminated(kid)) continue;
+      if (diskActive.has(kid)) return true;
+      stack.push(kid);
+    }
+  }
+  return false;
+}
+
+function collectSwarmWorkerIds(swarms, agents, tasks = [], foldedWorkers = null) {
+  const out = new Set();
+  const coordSessions = new Set();
+  const addId = (id) => {
+    if (typeof id === 'string' && id && !coordSessions.has(id)) out.add(id);
+  };
+  for (const t of Array.isArray(tasks) ? tasks : []) {
+    if (t && typeof t.session === 'string' && t.session) coordSessions.add(t.session);
+  }
+  if (swarms instanceof Map) {
+    for (const [taskId, swarm] of swarms.entries()) {
+      if (!isObj(swarm) || !Array.isArray(swarm.members)) continue;
+      for (const m of swarm.members) {
+        if (!isObj(m) || m.role === 'coordinator') continue;
+        const cid = typeof m.conversation_id === 'string' ? m.conversation_id : '';
+        if (!cid) continue;
+        const coord = Array.isArray(tasks) ? tasks.find((t) => t && t.id === taskId) : null;
+        if (coord && coord.session === cid) continue;
+        addId(cid);
+      }
+    }
+  }
+  if (agents instanceof Map) {
+    for (const agentMap of agents.values()) {
+      if (!(agentMap instanceof Map)) continue;
+      for (const a of agentMap.values()) {
+        if (!isObj(a) || typeof a.id !== 'string' || !a.id) continue;
+        if (a.swarm_role === 'coordinator') continue;
+        if (a.swarm_role || a.swarm_phase) addId(a.id);
+      }
+    }
+  }
+  if (foldedWorkers && typeof foldedWorkers[Symbol.iterator] === 'function') {
+    for (const id of foldedWorkers) addId(id);
+  }
+  return out;
+}
+
+function selectActiveAgyConversations(all, root, platform = process.platform, openTabs = new Set(), opts = {}) {
   if (!(all instanceof Map) || !root) return [];
+  const isDirectSet = opts instanceof Set || (opts && typeof opts.has === 'function' && !(opts instanceof Map));
+  const extraLinks = !isDirectSet && opts && opts.extraLinks instanceof Map ? opts.extraLinks : null;
+  const diskActive = !isDirectSet && opts && opts.diskActive instanceof Set ? opts.diskActive : null;
+  const killedIds = !isDirectSet && opts && opts.killedIds instanceof Set ? opts.killedIds : null;
+  const knownWorkers = isDirectSet ? opts : (opts && opts.knownWorkers && typeof opts.knownWorkers.has === 'function' ? opts.knownWorkers : null);
   const hasOpen = (id) => (openTabs instanceof Map || openTabs instanceof Set ? openTabs.has(id) : false);
+  const isWorker = (id) => Boolean(knownWorkers && typeof knownWorkers.has === 'function' && knownWorkers.has(id));
   const inRepo = (c) => Boolean(c && Array.isArray(c.folders) && c.folders.some((f) => matchesWorkspaceFolder(f, root, platform)));
+  const parentOf = (id, c) => (c && c.parent) || (extraLinks ? extraLinks.get(id) : undefined);
   const hasWorkspaceAncestor = (id, c) => {
     const seen = new Set([id]);
     if (c.root && !seen.has(c.root) && inRepo(all.get(c.root))) return true;
-    for (let cur = c.parent; cur && !seen.has(cur); cur = all.get(cur)?.parent) {
+    for (let cur = parentOf(id, c); cur && !seen.has(cur); cur = parentOf(cur, all.get(cur))) {
       seen.add(cur);
       if (inRepo(all.get(cur))) return true;
     }
@@ -923,11 +1127,17 @@ function selectActiveAgyConversations(all, root, platform = process.platform, op
   const out = [];
   for (const [id, conv] of all.entries()) {
     if (!conv || conv.killed) continue;
+    // Never adopt known swarm workers or workspace child conversations, even when open in a tab.
+    if (conv.nonTopLevel) continue;
+    if (isWorker(id)) continue;
+    if ((parentOf(id, conv) || conv.root) && hasWorkspaceAncestor(id, conv)) continue;
     const open = hasOpen(id);
-    const active = Boolean(conv.running || conv.waiting);
+    if (conv.isCli && !open) continue;
+    const isDiskKilled = Boolean(killedIds && killedIds.has(id));
+    if (isDiskKilled && !open) continue;
+    const active = Boolean(!isDiskKilled && (conv.running || conv.waiting || hasDiskActiveInSubtree(id, diskActive, extraLinks, all, killedIds)));
     if (!active && !open) continue;
     if (!open && !inRepo(conv)) continue;
-    if (!open && (conv.parent || conv.root) && hasWorkspaceAncestor(id, conv)) continue;
     out.push({ id, conv, active, open });
   }
   return out;
@@ -955,5 +1165,5 @@ module.exports = {
   safeAttachName, decodeAttachment, attachmentsFolderAsync, writeAttachmentAsync, taskList,
   checkList, noticeOf, promptOf, refineResultOf, refineAnswersOf, modelsOf, signInOf,
   transcriptOf, viewTypeOf, isClaudeTab, labelFits, versionInAsync, newerInstalledAsync,
-  syncCoveredBy, sinkVisible, horizonResumeCmd, atLeast, matchesWorkspaceFolder, selectActiveAgyConversations, createRuntime,
+  syncCoveredBy, sinkVisible, horizonResumeCmd, atLeast, agyStoreDirs, createAgyDiskScanner, hasDiskActiveInSubtree, matchesWorkspaceFolder, collectSwarmWorkerIds, selectActiveAgyConversations, createRuntime,
 };

@@ -130,3 +130,108 @@ pageTest('a card’s terminal takes a new size after the output drawn for the ol
   });
   assert.deepEqual(seen, ['old at 120', 'new at 100']);
 });
+
+pageTest('swarm summary card stays collapsed by default, unfolds inline, and keeps regular subagents auto-expanded', 'command=0.34.3&view=editor&layout=control&swarm=1', async (page) => {
+  const swStrip = page.locator('.ag-strip.sw-strip[data-agents="17"]').first();
+  await swStrip.waitFor();
+  const swHead = swStrip.locator('> .ag-head');
+  assert.equal(await swHead.textContent(), 'Swarm · 2 working · 1 waiting');
+  assert.equal(await swHead.getAttribute('aria-expanded'), 'false', 'swarm summary must default collapsed');
+  assert.equal(await swStrip.locator('.sw-row').count(), 0);
+  // Zero extra chips added past card.chipsMost.
+  assert.ok(await page.evaluate(() => {
+    const card = document.querySelector('.cd-card[data-id="17"], .cd-pod[data-id="17"]');
+    const meta = card?.querySelector('.cd-meta'), head = card?.querySelector('.cd-head');
+    return !!(meta && head && meta.getBoundingClientRect().top < head.getBoundingClientRect().top);
+  }), 'metadata stays above title');
+
+  // Non-swarm task #1 keeps auto-expanded behavior.
+  const regHead = page.locator('.ag-strip:not(.sw-strip)[data-agents="1"] > .ag-head').first();
+  await regHead.waitFor();
+  assert.equal(await regHead.getAttribute('aria-expanded'), 'true', 'non-swarm subagents stay auto-expanded');
+
+  // Clicking unfolds in-place: preview + 3 active/waiting workers; monitor & killed behind Show all 5.
+  await swHead.click();
+  await swStrip.locator('.sw-row').first().waitFor();
+  assert.equal(await swHead.getAttribute('aria-expanded'), 'true');
+  assert.match(await swStrip.locator('.sw-preview').textContent(), /^#6 redirect-check \[done\]:/);
+  assert.deepEqual(await swStrip.locator('.sw-name').allTextContents(), ['link-scan', 'redirect-check', 'docs-audit']);
+  const showAll = swStrip.locator('.ag-all');
+  assert.equal(await showAll.textContent(), 'Show all 5');
+  await showAll.click();
+  await page.waitForFunction(() => document.querySelectorAll('.ag-strip.sw-strip[data-agents="17"] .sw-row').length === 5, null, { polling: 50 });
+  assert.deepEqual(await swStrip.locator('.sw-name').allTextContents(), ['link-scan', 'redirect-check', 'docs-audit', 'monitor', 'old-probe']);
+  assert.equal(await showAll.textContent(), 'Hide ended & roles');
+});
+
+pageTest('open swarm card renders header, roster drill-in, collapsed XSS-safe board feed, and adapts taskSig', 'command=0.34.3&view=editor&layout=control&swarm=1&open=17', async (page) => {
+  const panel = page.locator('[data-swarm-panel="17"]').first();
+  await panel.waitFor();
+  assert.match(await panel.locator('.sw-head').textContent(), /Active.*Route audit swarm.*4 workers · 2 working · 1 waiting · 1 killed/);
+  assert.match(await panel.locator('.sw-goal').textContent(), /Audit routes, links, and redirects/);
+  assert.equal(await panel.locator('.sw-roster .sw-row').count(), 5);
+  assert.match(await panel.locator('.sw-roster .sw-row').filter({ hasText: 'docs-audit' }).locator('.sw-phase').getAttribute('title'), /mentions/i);
+
+  // Board feed starts collapsed.
+  const board = panel.locator('details.sw-board');
+  assert.equal(await board.evaluate((d) => d.open), false);
+  assert.equal(await board.locator('summary.sw-board-sum').textContent(), 'Board · 6 posts');
+
+  // Inject XSS payload via swarm frame + verify taskSig tracks summary fields.
+  const sigCheck = await page.evaluate(() => {
+    const raw = { id: 17, title: 'Coord', state: 'running', swarm: { state: 'active', workers: 2, working: 1, waiting: 1, done: 0, killed: 0, attention: 0, posts: 1, head_seq: 1 } };
+    const t1 = EntomaticaCore.adaptTask(raw);
+    const t2 = EntomaticaCore.adaptTask({ ...raw, swarm: { ...raw.swarm, working: 2, posts: 2, head_seq: 2 } });
+    return { hasSw1: EntomaticaCore.taskSig(t1).includes('sw:active:2/1/1/0/0/0:1:1'), hasSw2: EntomaticaCore.taskSig(t2).includes('sw:active:2/2/1/0/0/0:2:2'), diff: EntomaticaCore.taskSig(t1) !== EntomaticaCore.taskSig(t2) };
+  });
+  assert.deepEqual(sigCheck, { hasSw1: true, hasSw2: true, diff: true });
+
+  const xss = '<img src=x onerror="window.swPwned=1">';
+  await say(page, {
+    type: 'detail', id: 17,
+    swarm: {
+      title: xss, goal_line: xss, state: 'active',
+      counts: { workers: 1, working: 1, waiting: 0, done: 0, killed: 0, attention: 0, total_members: 2 },
+      threads: [], members: [{ name: 'w1', conversation_id: 'sw-links', role: 'worker', phase: 'working', task: xss, doing: xss }],
+      posts: [{ seq: 7, agent: xss, channel: 'ops', tag: 'brief', text: xss + '\nsecond line', time: '2026-12-29 15:00:00' }],
+      head_seq: 7, posts_total: 7,
+    },
+  });
+  await board.locator('summary.sw-board-sum').click();
+  await page.locator('.sw-post').first().waitFor();
+  assert.equal(await page.locator('.sw-post').first().locator('.sw-author').textContent(), xss);
+  assert.equal(await page.locator('.sw-post').first().locator('.sw-chan').textContent(), 'ops');
+  assert.equal(await page.locator('.sw-post').first().locator('.sw-tag').textContent(), 'brief');
+  await page.locator('.sw-post-det > summary').first().click();
+  assert.match(await page.locator('.sw-post-det .sw-text-full').first().textContent(), /second line/);
+  assert.deepEqual(await page.evaluate(() => [document.querySelectorAll('[data-swarm-panel] img').length, window.swPwned]), [0, undefined]);
+
+  // Clicking a roster worker with a record drills into BoardAgents.card with breadcrumbs.
+  await panel.locator('.sw-roster .sw-row button.ag-open').first().click();
+  await page.locator('.ag-card').first().waitFor();
+  assert.match(await page.locator('.ag-card .ag-crumbs').textContent(), /#17 Try the Antigravity panel/);
+  assert.equal(await page.locator('.ag-card .pill').textContent(), 'Working');
+});
+
+for (const theme of ['dark', 'light', 'hc']) {
+  pageTest(`swarm card fits 280px narrow sidebar with zero overflow (${theme})`, `command=0.34.3&view=sidebar&layout=control&swarm=1&theme=${theme}`, async (page) => {
+    const swStrip = page.locator('.ag-strip.sw-strip[data-agents="17"]').first();
+    await swStrip.waitFor();
+    await swStrip.locator('> .ag-head').click();
+    await swStrip.locator('.sw-row').first().waitFor();
+    const metrics = await page.evaluate(() => {
+      const card = document.querySelector('.ag-strip.sw-strip[data-agents="17"]').closest('.cd-card, .cd-pod');
+      const meta = card.querySelector('.cd-meta'), head = card.querySelector('.cd-head');
+      return { overflowX: card.scrollWidth > card.clientWidth + 1, metaAbove: meta.getBoundingClientRect().bottom <= head.getBoundingClientRect().top + 1 };
+    });
+    assert.deepEqual(metrics, { overflowX: false, metaAbove: true });
+    await page.evaluate(() => openCard('17'));
+    await page.locator('[data-swarm-panel="17"] details.sw-board > summary').click();
+    await page.locator('.sw-post').first().waitFor();
+    const openOverflow = await page.evaluate(() => {
+      const p = document.querySelector('[data-swarm-panel="17"]');
+      return p.scrollWidth > p.clientWidth + 1;
+    });
+    assert.equal(openOverflow, false, `open swarm panel must not overflow horizontally at 280px (${theme})`);
+  }, { width: 280, height: 800 });
+}

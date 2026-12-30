@@ -161,7 +161,13 @@ function sameRefs(a, b) {
   return true;
 }
 const stateHash = (value) => JSON.stringify(value ?? null);
-const taskSig = (t) => (t && t._sig) || "";
+const swarmSig = (sw) => !sw ? "" : `sw:${sw.state}:${sw.workers}/${sw.working}/${sw.waiting}/${sw.done}/${sw.killed}/${sw.attention}:${sw.headSeq}:${sw.posts}${sw.remote ? ":r" : ""}`;
+const taskSig = (t) => {
+  if (!t) return "";
+  const base = t._sig || "";
+  if (t.swarm && !base.includes("|sw:") && !base.startsWith("sw:")) return base ? `${base}|${swarmSig(t.swarm)}` : swarmSig(t.swarm);
+  return base;
+};
 const taskRawSig = (t) => (t && (t._rawSig || t._sig)) || "";
 const FMT_STAMP = new Intl.DateTimeFormat(undefined, { year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit" });
 const FMT_CLOCK = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
@@ -414,6 +420,23 @@ function backgroundOf(b) {
     agentsOpen: nonNegInt(b.agents_open), agentsStarted: started, agentsStopped: Math.min(nonNegInt(b.agents_stopped), started),
     agentsHeard: toMs(b.agents_heard) || null, waits: trimStr(b.waits).slice(0, 300) };
 }
+function swarmOf(s) {
+  if (!s || typeof s !== "object" || Array.isArray(s)) return null;
+  const st = trimStr(s.state);
+  const rawLatest = s.latest && typeof s.latest === "object" && !Array.isArray(s.latest) ? s.latest : null;
+  const latest = rawLatest && trimStr(rawLatest.text) ? {
+    seq: nonNegInt(rawLatest.seq), agent: trimStr(rawLatest.agent), text: rawLatest.text.trim(),
+    tag: trimStr(rawLatest.tag), time: trimStr(rawLatest.time),
+  } : null;
+  return {
+    title: trimStr(s.title), goal: trimStr(s.goal),
+    state: st === "active" || st === "waiting" || st === "needs_user" || st === "done" ? st : "waiting",
+    remote: s.remote === true,
+    workers: nonNegInt(s.workers), working: nonNegInt(s.working), waiting: nonNegInt(s.waiting),
+    done: nonNegInt(s.done), killed: nonNegInt(s.killed), attention: nonNegInt(s.attention),
+    posts: nonNegInt(s.posts), headSeq: nonNegInt(s.head_seq), latest,
+  };
+}
 const heldForWork = (t) => (t.state === "running" || t.state === "starting") && t.attention === "background";
 
 function adaptTask(raw) {
@@ -422,11 +445,13 @@ function adaptTask(raw) {
   const prev = adapted.get(id);
   if (prev && prev._raw === raw) {
     if (prev._evSig === evSig) return prev;
-    const updated = { ...prev, timeline: list, lastEventAt: tail ? tail.t : 0, _evSig: evSig, _sig: `${prev._rawSig}|${evSig}` };
+    const sw = swarmSig(prev.swarm);
+    const updated = { ...prev, timeline: list, lastEventAt: tail ? tail.t : 0, _evSig: evSig, _sig: `${prev._rawSig}|${evSig}${sw ? `|${sw}` : ""}` };
     adapted.set(id, updated);
     return updated;
   }
-  const rSig = rawHash(raw), sig = `${rSig}|${evSig}`;
+  const swarm = swarmOf(raw.swarm), sw = swarmSig(swarm);
+  const rSig = rawHash(raw), sig = `${rSig}|${evSig}${sw ? `|${sw}` : ""}`;
   if (prev && prev._sig === sig) { prev._raw = raw; return prev; }
   const running = raw.state === "running" || raw.state === "starting";
   const status = LANES.includes(raw.group) ? raw.group : LANE_OF_STATE[raw.state] || "queued";
@@ -449,9 +474,10 @@ function adaptTask(raw) {
     schedule: scheduleOf(raw.schedule), usage: taskUsageOf(raw.usage),
     delegation: delegationOf(raw.delegation), openedBy: posInt(raw.opened_by) ? String(raw.opened_by) : "", delegatedUnder: posInt(raw.delegated_under) ? String(raw.delegated_under) : "",
     background: running && raw.attention === "background" ? backgroundOf(raw.background) : null,
-    said, grade: raw.grade === "pass" || raw.grade === "fail" ? raw.grade : "", goalMode: raw.goal_mode === true, swarmMode: raw.swarm_mode === true,
+    said, grade: raw.grade === "pass" || raw.grade === "fail" ? raw.grade : "", goalMode: raw.goal_mode === true, swarmMode: raw.swarm_mode === true, swarm,
+    runningVia: typeof raw.running_via === "string" ? raw.running_via : "",
     agyOrchestrator: raw.agy_orchestrator && typeof raw.agy_orchestrator === "object" && !Array.isArray(raw.agy_orchestrator) ? raw.agy_orchestrator : null,
-    reply: (running ? raw.attention === "idle" : status === "review" || status === "done") ? said || line : "",
+    reply: ((running ? raw.attention === "idle" : status === "review" || status === "done") || (typeof raw.running_via === "string" && !!raw.running_via) || raw.state === "review") ? said || line : "",
     doing: running && raw.attention !== "idle" && line ? { text: line, at: updated } : null,
     timeline: list, lastEventAt: tail ? tail.t : 0, _raw: raw, _rawSig: rSig, _evSig: evSig, _sig: sig,
   };

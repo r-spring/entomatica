@@ -391,6 +391,7 @@ pub(crate) fn project_task_view(task: &crate::board::Task, worktree: &str, branc
         "checks": task.checks,
         "goal_mode": task.goal_mode,
         "swarm_mode": task.swarm_mode,
+        "swarm": task.swarm,
     })
 }
 
@@ -444,6 +445,10 @@ pub(crate) fn project_activity_agent(task_id: u32, agent: &Value) -> Value {
         "ended": field("ended"),
         "cli": field("cli"),
         "depth": field("depth"),
+        "swarm_phase": field("swarm_phase"),
+        "swarm_role": field("swarm_role"),
+        "swarm_task": field("swarm_task"),
+        "wake_mode": field("wake_mode"),
     })
 }
 

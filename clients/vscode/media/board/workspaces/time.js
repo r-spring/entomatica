@@ -153,7 +153,10 @@ const BoardTime = (() => {
   function clear() { logs.clear(); built.clear(); asked.clear(); got.clear(); lastId = 0; rev++; }
 
   // ---- Stretches of time ----------------------------------------------------------------------
-  const modeOf = (t) => (t.status === "done" ? "off" : t.state === "running" ? { asked: "ask", idle: "idle", background: "back" }[t.attention] || "work" : t.state === "queued" || t.state === "starting" ? "queued" : "off");
+  const modeOf = (t) => {
+    const why = typeof runningWhyOf === "function" ? runningWhyOf(t) : null;
+    return t.status === "done" ? "off" : (t.state === "running" || t.state === "starting") ? { asked: "ask", idle: why ? "back" : "idle", background: "back" }[t.attention] || "work" : why ? "back" : t.state === "queued" || t.state === "starting" ? "queued" : "off";
+  };
   function build(t) {
     const log = logs.get(t.id), list = log?.list || [], segs = [], marks = [], helpers = [], tools = [];
     let mode = null, cur = 0, helperAt = 0;
@@ -194,7 +197,8 @@ const BoardTime = (() => {
   }
   // The record of one task, its open stretch up to now included. The parts are shared: do not change them.
   function of(t, now = Date.now()) {
-    const key = `${logs.get(t.id)?.rev || 0}|${t.status}|${t.state}|${t.attention}|${t.updatedAt}`;
+    const whyKind = (typeof runningWhyOf === "function" ? runningWhyOf(t)?.kind : "") || "";
+    const key = `${logs.get(t.id)?.rev || 0}|${t.status}|${t.state}|${t.attention}|${whyKind}|${t.updatedAt}`;
     let r = built.get(t.id);
     if (!r || r.key !== key) { r = build(t); r.key = key; built.set(t.id, r); }
     if (r.tail) {

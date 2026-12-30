@@ -52,6 +52,15 @@ test('extension host keeps non-forcing wake, bounded caches, and avoids sync Ato
   assert.match(ext, /this\.postThrottle\.clear\(/);
 });
 
+test('top-bar emblem is sized without waiting for lazy ws-kit CSS', () => {
+  const extraCss = read('media', 'board', 'extra.css');
+  const shellJs = read('media', 'board', 'shell.js');
+  // .ea-bar carries .vs on the same element (<div class="vs ea-bar">), so the selector
+  // must match .vs.ea-bar rather than nesting .ea-bar as a descendant of .vs.
+  assert.match(extraCss, /\.vs\.ea-bar\s+\.ws-emblem\s*\{\s*width:\s*18px;\s*height:\s*18px;/);
+  assert.match(shellJs, /svgEl\("svg",\s*\{\s*class:\s*"ws-emblem",\s*width:\s*"18",\s*height:\s*"18"/);
+});
+
 test('manifest scripts have no colliding top-level const/let/class declarations', () => {
   const manifest = require('../media/board/manifest.js');
   const seen = new Map();

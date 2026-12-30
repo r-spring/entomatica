@@ -14,7 +14,7 @@ const agy = require('../antigravity.js');
 const grokPanel = require('../grok-panel.js');
 const { keepRelayAsync, keepWrapperAsync, keepGrokRelayAsync, relayIn, wrapperIn } = require('../codex-relay.js');
 const {
-  defaultRelayMaxAgeMs, endChild, inside, isFileAsync, isObj, isUncPath, parseJson, pipeJsonLines,
+  cliEnv, defaultRelayMaxAgeMs, endChild, inside, isFileAsync, isObj, isUncPath, parseJson, pipeJsonLines,
   reason, relayAnnounced, relayBefore, relayBeside, relayConnectPlan, relayDisconnectPlan,
   relaySetting, samePath, setTimer, stripErr, tmpFile, writeJsonAtomicAsync,
 } = require('../host-util.js');
@@ -22,7 +22,7 @@ const {
   BYPASS_KEY, CLAUDE_EXT, CODEX_BEFORE, CODEX_COOLDOWN_MS, CODEX_EDITOR, CODEX_EXT,
   CODEX_KEY, CODEX_SEC, IN_SESSION, LIM, MS, OPEN_PANEL, PANEL_SPECS, RE, RELOAD_STATE_KEY, VER, WINDOWS,
   WRAPPER_KEY, WRAPPER_SEC,
-  bundledCodex, cleanAgyOrchestrator, dropCodexLeftover, exec, expandHome, firstLine, homeDir,
+  bundledCodex, cleanAgyOrchestrator, collectSwarmWorkerIds, createAgyDiskScanner, dropCodexLeftover, exec, expandHome, firstLine, hasDiskActiveInSubtree, homeDir,
   isClaudeTab, isEntomaticalRelay, isExec, isOurRelay, isOurWrapper, labelFits,
   positive, providerName, selectActiveAgyConversations, short, which,
 } = require('./helpers.js');
@@ -249,6 +249,56 @@ function createProvidersMethods(rt) {
     },
 
     antigravity() { return this.agyPanel || (this.agyPanel = agy.create(this.agyHost || agyHost())); },
+    agyDiskSnapshot(seedIds) {
+      try {
+        if (!this.agyDiskScanner) this.agyDiskScanner = createAgyDiskScanner();
+        return this.agyDiskScanner.scan(seedIds);
+      } catch {
+        return { extraLinks: new Map(), diskActive: new Set(), killedIds: new Set() };
+      }
+    },
+    hasActiveAgent(taskId) {
+      const m = this.agents?.get(taskId);
+      if (!(m instanceof Map)) return false;
+      for (const a of m.values()) if (a && !a.group && a.state === 'running') return true;
+      return false;
+    },
+    // Strictly downward work check (own RPC/disk swarm/subagents, live agents, and descendant subcards).
+    // Never reads ancestor state so parent and child can never mutually latch each other in `running`.
+    hasDownwardActiveWork(taskId, convId, convs, diskActive, extraLinks, killedIds) {
+      const isKilled = (id, c) => Boolean(c?.killed || (killedIds instanceof Set && killedIds.has(id)));
+      const c = convId && convs instanceof Map ? convs.get(convId) : undefined;
+      if (c && !isKilled(convId, c) && (c.running || c.waiting)) return true;
+      if (convId && hasDiskActiveInSubtree(convId, diskActive, extraLinks, convs, killedIds)) return true;
+      if (positive(taskId) && this.hasActiveAgent(taskId)) return true;
+      const tasks = Array.isArray(this.board?.tasks) ? this.board.tasks : [];
+      if (!positive(taskId) || !tasks.length) return false;
+      const children = new Map();
+      for (const t of tasks) {
+        if (!t || !positive(t.parent) || !positive(t.id) || t.parent === t.id) continue;
+        let list = children.get(t.parent);
+        if (!list) children.set(t.parent, (list = []));
+        list.push(t);
+      }
+      const seen = new Set([taskId]), stack = [taskId];
+      while (stack.length) {
+        const cur = stack.pop();
+        for (const d of children.get(cur) || []) {
+          if (seen.has(d.id)) continue;
+          seen.add(d.id);
+          if (d.state === 'done') continue;
+          if ((d.state === 'starting' || d.state === 'running') && d.attention !== 'idle') return true;
+          if (this.hasActiveAgent(d.id)) return true;
+          if (d.provider === 'antigravity' && d.session && d.state !== 'queued' && d.state !== 'failed') {
+            const dc = convs instanceof Map ? convs.get(d.session) : undefined;
+            if (dc && !isKilled(d.session, dc) && (dc.running || dc.waiting)) return true;
+            if (hasDiskActiveInSubtree(d.session, diskActive, extraLinks, convs, killedIds)) return true;
+          }
+          stack.push(d.id);
+        }
+      }
+      return false;
+    },
     panelLog(k, title, t) { try { this.channel(k, title).appendLine(`${new Date().toISOString()} ${t}`); } catch { /* ignore */ } },
     agyLog(t) { this.panelLog('agy', 'Entomatica: Antigravity\u2019s panel', t); },
     codexLog(t) { this.panelLog('codex', 'Entomatica: Codex\u2019s panel', t); },
@@ -305,7 +355,7 @@ function createProvidersMethods(rt) {
       let child;
       try {
         child = kind === 'grok' ? grokPanel.spawnGrokOwner(cp, cli, root, id, process.pid, attach)
-          : cp.spawn(cli, ['--project', root, 'panel', String(id), ...(attach ? ['--attach'] : []), ...(kind === 'codex' ? ['--window', String(process.pid)] : [])], { cwd: root, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+          : cp.spawn(cli, ['--project', root, 'panel', String(id), ...(attach ? ['--attach'] : []), ...(kind === 'codex' ? ['--window', String(process.pid)] : [])], { cwd: root, env: cliEnv(), windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
       } catch (e) { return { error: reason(e) }; }
       const owner = { id, kind, child, said: '', waiters: [], conversation: '', thread: '', session: '', told: '', running: false, settle: 0, missing: 0, closing: false, gone: false, quiet: false, title: '', folder: '', model: '', effort: '', orchestrator: undefined, sending: 0 };
       owner.first = this.ownerAnswer(owner, (m) => isObj(m.ready), MS.ready);
@@ -347,7 +397,10 @@ function createProvidersMethods(rt) {
       owner.stopping = true;
       if (!owner.conversation) return this.tellOwner(owner, { end: 'stopped', why: 'Stopped before its conversation began' });
       let why = 'Stopped from the board';
-      try { await this.antigravity().stop(owner.conversation); } catch (e) { why = `Stopped from the board, but Antigravity\u2019s panel did not confirm the cancel: ${reason(e)}`; }
+      try {
+        const { extraLinks } = this.agyDiskSnapshot([owner.conversation]);
+        await this.antigravity().stop(owner.conversation, extraLinks);
+      } catch (e) { why = `Stopped from the board, but Antigravity\u2019s panel did not confirm the cancel: ${reason(e)}`; }
       this.tellOwner(owner, { end: 'stopped', why });
     },
 
@@ -475,18 +528,28 @@ function createProvidersMethods(rt) {
       try {
         const all = await this.antigravity().conversations().catch(() => undefined);
         if (all && !this.gone) {
+          const seed = new Set([...all.keys(), ...this.agyTabs.keys()]);
+          for (const o of this.owners.values()) if (o?.conversation && !o.closing && !o.gone) seed.add(o.conversation);
+          for (const t of Array.isArray(this.board?.tasks) ? this.board.tasks : []) if (t?.provider === 'antigravity' && t.session) seed.add(t.session);
+          const { extraLinks, diskActive, killedIds } = this.agyDiskSnapshot(seed);
+          const view = agy.propagateParentLinks(all, extraLinks, killedIds);
           for (const o of [...this.owners.values()]) {
             if (!o.conversation || o.closing || o.gone) continue;
-            const c = all.get(o.conversation);
-            if (!c) { if (++o.missing >= 2) this.tellOwner(o, { end: 'gone', why: 'Antigravity\u2019s panel no longer lists its conversation' }); continue; }
+            const c = view.get(o.conversation);
+            const downward = this.hasDownwardActiveWork(o.id, o.conversation, view, diskActive, extraLinks, killedIds);
+            if (!c) {
+              if (downward) { o.missing = 0; o.running = true; this.tellState(o, 'running'); continue; }
+              if (++o.missing >= 2) this.tellOwner(o, { end: 'gone', why: 'Antigravity\u2019s panel no longer lists its conversation' });
+              continue;
+            }
             o.missing = 0;
-            if (c.waiting || c.running) { o.running = true; this.tellState(o, c.waiting ? 'waiting' : 'running'); }
+            if (c.waiting || downward) { o.running = true; this.tellState(o, c.waiting ? 'waiting' : 'running'); }
             else if (!o.sending && Date.now() >= o.settle) {
               if (o.running && (c.cancelled || c.failed)) this.tellOwner(o, c.cancelled ? { end: 'stopped', why: 'It was cancelled in Antigravity\u2019s panel' } : { end: 'failed', why: 'Antigravity\u2019s panel says its turn failed' });
               else { o.running = false; this.tellState(o, 'idle'); }
             }
           }
-          for (const [c, tab] of this.agyTabs) { const t = all.get(c)?.title; if (t && tab.title !== t) tab.title = t; }
+          for (const [c, tab] of this.agyTabs) { const t = view.get(c)?.title; if (t && tab.title !== t) tab.title = t; }
         }
       } finally {
         this.followingPanels = false;
@@ -498,7 +561,7 @@ function createProvidersMethods(rt) {
       }
     },
 
-    async attachAntigravityOwner(task, conv, { openTab = false, initialState = '' } = {}) {
+    async attachAntigravityOwner(task, conv, { openTab = false, initialState = '', convs, diskActive, extraLinks, killedIds } = {}) {
       const id = task?.id, root = this.root(), cli = cliPath();
       if (this.gone || !this.trusted || !this.on() || !positive(id) || !conv || !root || !cli) return false;
       if (!this.has('panelAttach') || this.panelAttachUnsupported) return false;
@@ -538,9 +601,14 @@ function createProvidersMethods(rt) {
         if (openTab && !this.agyTabs.has(conv) && this.context.globalState.get('antigravityPanelAgreed') === true && vscode.extensions.getExtension(agy.EXTENSION)) {
           await this.openAgyTab(conv, { folder: owner.folder, automatic: true }).catch(() => undefined);
         }
-        if (initialState === 'running' || initialState === 'waiting' || initialState === 'idle') {
-          owner.running = initialState !== 'idle';
-          this.tellState(owner, initialState);
+        let nextState = initialState;
+        if (nextState === 'idle') {
+          const disk = diskActive instanceof Set && extraLinks instanceof Map ? { diskActive, extraLinks, killedIds } : this.agyDiskSnapshot([conv]);
+          if (this.hasDownwardActiveWork(id, conv, convs, disk.diskActive, disk.extraLinks, disk.killedIds)) nextState = 'running';
+        }
+        if (nextState === 'running' || nextState === 'waiting' || nextState === 'idle') {
+          owner.running = nextState !== 'idle';
+          this.tellState(owner, nextState);
         }
         this.saveReloadState();
         this.setState();
@@ -642,26 +710,30 @@ function createProvidersMethods(rt) {
             all = await this.antigravity().conversations(false).catch(() => undefined);
           }
           if (all instanceof Map) {
+            const { extraLinks, diskActive, killedIds } = this.agyDiskSnapshot(new Set([...all.keys(), ...withConv.map((t) => t.session)]));
+            const view = agy.propagateParentLinks(all, extraLinks, killedIds);
             const stopped = [];
             for (const t of withConv) {
-              const c = all.get(t.session);
+              const c = view.get(t.session);
+              const downward = this.hasDownwardActiveWork(t.id, t.session, view, diskActive, extraLinks, killedIds);
               const fromReload = Boolean(t.reattaching || queue?.has(t.id));
               if (canAttach) {
-                if (c && (c.running || c.waiting || fromReload || this.agyTabs.has(t.session))) {
+                if (c && (c.running || c.waiting || downward || fromReload || this.agyTabs.has(t.session))) {
                   const attached = await this.attachAntigravityOwner(t, t.session, {
                     openTab: fromReload && !this.agyTabs.has(t.session),
-                    initialState: c.waiting ? 'waiting' : c.running ? 'running' : 'idle',
+                    initialState: c.waiting ? 'waiting' : (c.running || downward) ? 'running' : 'idle',
+                    convs: view, diskActive, extraLinks, killedIds,
                   });
                   if (attached) { queue?.delete(t.id); resolved = true; }
-                  else if (c.running || c.waiting || fromReload) stillRunning = true;
-                } else if (!c && fromReload && Date.now() - (this.reloadResumeStartedAt || 0) < 15000) {
+                  else if (c.running || c.waiting || downward || fromReload) stillRunning = true;
+                } else if (downward || (!c && fromReload && Date.now() - (this.reloadResumeStartedAt || 0) < 15000)) {
                   stillRunning = true;
                 } else {
                   queue?.delete(t.id);
                   if (t.state === 'interrupted') stopped.push(t);
                 }
               } else {
-                if (!c || (!c.running && !c.waiting)) stopped.push(t);
+                if (!c ? !downward : (!c.running && !c.waiting && !downward)) stopped.push(t);
                 else stillRunning = true;
               }
             }
@@ -761,22 +833,28 @@ function createProvidersMethods(rt) {
             if (o.session) ownedSessions.add(o.session);
           }
         }
-        let agyMap;
+        const knownWorkers = collectSwarmWorkerIds(this.swarms, this.agents, tasks, this.foldedWorkers);
+        let agyMap, agyView, agyDisk;
         if (doAgy) {
           this.lastAgySyncAt = Date.now();
           if (vscode.extensions.getExtension(agy.EXTENSION)) {
             agyMap = await this.antigravity().conversations(true).catch(() => undefined);
             if (agyMap instanceof Map && !this.gone) {
-              const items = selectActiveAgyConversations(agyMap, root, process.platform, this.agyTabs);
+              const seed = new Set([...agyMap.keys(), ...this.agyTabs.keys()]);
+              for (const t of tasks) if (t?.provider === 'antigravity' && t.session) seed.add(t.session);
+              agyDisk = this.agyDiskSnapshot(seed);
+              agyView = agy.propagateParentLinks(agyMap, agyDisk.extraLinks, agyDisk.killedIds);
+              const items = selectActiveAgyConversations(agyView, root, process.platform, this.agyTabs, { ...agyDisk, knownWorkers });
               for (const { id: convId, conv, active, open } of items) {
-                if (this.gone || ownedSessions.has(convId)) continue;
+                if (this.gone || ownedSessions.has(convId) || knownWorkers.has(convId)) continue;
                 const existing = bySession.get(convId);
-                const initState = conv.waiting ? 'waiting' : conv.running ? 'running' : 'idle';
+                const downward = this.hasDownwardActiveWork(existing?.id, convId, agyView, agyDisk.diskActive, agyDisk.extraLinks, agyDisk.killedIds);
+                const initState = conv.waiting ? 'waiting' : (conv.running || downward) ? 'running' : 'idle';
                 if (existing) {
                   if (existing.provider === 'antigravity' && existing.place === 'panel' && !this.owners.has(existing.id)) {
-                    const shouldAttach = active || (open && (existing.reattaching || existing.state === 'interrupted' || existing.state === 'running'));
+                    const shouldAttach = active || downward || (open && (existing.reattaching || existing.state === 'interrupted' || existing.state === 'running'));
                     if (shouldAttach) {
-                      const ok = await this.attachAntigravityOwner(existing, convId, { initialState: initState });
+                      const ok = await this.attachAntigravityOwner(existing, convId, { initialState: initState, convs: agyView, diskActive: agyDisk.diskActive, extraLinks: agyDisk.extraLinks, killedIds: agyDisk.killedIds });
                       if (ok) { ownedSessions.add(convId); boardChanged = true; }
                     }
                   }
@@ -792,10 +870,15 @@ function createProvidersMethods(rt) {
                     continue;
                   }
                   const res = parseJson(out.stdout, undefined);
+                  if (res?.action === 'folded_worker') {
+                    this.foldedWorkers?.add(convId);
+                    knownWorkers.add(convId);
+                    continue;
+                  }
                   if (res?.action === 'needs_attach' && positive(res.id)) {
                     boardChanged = true;
                     const fakeTask = { id: res.id, title: conv.title || 'Active Antigravity session', provider: 'antigravity', place: 'panel', session: convId };
-                    const ok = await this.attachAntigravityOwner(fakeTask, convId, { initialState: initState });
+                    const ok = await this.attachAntigravityOwner(fakeTask, convId, { initialState: initState, convs: agyView, diskActive: agyDisk.diskActive, extraLinks: agyDisk.extraLinks, killedIds: agyDisk.killedIds });
                     if (ok) ownedSessions.add(convId);
                   } else if (res && ['adopted', 'reactivated', 'updated'].includes(res.action)) {
                     boardChanged = true;
@@ -811,11 +894,16 @@ function createProvidersMethods(rt) {
           if (disc.ok && !this.gone) {
             const parsed = parseJson(disc.stdout, undefined);
             const list = Array.isArray(parsed?.sessions) ? parsed.sessions : [];
+            const agyIds = list.filter((s) => s?.provider === 'antigravity' && s.session_id).map((s) => s.session_id);
+            const cliDisk = agyDisk || (agyIds.length ? this.agyDiskSnapshot(undefined) : undefined);
             for (const s of list) {
               if (this.gone || !s || !s.session_id || !s.provider) continue;
-              if (ownedSessions.has(s.session_id)) continue;
+              if (ownedSessions.has(s.session_id) || knownWorkers.has(s.session_id)) continue;
               if (s.provider === 'antigravity' && agyMap instanceof Map && agyMap.has(s.session_id)) continue;
-              const place = s.provider === 'antigravity' ? 'panel'
+              if (s.provider === 'antigravity' && cliDisk?.extraLinks?.has(s.session_id)) continue;
+              if (s.provider === 'antigravity' && cliDisk?.killedIds?.has(s.session_id) && !bySession.has(s.session_id)) continue;
+              const place = s.provider === 'antigravity'
+                ? ((s.kind === 'cli' || s.kind === 'terminal') ? 'terminal' : 'panel')
                 : (s.kind === 'ide' || s.kind === 'vscode' || s.kind === 'panel') ? 'panel' : 'terminal';
               const args = [
                 '--project', root, 'adopt', '--provider', s.provider, '--place', place,
@@ -833,11 +921,18 @@ function createProvidersMethods(rt) {
                 continue;
               }
               const res = parseJson(out.stdout, undefined);
+              if (res?.action === 'folded_worker') {
+                this.foldedWorkers?.add(s.session_id);
+                knownWorkers.add(s.session_id);
+                continue;
+              }
               if (res?.action === 'needs_attach' && positive(res.id)) {
                 boardChanged = true;
                 if (s.provider === 'antigravity') {
+                  const baseState = s.status === 'needs-input' ? 'waiting' : s.status === 'review' ? 'idle' : 'running';
+                  const initState = baseState === 'idle' && this.hasDownwardActiveWork(res.id, s.session_id, agyView, cliDisk?.diskActive, cliDisk?.extraLinks, cliDisk?.killedIds) ? 'running' : baseState;
                   await this.attachAntigravityOwner({ id: res.id, title: s.title || '', provider: 'antigravity', place: 'panel', session: s.session_id }, s.session_id, {
-                    initialState: s.status === 'needs-input' ? 'waiting' : s.status === 'review' ? 'idle' : 'running',
+                    initialState: initState, convs: agyView, diskActive: cliDisk?.diskActive, extraLinks: cliDisk?.extraLinks, killedIds: cliDisk?.killedIds,
                   });
                 } else if ((s.provider === 'codex' && this.codexAnnounced()) || (s.provider === 'grok' && this.grokAnnounced())) {
                   await this.attachRelayPanel(s.provider, { id: res.id, title: s.title || '', provider: s.provider, place: 'panel', session: s.session_id });
@@ -970,8 +1065,11 @@ function createProvidersMethods(rt) {
             (async () => {
               try {
                 const p = this.antigravity();
-                const c = (await p.conversations()).get(t.session);
-                if (!c || c.running || c.waiting) return;
+                const all = await p.conversations();
+                const { extraLinks, diskActive, killedIds } = this.agyDiskSnapshot(new Set([...(all instanceof Map ? all.keys() : []), t.session]));
+                const view = all instanceof Map ? agy.propagateParentLinks(all, extraLinks, killedIds) : all;
+                const c = view instanceof Map ? view.get(t.session) : undefined;
+                if (!c || c.running || c.waiting || this.hasDownwardActiveWork(t.id, t.session, view, diskActive, extraLinks, killedIds)) return;
                 await p.archive(t.session);
               }
               catch (e) { return this.agyLog(`#${t.id}: its conversation was not archived: ${reason(e)}`); }
