@@ -577,3 +577,451 @@ fn agy_swarm_workers_suppressed_across_discover_scan_proc_fallback_and_adopt() {
     let list = env.json(&["list", "--json"]);
     assert_eq!(list["tasks"].as_array().unwrap().len(), 1, "worker must never create a second task card");
 }
+
+#[test]
+fn agy_hub_subagents_and_cross_workspace_suppressed_and_kind_tagged() {
+    let env = Env::new("reload-agy-hub-subagents-");
+    let proj = env.root.join("project");
+    let other_proj = env.root.join("other-project");
+    fs::create_dir_all(&other_proj).unwrap();
+
+    let to_uri = |p: &std::path::Path| {
+        let s = p.to_string_lossy().to_string();
+        let s = s.strip_prefix(r"\\?\").unwrap_or(&s).replace('\\', "/");
+        serde_json::to_string(&vec![format!("file:///{}", s.trim_start_matches('/'))]).unwrap()
+    };
+    let proj_uris = to_uri(&proj);
+    let other_uris = to_uri(&other_proj);
+
+    let cli_store = env.root.join("user").join(".gemini").join("antigravity-cli");
+    let panel_store = env.root.join("user").join(".gemini").join("antigravity");
+    let cli_convs = cli_store.join("conversations");
+    let panel_daemon = panel_store.join("daemon");
+    fs::create_dir_all(&cli_convs).unwrap();
+    fs::create_dir_all(&panel_daemon).unwrap();
+    fs::write(panel_daemon.join("hub_1.json"), json!({ "pid": 99993 }).to_string()).unwrap();
+
+    let hub_only_id = "11111111-1111-4111-8111-111111111121";
+    let cli_live_id = "22222222-2222-4222-8222-222222222222";
+    let subagent_id = "33333333-3333-4333-8333-333333333323";
+    let killed_id = "44444444-4444-4444-8444-444444444424";
+    let cross_ws_id = "55555555-5555-4555-8555-555555555525";
+    let panel_live_id = "66666666-6666-4666-8666-666666666626";
+    let panel_non_top_id = "77777777-7777-4777-8777-777777777727";
+    let panel_cli_mirror_id = "88888888-8888-4888-8888-888888888828";
+
+    let schema = "CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT '',
+        not_fully_idle INTEGER NOT NULL DEFAULT 0,
+        workspace_uris TEXT NOT NULL DEFAULT '[]',
+        killed INTEGER NOT NULL DEFAULT 0,
+        has_waiting_steps INTEGER NOT NULL DEFAULT 0,
+        parent_conversation_id TEXT NOT NULL DEFAULT '',
+        spawner_conversation_id TEXT NOT NULL DEFAULT '',
+        non_top_level INTEGER NOT NULL DEFAULT 0,
+        source TEXT NOT NULL DEFAULT '',
+        app_data_dir TEXT NOT NULL DEFAULT ''
+    );";
+
+    // CLI store DB.
+    let cli_conn = Connection::open(cli_store.join("conversation_summaries.db")).unwrap();
+    cli_conn.execute_batch(schema).unwrap();
+    cli_conn.execute(
+        "INSERT INTO conversation_summaries VALUES (?1,'CLI Live','CASCADE_RUN_STATUS_RUNNING',1,?2,0,0,'','',0,'CORTEX_TRAJECTORY_SOURCE_CLI','antigravity-cli')",
+        rusqlite::params![cli_live_id, proj_uris],
+    ).unwrap();
+    cli_conn.execute(
+        "INSERT INTO conversation_summaries VALUES (?1,'CLI Subagent','CASCADE_RUN_STATUS_RUNNING',1,?2,0,0,?3,?3,1,'CORTEX_TRAJECTORY_SOURCE_CLI','antigravity-cli')",
+        rusqlite::params![subagent_id, proj_uris, cli_live_id],
+    ).unwrap();
+    cli_conn.execute(
+        "INSERT INTO conversation_summaries VALUES (?1,'CLI Killed','CASCADE_RUN_STATUS_RUNNING',1,?2,1,0,'','',0,'CORTEX_TRAJECTORY_SOURCE_CLI','antigravity-cli')",
+        rusqlite::params![killed_id, proj_uris],
+    ).unwrap();
+    cli_conn.execute(
+        "INSERT INTO conversation_summaries VALUES (?1,'Other Repo','CASCADE_RUN_STATUS_RUNNING',1,?2,0,0,'','',0,'CORTEX_TRAJECTORY_SOURCE_CLI','antigravity-cli')",
+        rusqlite::params![cross_ws_id, other_uris],
+    ).unwrap();
+    drop(cli_conn);
+
+    // Panel store DB.
+    let panel_conn = Connection::open(panel_store.join("conversation_summaries.db")).unwrap();
+    panel_conn.execute_batch(schema).unwrap();
+    panel_conn.execute(
+        "INSERT INTO conversation_summaries VALUES (?1,'Panel Live','CASCADE_RUN_STATUS_RUNNING',1,?2,0,0,'','',0,'','antigravity')",
+        rusqlite::params![panel_live_id, proj_uris],
+    ).unwrap();
+    panel_conn.execute(
+        "INSERT INTO conversation_summaries VALUES (?1,'Panel NonTop','CASCADE_RUN_STATUS_RUNNING',1,?2,0,0,'','',1,'','antigravity')",
+        rusqlite::params![panel_non_top_id, proj_uris],
+    ).unwrap();
+    panel_conn.execute(
+        "INSERT INTO conversation_summaries VALUES (?1,'Mirrored CLI','CASCADE_RUN_STATUS_RUNNING',1,?2,0,0,'','',0,'CORTEX_TRAJECTORY_SOURCE_CLI','antigravity-cli')",
+        rusqlite::params![panel_cli_mirror_id, proj_uris],
+    ).unwrap();
+    drop(panel_conn);
+
+    // 1. Fake /proc with an agy --hub process (must be ignored) and interactive agy processes.
+    let proc_dir = env.root.join("fake-proc");
+    for id in [hub_only_id, cli_live_id, subagent_id, killed_id, cross_ws_id] {
+        fs::write(cli_convs.join(format!("{id}.db")), b"").unwrap();
+    }
+    let add_proc = |pid: &str, cmdline: &[u8], conv_id: &str| {
+        let pdir = proc_dir.join(pid);
+        fs::create_dir_all(pdir.join("fd")).unwrap();
+        fs::write(pdir.join("comm"), "agy\n").unwrap();
+        fs::write(pdir.join("cmdline"), cmdline).unwrap();
+        fs::write(pdir.join("cwd"), proj.to_string_lossy().as_bytes()).unwrap();
+        fs::write(pdir.join("fd").join("3"), cli_convs.join(format!("{conv_id}.db")).to_string_lossy().as_bytes()).unwrap();
+    };
+    add_proc("8001", b"/usr/bin/agy\0--hub\0--hub-port=33283\0--app_data_dir=antigravity\0", hub_only_id);
+    add_proc("8002", b"agy\0", cli_live_id);
+    add_proc("8003", b"agy\0", subagent_id);
+    add_proc("8004", b"agy\0", killed_id);
+    add_proc("8005", b"agy\0", cross_ws_id);
+
+    let mut proc_cfg = DiscoverConfig::default();
+    proc_cfg.agy_stores.push(cli_store.clone());
+    proc_cfg.proc_dir = Some(proc_dir);
+    let proc_report = discover_sessions_with_liveness(&proj, &proc_cfg, &HashSet::new(), &Tombstones::new(), |_| false);
+    assert_eq!(proc_report.sessions.len(), 1, "expected only cli_live_id: {:?}", proc_report.sessions);
+    assert_eq!(proc_report.sessions[0].session_id, cli_live_id);
+    assert_eq!(proc_report.sessions[0].kind.as_deref(), Some("cli"));
+    assert_eq!(proc_report.sessions[0].title.as_deref(), Some("CLI Live"));
+
+    // 2. agy_summaries_immutable on panel store emits only panel_live_id with kind="panel".
+    let mut panel_cfg = DiscoverConfig::default();
+    panel_cfg.agy_stores.push(panel_store);
+    let panel_report = discover_sessions_with_liveness(&proj, &panel_cfg, &HashSet::new(), &Tombstones::new(), |p| p == 99993);
+    assert_eq!(panel_report.sessions.len(), 1, "expected only panel_live_id: {:?}", panel_report.sessions);
+    assert_eq!(panel_report.sessions[0].session_id, panel_live_id);
+    assert_eq!(panel_report.sessions[0].kind.as_deref(), Some("panel"));
+
+    // 3. agy_summaries_immutable on CLI store emits only cli_live_id with kind="cli".
+    fs::write(cli_store.join("antigravity-cli-daemon.pid"), "99994\n").unwrap();
+    let mut cli_cfg = DiscoverConfig::default();
+    cli_cfg.agy_stores.push(cli_store);
+    let cli_report = discover_sessions_with_liveness(&proj, &cli_cfg, &HashSet::new(), &Tombstones::new(), |p| p == 99994);
+    assert_eq!(cli_report.sessions.len(), 1, "expected only cli_live_id: {:?}", cli_report.sessions);
+    assert_eq!(cli_report.sessions[0].session_id, cli_live_id);
+    assert_eq!(cli_report.sessions[0].kind.as_deref(), Some("cli"));
+
+    // 4. adopt folds a DB-parented subagent instead of creating a second task card.
+    let folded_before = env.json(&[
+        "adopt", "--provider", "antigravity", "--place", "terminal",
+        "--session", subagent_id, "--state", "running", "--title", "CLI Subagent", "--json",
+    ]);
+    assert_eq!(folded_before, json!({ "action": "folded_worker", "coordinator_session": cli_live_id }));
+
+    let parent_adopt = env.json(&[
+        "adopt", "--provider", "antigravity", "--place", "terminal",
+        "--session", cli_live_id, "--state", "running", "--title", "CLI Live", "--json",
+    ]);
+    assert_eq!(parent_adopt, json!({ "action": "adopted", "id": 1 }));
+
+    let folded_after = env.json(&[
+        "adopt", "--provider", "antigravity", "--place", "terminal",
+        "--session", subagent_id, "--state", "running", "--title", "CLI Subagent", "--json",
+    ]);
+    assert_eq!(folded_after, json!({ "action": "folded_worker", "coordinator_session": cli_live_id, "coordinator_task": 1 }));
+    let list = env.json(&["list", "--json"]);
+    assert_eq!(list["tasks"].as_array().unwrap().len(), 1, "subagent must never create a second task card");
+}
+
+#[test]
+fn adopt_and_discover_do_not_steal_active_owned_unattached_agy_task() {
+    let env = Env::new("reload-no-steal-");
+    let proj = env.root.join("project");
+    let state_dir = proj.join(".entomatica");
+    let cli_store = env.root.join("user").join(".gemini").join("antigravity-cli");
+    let log_dir = cli_store.join("log");
+    fs::create_dir_all(&log_dir).unwrap();
+    let conv_read = "11111111-2222-4333-8444-555555555501";
+    let conv_log = "11111111-2222-4333-8444-555555555502";
+
+    // Spawn a harmless long-lived sleeper so we have a real live PID.
+    #[cfg(unix)]
+    let mut sleeper = Command::new("sleep").arg("60").spawn().unwrap();
+    #[cfg(windows)]
+    let mut sleeper = Command::new("ping").args(["-n", "60", "127.0.0.1"]).stdout(Stdio::null()).spawn().unwrap();
+    let live_pid = sleeper.id();
+    let live_pid_s = live_pid.to_string();
+
+    env.ok(&["add", "--provider", "antigravity", "--place", "terminal", "In-flight via agy.read"]);
+    let lock = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(state_dir.join("task-1.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let conn = Connection::open(state_dir.join("board.sqlite3")).unwrap();
+    conn.execute(
+        "UPDATE tasks SET state='running', attempt=1, pid=?1, session='', updated=unixepoch() WHERE id=1",
+        [live_pid],
+    ).unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO facts(task, key, value) VALUES (1, 'agy.read', ?1)",
+        [json!({ "conversation": conv_read, "position": 0 }).to_string()],
+    ).unwrap();
+    drop(conn);
+
+    // 1. adopt by matching PID returns already_live (never creates a duplicate).
+    let by_pid = env.json(&[
+        "adopt", "--provider", "antigravity", "--place", "terminal",
+        "--session", "99999999-9999-4999-8999-999999999999", "--state", "running",
+        "--title", "Dup by pid", "--pid", &live_pid_s, "--json",
+    ]);
+    assert_eq!(by_pid, json!({ "action": "already_live", "id": 1 }));
+
+    // 2. adopt by panel session matching agy.read returns already_live.
+    let by_read = env.json(&[
+        "adopt", "--provider", "antigravity", "--place", "panel",
+        "--session", conv_read, "--state", "running", "--title", "Dup by read", "--json",
+    ]);
+    assert_eq!(by_read, json!({ "action": "already_live", "id": 1 }));
+
+    // 3. Clearing agy.read lets adopt match via cli-*.log on the live PID.
+    fs::write(
+        log_dir.join("cli-20261229_225000.log"),
+        format!(
+            "I1229 22:50:00.000 10 server.go:4855] Starting language server process with pid {live_pid}\n\
+             I1229 22:50:01.000 10 server.go:1563] Created conversation {conv_log} (backend=UNSPECIFIED)\n"
+        ),
+    ).unwrap();
+    let conn = Connection::open(state_dir.join("board.sqlite3")).unwrap();
+    conn.execute("DELETE FROM facts WHERE task=1 AND key='agy.read'", []).unwrap();
+    drop(conn);
+
+    let by_log = env.json(&[
+        "adopt", "--provider", "antigravity", "--place", "panel",
+        "--session", conv_log, "--state", "running", "--title", "Dup by log", "--json",
+    ]);
+    assert_eq!(by_log, json!({ "action": "already_live", "id": 1 }));
+
+    let list = env.json(&["list", "--json"]);
+    assert_eq!(list["tasks"].as_array().unwrap().len(), 1);
+    drop(lock);
+    let _ = sleeper.kill();
+    let _ = sleeper.wait();
+}
+
+#[test]
+fn reconcile_agy_live_moves_idle_cli_to_review_and_ignores_stale_panel_mirror() {
+    let env = Env::new("reload-reconcile-");
+    let proj = env.root.join("project");
+    let state_dir = proj.join(".entomatica");
+    let cli_store = env.root.join("user").join(".gemini").join("antigravity-cli");
+    let panel_store = env.root.join("user").join(".gemini").join("antigravity");
+    fs::create_dir_all(cli_store.join("log")).unwrap();
+    fs::create_dir_all(&panel_store).unwrap();
+
+    let conv_idle = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeee0001";
+    let conv_busy = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeee0002";
+
+    let to_uri = |p: &Path| {
+        let s = p.to_string_lossy().to_string();
+        let s = s.strip_prefix(r"\\?\").unwrap_or(&s).replace('\\', "/");
+        serde_json::to_string(&vec![format!("file:///{}", s.trim_start_matches('/'))]).unwrap()
+    };
+    let proj_uris = to_uri(&proj);
+    let schema = "CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT '',
+        not_fully_idle INTEGER NOT NULL DEFAULT 0,
+        workspace_uris TEXT NOT NULL DEFAULT '[]',
+        killed INTEGER NOT NULL DEFAULT 0,
+        has_waiting_steps INTEGER NOT NULL DEFAULT 0,
+        parent_conversation_id TEXT NOT NULL DEFAULT '',
+        spawner_conversation_id TEXT NOT NULL DEFAULT '',
+        non_top_level INTEGER NOT NULL DEFAULT 0,
+        source TEXT NOT NULL DEFAULT '',
+        app_data_dir TEXT NOT NULL DEFAULT '',
+        preview TEXT NOT NULL DEFAULT '',
+        last_modified_time TEXT NOT NULL DEFAULT '',
+        last_user_input_time TEXT NOT NULL DEFAULT ''
+    );";
+
+    let cli_db = Connection::open(cli_store.join("conversation_summaries.db")).unwrap();
+    cli_db.execute_batch(schema).unwrap();
+    cli_db.execute(
+        "INSERT INTO conversation_summaries VALUES (?1,'Idle Task','CASCADE_RUN_STATUS_IDLE',0,?2,0,0,'','',0,'CORTEX_TRAJECTORY_SOURCE_CLI','antigravity-cli','','','')",
+        rusqlite::params![conv_idle, proj_uris],
+    ).unwrap();
+    cli_db.execute(
+        "INSERT INTO conversation_summaries VALUES (?1,'Busy Task','CASCADE_RUN_STATUS_RUNNING',1,?2,0,0,'','',0,'CORTEX_TRAJECTORY_SOURCE_CLI','antigravity-cli','','','')",
+        rusqlite::params![conv_busy, proj_uris],
+    ).unwrap();
+    drop(cli_db);
+
+    // Panel store mirror falsely reports Busy Task as IDLE! Reconciliation must ignore it.
+    let panel_db = Connection::open(panel_store.join("conversation_summaries.db")).unwrap();
+    panel_db.execute_batch(schema).unwrap();
+    panel_db.execute(
+        "INSERT INTO conversation_summaries VALUES (?1,'Busy Task','CASCADE_RUN_STATUS_IDLE',0,?2,0,0,'','',0,'CORTEX_TRAJECTORY_SOURCE_CLI','antigravity-cli','','','')",
+        rusqlite::params![conv_busy, proj_uris],
+    ).unwrap();
+    drop(panel_db);
+
+    let write_tr = |cid: &str, content: &str| {
+        let tr = cli_store.join("brain").join(cid).join(".system_generated").join("logs").join("transcript.jsonl");
+        fs::create_dir_all(tr.parent().unwrap()).unwrap();
+        fs::write(&tr, format!(
+            "{}\n{}\n",
+            json!({ "type": "USER_INPUT", "status": "DONE", "content": "Do it" }),
+            json!({ "type": "PLANNER_RESPONSE", "status": "DONE", "content": content }),
+        )).unwrap();
+        tr
+    };
+    let tr_idle = write_tr(conv_idle, "Finished cleanly.");
+    let tr_busy = write_tr(conv_busy, "Intermediate note.");
+
+    // Backdate mtime by 30 seconds so the >=5s settle guard passes.
+    let old_time = std::time::SystemTime::now() - Duration::from_secs(30);
+    let set_mtime = |p: &Path| {
+        let f = fs::OpenOptions::new().write(true).open(p).unwrap();
+        f.set_modified(old_time).unwrap();
+    };
+    set_mtime(&tr_idle);
+    set_mtime(&tr_busy);
+
+    #[cfg(unix)]
+    let (mut p_idle, mut p_busy) = (
+        Command::new("sleep").arg("60").spawn().unwrap(),
+        Command::new("sleep").arg("60").spawn().unwrap(),
+    );
+    #[cfg(windows)]
+    let (mut p_idle, mut p_busy) = (
+        Command::new("ping").args(["-n", "60", "127.0.0.1"]).stdout(Stdio::null()).spawn().unwrap(),
+        Command::new("ping").args(["-n", "60", "127.0.0.1"]).stdout(Stdio::null()).spawn().unwrap(),
+    );
+    let (pid_idle, pid_busy) = (p_idle.id(), p_busy.id());
+
+    fs::write(
+        cli_store.join("log").join("cli-20261229_200001.log"),
+        format!(
+            "I1229 20:00:01.000 10 server.go:4855] Starting language server process with pid {pid_idle}\n\
+             I1229 20:00:02.000 10 server.go:1563] Created conversation {conv_idle} (backend=UNSPECIFIED)\n"
+        ),
+    ).unwrap();
+    fs::write(
+        cli_store.join("log").join("cli-20261229_200003.log"),
+        format!(
+            "I1229 20:00:03.000 10 server.go:4855] Starting language server process with pid {pid_busy}\n\
+             I1229 20:00:04.000 10 server.go:1563] Created conversation {conv_busy} (backend=UNSPECIFIED)\n"
+        ),
+    ).unwrap();
+
+    env.ok(&["add", "--provider", "antigravity", "--place", "terminal", "Stuck idle CLI"]);
+    env.ok(&["add", "--provider", "antigravity", "--place", "terminal", "Actually busy CLI"]);
+    let lock1 = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(state_dir.join("task-1.lock")).unwrap();
+    let lock2 = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(state_dir.join("task-2.lock")).unwrap();
+    lock1.try_lock().unwrap();
+    lock2.try_lock().unwrap();
+    let conn = Connection::open(state_dir.join("board.sqlite3")).unwrap();
+    conn.execute(
+        "UPDATE tasks SET state='running', attempt=1, pid=?1, updated=unixepoch()-60, attention='working', session='' WHERE id=1",
+        [pid_idle],
+    ).unwrap();
+    conn.execute(
+        "UPDATE tasks SET state='running', attempt=1, pid=?1, updated=unixepoch()-60, attention='working', session='' WHERE id=2",
+        [pid_busy],
+    ).unwrap();
+    drop(conn);
+
+    let list = env.json(&["list", "--json"]);
+    let tasks = list["tasks"].as_array().unwrap();
+    let t_idle = tasks.iter().find(|t| t["id"] == 1).unwrap();
+    let t_busy = tasks.iter().find(|t| t["id"] == 2).unwrap();
+
+    assert_eq!(t_idle["session"], conv_idle, "idle task should attach its real conversation id");
+    assert_eq!(t_idle["attention"], "idle", "idle CLI task must move out of working");
+    assert_eq!(t_idle["group"], "review", "idle CLI task must move to Review");
+    assert_eq!(t_idle["line"], "Finished cleanly.");
+
+    assert_eq!(t_busy["group"], "running", "CLI task marked RUNNING in antigravity-cli must stay Running despite stale panel mirror");
+    assert_eq!(t_busy["attention"], "working");
+
+    drop((lock1, lock2));
+    let _ = p_idle.kill();
+    let _ = p_idle.wait();
+    let _ = p_busy.kill();
+    let _ = p_busy.wait();
+}
+
+#[test]
+fn idle_agy_presence_lock_updates_external_task_to_review() {
+    let env = Env::new("reload-presence-lock-");
+    let proj = env.root.join("project");
+    let store = env.root.join("user").join(".gemini").join("antigravity-cli");
+    fs::create_dir_all(&store).unwrap();
+    let cid = "55555555-5555-4555-8555-555555555555";
+    let to_uri = |p: &Path| {
+        let s = p.to_string_lossy().to_string();
+        let s = s.strip_prefix(r"\\?\").unwrap_or(&s).replace('\\', "/");
+        serde_json::to_string(&vec![format!("file:///{}", s.trim_start_matches('/'))]).unwrap()
+    };
+    let conn = Connection::open(store.join("conversation_summaries.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT '',
+            not_fully_idle INTEGER NOT NULL DEFAULT 0,
+            workspace_uris TEXT NOT NULL DEFAULT '[]',
+            killed INTEGER NOT NULL DEFAULT 0,
+            has_waiting_steps INTEGER NOT NULL DEFAULT 0,
+            parent_conversation_id TEXT NOT NULL DEFAULT '',
+            spawner_conversation_id TEXT NOT NULL DEFAULT '',
+            non_top_level INTEGER NOT NULL DEFAULT 0,
+            source TEXT NOT NULL DEFAULT '',
+            app_data_dir TEXT NOT NULL DEFAULT ''
+        );",
+    ).unwrap();
+    conn.execute(
+        "INSERT INTO conversation_summaries VALUES (?1,'External Presence','CASCADE_RUN_STATUS_IDLE',0,?2,0,0,'','',0,'CORTEX_TRAJECTORY_SOURCE_CLI','antigravity-cli')",
+        rusqlite::params![cid, to_uri(&proj)],
+    ).unwrap();
+    drop(conn);
+    let tr = store.join("brain").join(cid).join(".system_generated").join("logs").join("transcript.jsonl");
+    fs::create_dir_all(tr.parent().unwrap()).unwrap();
+    fs::write(&tr, format!("{}\n", json!({ "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Done." }))).unwrap();
+
+    // Fake /proc holds only presence/<cid>.lock (closed conversations/<cid>.db).
+    let proc_dir = env.root.join("fake-proc");
+    let pdir = proc_dir.join("9200");
+    fs::create_dir_all(pdir.join("fd")).unwrap();
+    fs::write(pdir.join("comm"), "agy\n").unwrap();
+    fs::write(pdir.join("cmdline"), b"agy\0").unwrap();
+    fs::write(pdir.join("cwd"), proj.to_string_lossy().as_bytes()).unwrap();
+    fs::write(pdir.join("fd").join("3"), store.join("presence").join(format!("{cid}.lock")).to_string_lossy().as_bytes()).unwrap();
+
+    let mut cfg = DiscoverConfig::default();
+    cfg.agy_stores.push(store);
+    cfg.proc_dir = Some(proc_dir);
+    let report = discover_sessions_with_liveness(&proj, &cfg, &HashSet::new(), &Tombstones::new(), |_| false);
+    assert_eq!(report.sessions.len(), 1);
+    assert_eq!(report.sessions[0].session_id, cid);
+    assert_eq!(report.sessions[0].status, FoundStatus::Review);
+
+    // Adopt as running with a live PID first, then feed the discovered review status -> updates external task to review/idle.
+    #[cfg(unix)]
+    let mut proc_h = Command::new("sleep").arg("60").spawn().unwrap();
+    #[cfg(windows)]
+    let mut proc_h = Command::new("ping").args(["-n", "60", "127.0.0.1"]).stdout(Stdio::null()).spawn().unwrap();
+    let pid_s = proc_h.id().to_string();
+
+    let adopted = env.json(&[
+        "adopt", "--provider", "antigravity", "--place", "terminal",
+        "--session", cid, "--state", "running", "--pid", &pid_s, "--title", "External Presence", "--json",
+    ]);
+    assert_eq!(adopted, json!({ "action": "adopted", "id": 1 }));
+    let updated = env.json(&[
+        "adopt", "--provider", "antigravity", "--place", "terminal",
+        "--session", cid, "--state", "review", "--pid", &pid_s, "--title", "External Presence", "--json",
+    ]);
+    assert_eq!(updated, json!({ "action": "updated", "id": 1 }));
+    let t = env.task(1);
+    assert_eq!(t["attention"], "idle");
+    assert_eq!(t["group"], "review");
+    let _ = proc_h.kill();
+    let _ = proc_h.wait();
+}

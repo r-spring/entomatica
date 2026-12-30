@@ -2404,8 +2404,11 @@ fn command() -> Result<u8> {
         "context" => cmd_context(&db, args)?,
         "discover" => {
             let o = Opts::parse(args, &[], &["json", "include-inactive"])?;
-            let tracked = if o.has("include-inactive") { db.active_owned_sessions()? } else { db.sessions()? };
-            let r = discover::discover_sessions(&db.project, &discover::DiscoverConfig::for_machine(), &tracked, &tombstones_pref(&db)?);
+            let mut tracked = if o.has("include-inactive") { db.active_owned_sessions()? } else { db.sessions()? };
+            tracked.extend(db.active_in_flight_agy_sessions()?);
+            let mut cfg = discover::DiscoverConfig::for_machine();
+            cfg.own_pids.extend(db.active_owned_pids()?);
+            let r = discover::discover_sessions(&db.project, &cfg, &tracked, &tombstones_pref(&db)?);
             if !o.has("json") { for w in &r.warnings { eprintln!("Warning: {w}"); } }
             emit(o.has("json"), &r, || if r.sessions.is_empty() { "No untracked provider sessions found in this folder.".to_owned() } else { r.sessions.iter().map(|s| format!("{:?}  {}  {}", s.provider, s.session_id, s.title.as_deref().unwrap_or(""))).collect::<Vec<_>>().join("\n") })?;
         }

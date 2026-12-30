@@ -583,3 +583,38 @@ test('createAgyDiskScanner tracks active vs parked swarm workers, nested subagen
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('conversationsFrom tags CLI and nonTopLevel trajectories and selectActiveAgyConversations excludes them', () => {
+  const helpers = require('../host/helpers.js');
+  const convs = agy.conversationsFrom({
+    trajectorySummaries: {
+      panelTop: summary('c:/w/a', { running: true, meta: { appDataDir: 'antigravity' } }),
+      cliTop: summary('c:/w/a', { running: true, meta: { source: 'CORTEX_TRAJECTORY_SOURCE_CLI', appDataDir: 'antigravity-cli' } }),
+      cliTopField: summary('c:/w/a', { running: true }),
+      nonTop: summary('c:/w/a', { running: true }),
+    },
+  }, 'win32');
+  // Test top-level field parsing via explicit raw object.
+  const raw = agy.conversationsFrom({
+    trajectorySummaries: {
+      panelTop: { status: 'CASCADE_RUN_STATUS_RUNNING', workspaces: [{ workspaceFolderAbsoluteUri: 'file:///c:/w/a' }], appDataDir: 'antigravity' },
+      cliBySource: { status: 'CASCADE_RUN_STATUS_RUNNING', workspaces: [{ workspaceFolderAbsoluteUri: 'file:///c:/w/a' }], source: 'CORTEX_TRAJECTORY_SOURCE_CLI' },
+      cliByDir: { status: 'CASCADE_RUN_STATUS_RUNNING', workspaces: [{ workspaceFolderAbsoluteUri: 'file:///c:/w/a' }], trajectoryMetadata: { appDataDir: 'antigravity-cli' } },
+      nonTopTop: { status: 'CASCADE_RUN_STATUS_RUNNING', workspaces: [{ workspaceFolderAbsoluteUri: 'file:///c:/w/a' }], nonTopLevel: true },
+      nonTopMeta: { status: 'CASCADE_RUN_STATUS_RUNNING', workspaces: [{ workspaceFolderAbsoluteUri: 'file:///c:/w/a' }], trajectoryMetadata: { nonTopLevel: true } },
+    },
+  }, 'win32');
+  assert.equal(convs.get('cliTop').isCli, true);
+  assert.equal(raw.get('panelTop').isCli, undefined);
+  assert.equal(raw.get('cliBySource').isCli, true);
+  assert.equal(raw.get('cliByDir').isCli, true);
+  assert.equal(raw.get('nonTopTop').nonTopLevel, true);
+  assert.equal(raw.get('nonTopMeta').nonTopLevel, true);
+
+  const selected = helpers.selectActiveAgyConversations(raw, 'c:/w/a', 'win32', new Set(['cliBySource', 'nonTopTop']));
+  assert.deepEqual(selected.map((x) => x.id).sort(), ['cliBySource', 'panelTop']);
+  assert.equal(selected.find((x) => x.id === 'cliBySource').open, true, 'open tab CLI session remains selectable');
+  assert.equal(selected.some((x) => x.id === 'cliByDir'), false, 'unopened CLI session must not adopt as panel');
+  assert.equal(selected.some((x) => x.id === 'nonTopTop'), false, 'nonTopLevel must never adopt even if open');
+  assert.equal(selected.some((x) => x.id === 'nonTopMeta'), false, 'nonTopLevel metadata must never adopt');
+});

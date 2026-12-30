@@ -1128,9 +1128,11 @@ function selectActiveAgyConversations(all, root, platform = process.platform, op
   for (const [id, conv] of all.entries()) {
     if (!conv || conv.killed) continue;
     // Never adopt known swarm workers or workspace child conversations, even when open in a tab.
+    if (conv.nonTopLevel) continue;
     if (isWorker(id)) continue;
     if ((parentOf(id, conv) || conv.root) && hasWorkspaceAncestor(id, conv)) continue;
     const open = hasOpen(id);
+    if (conv.isCli && !open) continue;
     const isDiskKilled = Boolean(killedIds && killedIds.has(id));
     if (isDiskKilled && !open) continue;
     const active = Boolean(!isDiskKilled && (conv.running || conv.waiting || hasDiskActiveInSubtree(id, diskActive, extraLinks, all, killedIds)));

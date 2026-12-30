@@ -579,3 +579,45 @@ test('syncActiveTabs suppresses disk-killed workers from top-level adopt and sca
   assert.equal(h2.calls.adopted.length, 0, 'disk-killed worker with transient RPC running=true must not adopt top-level');
   assert.equal(h2.calls.attached.filter((a) => a.id === 61).length, 0, 'disk-killed worker with transient RPC running=true must not wake/attach coordinator');
 });
+
+test('syncActiveTabs respects Antigravity session kind for terminal vs panel adoption', async (t) => {
+  const proj = fs.mkdtempSync(path.join(scratch, 'sync-agy-kind-'));
+  const h = makeHarness(t, {
+    root: proj,
+    gsData: new Map([['antigravityPanelAgreed', true]]),
+    discoverSessions: [
+      { provider: 'antigravity', session_id: 'conv-cli-1', kind: 'cli', pid: 4242, status: 'running', title: 'CLI session' },
+      { provider: 'antigravity', session_id: 'conv-panel-1', kind: 'panel', status: 'running', title: 'Panel session' },
+    ],
+  });
+  h.client.agyPanel.conversations = async () => { throw new Error('server unavailable'); };
+  await h.wait(120);
+
+  const cliAdopt = h.calls.adopted.find((a) => a.includes('conv-cli-1'));
+  const panelAdopt = h.calls.adopted.find((a) => a.includes('conv-panel-1'));
+  assert.ok(cliAdopt, 'CLI session must be adopted');
+  assert.equal(cliAdopt[cliAdopt.indexOf('--place') + 1], 'terminal');
+  assert.equal(cliAdopt[cliAdopt.indexOf('--pid') + 1], '4242');
+  assert.ok(panelAdopt, 'panel session must be adopted');
+  assert.equal(panelAdopt[panelAdopt.indexOf('--place') + 1], 'panel');
+  assert.equal(h.calls.attached.length, 1, 'only the panel session should attach a panel owner');
+  assert.ok(h.calls.attached[0].child.asked.some((m) => m.conversation === 'conv-panel-1'), 'attached owner should receive conv-panel-1');
+});
+
+test('syncActiveTabs excludes CLI-sourced and nonTopLevel trajectories from IDE hub RPC', async (t) => {
+  const agy = require('../antigravity.js');
+  const proj = fs.mkdtempSync(path.join(scratch, 'sync-agy-filter-'));
+  const normProj = agy.normalFolder(proj, process.platform);
+  const h = makeHarness(t, {
+    root: proj,
+    gsData: new Map([['antigravityPanelAgreed', true]]),
+    agyConversations: new Map([
+      ['conv-cli-rpc', { running: true, waiting: false, killed: false, isCli: true, folders: [normProj], title: 'CLI RPC' }],
+      ['conv-nontop-rpc', { running: true, waiting: false, killed: false, nonTopLevel: true, folders: [normProj], title: 'Subagent RPC' }],
+      ['conv-panel-rpc', { running: true, waiting: false, killed: false, folders: [normProj], title: 'Panel RPC' }],
+    ]),
+  });
+  await h.wait(120);
+  const adoptedIds = h.calls.adopted.map((a) => a[a.indexOf('--session') + 1]);
+  assert.deepEqual(adoptedIds, ['conv-panel-rpc']);
+});

@@ -207,7 +207,7 @@ fn discover_sessions_inner<F: Fn(u32) -> bool + Sync>(
         report.truncated |= sub.truncated;
         report.warnings.extend(sub.warnings);
     }
-    for batch in [b_claude, b_grok, b_agy, b_proc, b_codex] {
+    for batch in [b_claude, b_grok, b_proc, b_agy, b_codex] {
         for item in batch { if seen.insert((item.provider, item.session_id.clone())) { report.sessions.push(item); } }
     }
 
@@ -245,6 +245,10 @@ fn key_inside(root: &str, cand: &str) -> bool {
     if cand == root { return true; }
     if root == "/" { return cand.starts_with('/'); }
     cand.starts_with(root) && cand.as_bytes().get(root.len()) == Some(&b'/')
+}
+
+pub(crate) fn same_norm_path(a: &Path, b: &Path) -> bool {
+    norm_path(a) == norm_path(b)
 }
 
 fn norm_path(path: &Path) -> String {
@@ -412,6 +416,19 @@ fn is_codex_non_interactive(args: &[std::borrow::Cow<'_, str>]) -> bool {
     matches!(args.get(i).map(|s| s.as_ref()), Some("exec" | "review"))
 }
 
+fn is_agy_daemon(args: &[std::borrow::Cow<'_, str>]) -> bool {
+    fn base_of(s: &str) -> &str { s.rsplit(['/', '\\']).next().unwrap_or(s) }
+    args.iter().any(|a| {
+        let s = a.as_ref();
+        matches!(s, "--hub" | "--daemon" | "daemon")
+            || s.starts_with("--hub-port")
+            || {
+                let b = base_of(s);
+                b == "language_server" || b.starts_with("language_server_")
+            }
+    })
+}
+
 fn scan_proc(
     repo: &RepoMatcher, cfg: &DiscoverConfig, agy_workers: &HashMap<String, crate::agy_swarm::SwarmWorkerLink>,
     grok_seen: &mut HashSet<String>, agy_seen: &mut HashSet<String>, report: &mut DiscoverReport,
@@ -422,6 +439,8 @@ fn scan_proc(
     let fallback = proc_dir != Path::new("/proc");
     let started = Instant::now();
     let (mut codex_procs, mut out, mut pids_seen) = (Vec::new(), Vec::new(), 0usize);
+    type AgyStoreFilter = (Arc<Vec<AgySummaryRow>>, HashSet<String>);
+    let mut agy_store_cache: HashMap<PathBuf, Option<AgyStoreFilter>> = HashMap::new();
 
     for entry in entries.flatten() {
         let Some(pid_name) = entry.file_name().to_str().map(str::to_owned) else { continue };
@@ -445,6 +464,7 @@ fn scan_proc(
         let args: Vec<_> = raw_cmd.split(|&b| b == 0).filter(|s| !s.is_empty()).map(String::from_utf8_lossy).collect();
         let Some(kind) = classify_proc(&comm, &args) else { continue };
         if kind == FoundProvider::Codex && is_codex_non_interactive(&args) { continue; }
+        if kind == FoundProvider::Antigravity && is_agy_daemon(&args) { continue; }
         let Some(cwd) = read_proc_link(&pdir.join("cwd"), fallback) else { continue };
         if !repo.matches(&cwd) { continue; }
         if kind == FoundProvider::Codex {
@@ -471,15 +491,43 @@ fn scan_proc(
                     || (!cfg.agy_stores.contains(&store)
                         && crate::agy_swarm::coordinator_of(std::slice::from_ref(&store), &cid).is_some());
                 if is_worker { continue; }
+                let mut agy_title = None;
+                let mut agy_row_state: Option<(bool, bool, bool)> = None;
+                if let Some((rows, child_ids)) = agy_store_cache
+                    .entry(store.clone())
+                    .or_insert_with(|| load_agy_store_filter(&store))
+                    .as_ref()
+                {
+                    if child_ids.contains(&cid) { continue; }
+                    if let Some(row) = rows.iter().find(|r| r.id == cid) {
+                        if row.killed || row.non_top_level || row.parent.is_some() { continue; }
+                        if !row.workspaces.is_empty() && !row.workspaces.iter().any(|p| repo.matches(p)) { continue; }
+                        agy_title = row.title.clone();
+                        agy_row_state = Some((row.busy, row.waiting, row.explicit_idle));
+                    }
+                }
                 let tx = agy_transcript_file(&store, &cid);
                 let swarm_sum = crate::agy_swarm::load_summary(&store, &cid);
                 let status = match &swarm_sum {
                     Some(sum) if sum.state == "needs_user" => FoundStatus::NeedsInput,
                     Some(sum) if crate::agy_swarm::is_active(sum) => FoundStatus::Running,
-                    _ => tx.as_deref().and_then(agy_transcript_status).unwrap_or(FoundStatus::Running),
+                    _ => match agy_row_state {
+                        Some((_, true, _)) => FoundStatus::NeedsInput,
+                        Some((true, false, _)) => FoundStatus::Running,
+                        Some((false, false, explicit_idle)) => {
+                            let tx_st = tx.as_deref().and_then(agy_transcript_status);
+                            match tx_st {
+                                Some(FoundStatus::Running)
+                                    if explicit_idle && !tx.as_deref().is_some_and(|p| is_recent_file(p, now_u64(), 15)) => FoundStatus::Review,
+                                Some(st) => st,
+                                None => FoundStatus::Review,
+                            }
+                        }
+                        None => tx.as_deref().and_then(agy_transcript_status).unwrap_or(FoundStatus::Running),
+                    },
                 };
                 let mut s = FoundSession::new(FoundProvider::Antigravity, cid, pid, cwd.clone(), status);
-                s.config_dir = Some(store); s.transcript = tx; s.proc_start = read_proc_start_ticks(&pdir, &pid_name);
+                s.config_dir = Some(store); s.title = agy_title; s.transcript = tx; s.kind = Some("cli".to_owned()); s.proc_start = read_proc_start_ticks(&pdir, &pid_name);
                 out.push(s);
             }
         }
@@ -857,7 +905,26 @@ struct AgySummaryStamp {
 #[derive(Clone, Debug)]
 struct AgySummaryRow {
     id: String, title: Option<String>, busy: bool, waiting: bool, killed: bool,
-    parent: Option<String>, workspaces: Vec<PathBuf>,
+    explicit_idle: bool, non_top_level: bool, is_cli: bool, parent: Option<String>, workspaces: Vec<PathBuf>,
+    preview: String, last_modified: Option<i64>, last_user_input: Option<i64>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AgySummaryState {
+    pub explicit_idle: bool,
+    pub busy: bool,
+    pub waiting: bool,
+    pub killed: bool,
+    pub last_user_input: Option<i64>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AgySummaryPrompt {
+    pub id: String,
+    pub preview: String,
+    pub workspaces: Vec<PathBuf>,
+    pub last_modified: Option<i64>,
+    pub last_user_input: Option<i64>,
 }
 
 #[derive(Clone, Debug)]
@@ -1020,48 +1087,176 @@ fn load_agy_summaries(db: &Path, report: &mut DiscoverReport) -> Option<(Arc<Vec
     let mut stmt = sqlite.conn.prepare(
         "SELECT conversation_id, title, status, COALESCE(not_fully_idle, 0), workspace_uris, \
                 COALESCE(killed, 0), COALESCE(has_waiting_steps, 0), \
-                COALESCE(NULLIF(parent_conversation_id, ''), NULLIF(spawner_conversation_id, ''), '') \
+                COALESCE(NULLIF(parent_conversation_id, ''), NULLIF(spawner_conversation_id, ''), ''), \
+                COALESCE(preview, ''), COALESCE(last_modified_time, ''), COALESCE(last_user_input_time, ''), \
+                COALESCE(non_top_level, 0), COALESCE(source, ''), COALESCE(app_data_dir, '') \
          FROM conversation_summaries LIMIT ?1",
     ).or_else(|_| sqlite.conn.prepare(
         "SELECT conversation_id, title, status, COALESCE(not_fully_idle, 0), workspace_uris, \
-                COALESCE(killed, 0), 0, COALESCE(parent_conversation_id, '') \
+                COALESCE(killed, 0), COALESCE(has_waiting_steps, 0), \
+                COALESCE(NULLIF(parent_conversation_id, ''), NULLIF(spawner_conversation_id, ''), ''), \
+                COALESCE(preview, ''), COALESCE(last_modified_time, ''), COALESCE(last_user_input_time, ''), \
+                0, '', '' \
          FROM conversation_summaries LIMIT ?1",
     )).or_else(|_| sqlite.conn.prepare(
-        "SELECT conversation_id, title, status, 0, workspace_uris, 0, 0, '' \
+        "SELECT conversation_id, title, status, COALESCE(not_fully_idle, 0), workspace_uris, \
+                COALESCE(killed, 0), COALESCE(has_waiting_steps, 0), \
+                COALESCE(NULLIF(parent_conversation_id, ''), NULLIF(spawner_conversation_id, ''), ''), \
+                '', '', '', \
+                COALESCE(non_top_level, 0), COALESCE(source, ''), COALESCE(app_data_dir, '') \
+         FROM conversation_summaries LIMIT ?1",
+    )).or_else(|_| sqlite.conn.prepare(
+        "SELECT conversation_id, title, status, COALESCE(not_fully_idle, 0), workspace_uris, \
+                COALESCE(killed, 0), COALESCE(has_waiting_steps, 0), \
+                COALESCE(NULLIF(parent_conversation_id, ''), NULLIF(spawner_conversation_id, ''), ''), \
+                '', '', '', 0, '', '' \
+         FROM conversation_summaries LIMIT ?1",
+    )).or_else(|_| sqlite.conn.prepare(
+        "SELECT conversation_id, title, status, COALESCE(not_fully_idle, 0), workspace_uris, \
+                COALESCE(killed, 0), 0, COALESCE(parent_conversation_id, ''), '', '', '', 0, '', '' \
+         FROM conversation_summaries LIMIT ?1",
+    )).or_else(|_| sqlite.conn.prepare(
+        "SELECT conversation_id, title, status, 0, workspace_uris, 0, 0, '', '', '', '', 0, '', '' \
          FROM conversation_summaries LIMIT ?1",
     )).ok()?;
+    struct RawAgyRow {
+        id: String, title: String, status_str: String, not_idle: i64, uris_json: String,
+        killed_i: i64, waiting_i: i64, raw_parent: String, preview: String, raw_mod: String,
+        raw_input: String, non_top_level_i: i64, source: String, app_data_dir: String,
+    }
     let limit = (MAX_SCAN_ENTRIES + 1) as i64;
-    let rows = stmt.query_map([limit], |r| Ok((
-        r.get::<_, Option<String>>(0)?.unwrap_or_default(), r.get::<_, Option<String>>(1)?.unwrap_or_default(),
-        r.get::<_, Option<String>>(2)?.unwrap_or_default(), r.get::<_, Option<i64>>(3)?.unwrap_or(0),
-        r.get::<_, Option<String>>(4)?.unwrap_or_default(), r.get::<_, Option<i64>>(5)?.unwrap_or(0),
-        r.get::<_, Option<i64>>(6)?.unwrap_or(0), r.get::<_, Option<String>>(7)?.unwrap_or_default(),
-    ))).ok()?;
+    let rows = stmt.query_map([limit], |r| Ok(RawAgyRow {
+        id: r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+        title: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+        status_str: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+        not_idle: r.get::<_, Option<i64>>(3)?.unwrap_or(0),
+        uris_json: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+        killed_i: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+        waiting_i: r.get::<_, Option<i64>>(6)?.unwrap_or(0),
+        raw_parent: r.get::<_, Option<String>>(7)?.unwrap_or_default(),
+        preview: r.get::<_, Option<String>>(8)?.unwrap_or_default(),
+        raw_mod: r.get::<_, Option<String>>(9)?.unwrap_or_default(),
+        raw_input: r.get::<_, Option<String>>(10)?.unwrap_or_default(),
+        non_top_level_i: r.get::<_, Option<i64>>(11)?.unwrap_or(0),
+        source: r.get::<_, Option<String>>(12)?.unwrap_or_default(),
+        app_data_dir: r.get::<_, Option<String>>(13)?.unwrap_or_default(),
+    })).ok()?;
 
     let (mut parsed, mut truncated) = (Vec::new(), false);
-    for (scanned, (id, title, status_str, not_idle, uris_json, killed_i, waiting_i, raw_parent)) in rows.flatten().enumerate() {
+    for (scanned, raw) in rows.flatten().enumerate() {
         if scanned >= MAX_SCAN_ENTRIES { truncated = true; break; }
-        if !valid_session_id(&id) { continue; }
-        let parent = (!raw_parent.trim().is_empty() && raw_parent.trim() != id && valid_session_id(raw_parent.trim()))
-            .then(|| raw_parent.trim().to_owned())
-            .or_else(|| extra_parents.remove(&id));
-        let workspaces: Vec<PathBuf> = serde_json::from_str::<Vec<String>>(&uris_json).unwrap_or_default().into_iter().filter_map(|u| parse_workspace_uri(&u)).collect();
-        let up = status_str.to_ascii_uppercase();
-        let killed = killed_i != 0;
-        let waiting = !killed && (waiting_i != 0 || up.contains("WAIT"));
-        let busy = !killed && (waiting || not_idle != 0 || up.contains("RUNNING") || up.contains("BUSY") || up.contains("CANCELING"));
-        parsed.push(AgySummaryRow { id, title: (!title.trim().is_empty()).then(|| title.trim().to_owned()), busy, waiting, killed, parent, workspaces });
+        if !valid_session_id(&raw.id) { continue; }
+        let parent = (!raw.raw_parent.trim().is_empty() && raw.raw_parent.trim() != raw.id && valid_session_id(raw.raw_parent.trim()))
+            .then(|| raw.raw_parent.trim().to_owned())
+            .or_else(|| extra_parents.remove(&raw.id));
+        let workspaces: Vec<PathBuf> = serde_json::from_str::<Vec<String>>(&raw.uris_json).unwrap_or_default().into_iter().filter_map(|u| parse_workspace_uri(&u)).collect();
+        let up = raw.status_str.to_ascii_uppercase();
+        let killed = raw.killed_i != 0;
+        let waiting = !killed && (raw.waiting_i != 0 || up.contains("WAIT"));
+        let busy = !killed && (waiting || raw.not_idle != 0 || up.contains("RUNNING") || up.contains("BUSY") || up.contains("CANCELING"));
+        let explicit_idle = !killed && !busy && !waiting && up.contains("IDLE");
+        let non_top_level = raw.non_top_level_i != 0;
+        let is_cli = raw.source.eq_ignore_ascii_case("CORTEX_TRAJECTORY_SOURCE_CLI") || raw.app_data_dir.eq_ignore_ascii_case("antigravity-cli");
+        let last_modified = crate::util::time::parse_iso8601_secs(&raw.raw_mod);
+        let last_user_input = crate::util::time::parse_iso8601_secs(&raw.raw_input);
+        parsed.push(AgySummaryRow {
+            id: raw.id, title: (!raw.title.trim().is_empty()).then(|| raw.title.trim().to_owned()), busy, waiting, killed,
+            explicit_idle, non_top_level, is_cli, parent, workspaces, preview: raw.preview, last_modified, last_user_input,
+        });
     }
     // Include any conversation_parents edges whose child was not in the summaries table slice.
     for (cid, pid) in extra_parents {
         if parsed.len() >= MAX_SCAN_ENTRIES { break; }
         if !parsed.iter().any(|r| r.id == cid) {
-            parsed.push(AgySummaryRow { id: cid, title: None, busy: false, waiting: false, killed: false, parent: Some(pid), workspaces: Vec::new() });
+            parsed.push(AgySummaryRow {
+                id: cid, title: None, busy: false, waiting: false, killed: false,
+                explicit_idle: false, non_top_level: true, is_cli: false, parent: Some(pid), workspaces: Vec::new(),
+                preview: String::new(), last_modified: None, last_user_input: None,
+            });
         }
     }
     let rows = Arc::new(parsed);
     if let Ok(mut g) = cache.lock() { if g.len() >= MAX_SUMMARY_CACHE_ENTRIES { g.clear(); } g.insert(db.to_path_buf(), CachedAgySummaries { stamp, rows: Arc::clone(&rows), truncated }); }
     Some((rows, truncated))
+}
+
+fn load_agy_store_filter(store: &Path) -> Option<(Arc<Vec<AgySummaryRow>>, HashSet<String>)> {
+    let db = store.join("conversation_summaries.db");
+    if !db.is_file() { return None; }
+    let mut ignored = DiscoverReport::default();
+    let (rows, _) = load_agy_summaries(&db, &mut ignored)?;
+    let mut child_ids = HashSet::new();
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut queue: std::collections::VecDeque<(String, usize)> = rows.iter()
+        .map(|r| { visited.insert(r.id.clone()); (r.id.clone(), 0usize) })
+        .collect();
+    while let Some((cur, depth)) = queue.pop_front() {
+        if depth >= MAX_AGY_TREE_DEPTH || visited.len() >= MAX_SCAN_ENTRIES * 2 { continue; }
+        for (cid, link) in agy_disk_children(store, &cur).iter() {
+            child_ids.insert(cid.clone());
+            if link.killed { continue; }
+            if visited.len() < MAX_SCAN_ENTRIES * 2 && visited.insert(cid.clone()) {
+                queue.push_back((cid.clone(), depth + 1));
+            }
+        }
+    }
+    Some((rows, child_ids))
+}
+
+/// Returns the parent conversation ID recorded in `conversation_summaries.db` (or
+/// `conversation_parents`) for `session`, if any.
+pub(crate) fn agy_parent_of(stores: &[PathBuf], session: &str) -> Option<String> {
+    if !valid_session_id(session) { return None; }
+    for store in stores {
+        let db = store.join("conversation_summaries.db");
+        if !db.is_file() { continue; }
+        let mut ignored = DiscoverReport::default();
+        let Some((rows, _)) = load_agy_summaries(&db, &mut ignored) else { continue };
+        if let Some(parent) = rows.iter().find(|r| r.id == session).and_then(|r| r.parent.clone()) {
+            return Some(parent);
+        }
+    }
+    None
+}
+
+/// Read-only cached conversation summary previews from `conversation_summaries.db`, used by
+/// `agy.rs` as a fallback when a retried session's `transcript.jsonl` no longer starts at step 0.
+pub(crate) fn agy_summary_prompts_for(store: &Path) -> Vec<AgySummaryPrompt> {
+    let db = store.join("conversation_summaries.db");
+    if !db.is_file() { return Vec::new(); }
+    let mut ignored = DiscoverReport::default();
+    let Some((rows, _)) = load_agy_summaries(&db, &mut ignored) else { return Vec::new() };
+    rows.iter().map(|r| AgySummaryPrompt {
+        id: r.id.clone(),
+        preview: r.preview.clone(),
+        workspaces: r.workspaces.clone(),
+        last_modified: r.last_modified,
+        last_user_input: r.last_user_input,
+    }).collect()
+}
+
+/// Read-only cached summary state for one conversation in `store/conversation_summaries.db`.
+pub(crate) fn agy_summary_state_for(store: &Path, session: &str) -> Option<AgySummaryState> {
+    if !valid_session_id(session) { return None; }
+    let db = store.join("conversation_summaries.db");
+    if !db.is_file() { return None; }
+    let mut ignored = DiscoverReport::default();
+    let (rows, _) = load_agy_summaries(&db, &mut ignored)?;
+    let row = rows.iter().find(|r| r.id == session)?;
+    Some(AgySummaryState {
+        explicit_idle: row.explicit_idle,
+        busy: row.busy,
+        waiting: row.waiting,
+        killed: row.killed,
+        last_user_input: row.last_user_input,
+    })
+}
+
+/// Reads the trailing transcript status and mtime (Unix seconds) for one Antigravity conversation.
+pub(crate) fn agy_transcript_status_of(store: &Path, session: &str) -> Option<(FoundStatus, u64)> {
+    let tx = agy_transcript_file(store, session)?;
+    let mtime = fs::metadata(&tx).ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_secs();
+    agy_transcript_status(&tx).map(|st| (st, mtime))
 }
 
 /// Read-only cached `(children_by_parent, status_by_id)` from `conversation_summaries.db` and
@@ -1187,9 +1382,10 @@ fn agy_summaries_immutable(
             cur = parent_of.get(p).map(String::as_str);
         }
     }
+    let is_cli_store = store.file_name().is_some_and(|n| n == "antigravity-cli");
     let mut out = Vec::new();
     for row in rows.iter() {
-        if row.killed || parent_of.contains_key(&row.id) || agy_workers.contains_key(&row.id) || row.workspaces.is_empty() { continue; }
+        if row.killed || row.non_top_level || parent_of.contains_key(&row.id) || agy_workers.contains_key(&row.id) || row.workspaces.is_empty() || (!is_cli_store && row.is_cli) { continue; }
         let Some(cwd) = row.workspaces.iter().find(|p| repo.matches(p)).cloned() else { continue };
         let tx = agy_transcript_file(store, &row.id);
         let swarm_sum = crate::agy_swarm::load_summary(store, &row.id);
@@ -1203,6 +1399,7 @@ fn agy_summaries_immutable(
         if !busy && !waiting { continue; }
         let mut s = FoundSession::new(FoundProvider::Antigravity, row.id.clone(), pid, cwd, if waiting { FoundStatus::NeedsInput } else { FoundStatus::Running });
         s.config_dir = Some(store.to_path_buf()); s.title = row.title.clone(); s.transcript = tx;
+        s.kind = Some(if is_cli_store || row.is_cli { "cli" } else { "panel" }.to_owned());
         out.push(s);
     }
     out
@@ -1229,16 +1426,23 @@ fn agy_last_conversations_fallback(
         };
         matches!(status, FoundStatus::Running | FoundStatus::NeedsInput).then(|| {
             let mut s = FoundSession::new(FoundProvider::Antigravity, id.to_owned(), pid, cwd, status);
-            s.config_dir = Some(store.to_path_buf()); s.transcript = Some(tx); s
+            s.config_dir = Some(store.to_path_buf()); s.transcript = Some(tx);
+            s.kind = Some(if store.file_name().is_some_and(|n| n == "antigravity-cli") { "cli" } else { "panel" }.to_owned());
+            s
         })
     }).collect()
 }
 
 fn parse_agy_conv_path(path: &Path) -> Option<(String, PathBuf)> {
-    let id = path.file_name()?.to_str()?.strip_suffix(".db").filter(|s| valid_session_id(s))?;
-    let conv_dir = path.parent()?;
-    if conv_dir.file_name()?.to_str()? != "conversations" { return None; }
-    Some((id.to_owned(), conv_dir.parent()?.to_path_buf()))
+    let name = path.file_name()?.to_str()?;
+    let parent = path.parent()?;
+    let id = match parent.file_name()?.to_str()? {
+        "conversations" => name.strip_suffix(".db")?,
+        "presence" => name.strip_suffix(".lock")?,
+        _ => return None,
+    };
+    if !valid_session_id(id) { return None; }
+    Some((id.to_owned(), parent.parent()?.to_path_buf()))
 }
 
 fn agy_transcript_file(store: &Path, id: &str) -> Option<PathBuf> {
@@ -1425,6 +1629,21 @@ mod tests {
     }
 
     #[test]
+    fn is_agy_daemon_filters_hub_daemon_and_language_server() {
+        fn cows<'a>(xs: &[&'a str]) -> Vec<std::borrow::Cow<'a, str>> {
+            xs.iter().map(|s| std::borrow::Cow::Borrowed(*s)).collect()
+        }
+        assert!(is_agy_daemon(&cows(&["/usr/bin/agy", "--hub", "--hub-port=33283", "--app_data_dir=antigravity"])));
+        assert!(is_agy_daemon(&cows(&["agy", "--hub-port=1234"])));
+        assert!(is_agy_daemon(&cows(&["agy", "--daemon"])));
+        assert!(is_agy_daemon(&cows(&["agy", "daemon"])));
+        assert!(is_agy_daemon(&cows(&["/opt/antigravity/language_server_linux_x64"])));
+        assert!(!is_agy_daemon(&cows(&["agy"])));
+        assert!(!is_agy_daemon(&cows(&["agy", "--model=gemini-4-neon"])));
+        assert!(!is_agy_daemon(&cows(&["agy", "--conversation=11111111-1111-4111-8111-111111111111"])));
+    }
+
+    #[test]
     fn for_machine_uses_entomatica_home_for_managed_sign_ins() {
         let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().unwrap();
@@ -1440,5 +1659,73 @@ mod tests {
         assert!(cfg.claude_dirs.contains(&claude_acc), "{:?}", cfg.claude_dirs);
         assert!(cfg.codex_homes.contains(&codex_acc), "{:?}", cfg.codex_homes);
         assert!(cfg.grok_homes.contains(&grok_acc), "{:?}", cfg.grok_homes);
+    }
+
+    #[test]
+    fn parse_agy_conv_path_matches_db_and_presence_lock() {
+        let db = Path::new("/tmp/store/conversations/11111111-1111-4111-8111-111111111111.db");
+        let lk = Path::new("/tmp/store/presence/22222222-2222-4222-8222-222222222222.lock");
+        let other = Path::new("/tmp/store/other/33333333-3333-4333-8333-333333333333.lock");
+        assert_eq!(parse_agy_conv_path(db), Some(("11111111-1111-4111-8111-111111111111".into(), PathBuf::from("/tmp/store"))));
+        assert_eq!(parse_agy_conv_path(lk), Some(("22222222-2222-4222-8222-222222222222".into(), PathBuf::from("/tmp/store"))));
+        assert_eq!(parse_agy_conv_path(other), None);
+        assert_eq!(parse_agy_conv_path(Path::new("/tmp/store/presence/bad..id.lock")), None);
+    }
+
+    #[test]
+    fn scan_proc_discovers_idle_agy_with_presence_lock_as_review() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("repo");
+        fs::create_dir_all(&proj).unwrap();
+        let store = tmp.path().join("user").join(".gemini").join("antigravity-cli");
+        fs::create_dir_all(&store).unwrap();
+        let uri_of = |p: &Path| {
+            let s = p.to_string_lossy().replace('\\', "/");
+            if s.starts_with('/') { format!("file://{s}") } else { format!("file:///{s}") }
+        };
+        let cid = "44444444-4444-4444-8444-444444444444";
+        let conn = Connection::open(store.join("conversation_summaries.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT '',
+                not_fully_idle INTEGER NOT NULL DEFAULT 0,
+                workspace_uris TEXT NOT NULL DEFAULT '[]',
+                killed INTEGER NOT NULL DEFAULT 0,
+                has_waiting_steps INTEGER NOT NULL DEFAULT 0,
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                spawner_conversation_id TEXT NOT NULL DEFAULT '',
+                non_top_level INTEGER NOT NULL DEFAULT 0,
+                source TEXT NOT NULL DEFAULT '',
+                app_data_dir TEXT NOT NULL DEFAULT ''
+            );",
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1,'Idle CLI','CASCADE_RUN_STATUS_IDLE',0,?2,0,0,'','',0,'CORTEX_TRAJECTORY_SOURCE_CLI','antigravity-cli')",
+            rusqlite::params![cid, serde_json::to_string(&[uri_of(&proj)]).unwrap()],
+        ).unwrap();
+        drop(conn);
+        let tr = store.join("brain").join(cid).join(".system_generated").join("logs").join("transcript.jsonl");
+        fs::create_dir_all(tr.parent().unwrap()).unwrap();
+        fs::write(&tr, format!("{}\n", serde_json::json!({ "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Done." }))).unwrap();
+
+        let proc_dir = tmp.path().join("fake-proc");
+        let pdir = proc_dir.join("9100");
+        fs::create_dir_all(pdir.join("fd")).unwrap();
+        fs::write(pdir.join("comm"), "agy\n").unwrap();
+        fs::write(pdir.join("cmdline"), b"agy\0").unwrap();
+        fs::write(pdir.join("cwd"), proj.to_string_lossy().as_bytes()).unwrap();
+        fs::write(pdir.join("fd").join("3"), store.join("presence").join(format!("{cid}.lock")).to_string_lossy().as_bytes()).unwrap();
+
+        let mut cfg = DiscoverConfig::default();
+        cfg.agy_stores.push(store);
+        cfg.proc_dir = Some(proc_dir);
+        let report = discover_sessions_with_liveness(&proj, &cfg, &HashSet::new(), &Tombstones::new(), |_| false);
+        assert_eq!(report.sessions.len(), 1);
+        assert_eq!(report.sessions[0].session_id, cid);
+        assert_eq!(report.sessions[0].status, FoundStatus::Review);
+        assert_eq!(report.sessions[0].kind.as_deref(), Some("cli"));
+        assert_eq!(report.sessions[0].title.as_deref(), Some("Idle CLI"));
     }
 }

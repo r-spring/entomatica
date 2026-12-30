@@ -17,6 +17,25 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const CHUNK: u64 = 16 << 20;
 const FIRST: u64 = 1 << 20;
+const LOG_SCAN: u64 = 256 << 10;
+const TAIL_SCAN: u64 = 256 << 10;
+const MAX_SKIP_CACHE: usize = 4096;
+
+pub fn strip_mode_prefix(prompt: &str) -> &str {
+    let mut rest = prompt.trim_start();
+    while rest.starts_with('/') {
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let cmd = &rest[..end];
+        if !cmd.eq_ignore_ascii_case("/goal") && !cmd.eq_ignore_ascii_case("/swarm") { break; }
+        rest = rest[end..].trim_start();
+    }
+    rest
+}
+
+fn valid_conversation_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
 
 fn gemini_dir(sub: &str) -> Option<PathBuf> { crate::home::user().ok().map(|h| h.join(".gemini").join(sub)) }
 pub fn store() -> Option<PathBuf> { gemini_dir("antigravity-cli") }
@@ -32,9 +51,7 @@ pub struct Seen { length: u64, modified: Option<SystemTime> }
 pub struct Read { pub events: Vec<Event>, pub position: u64, pub seen: Seen }
 
 pub fn transcript(root: &Path, conversation: &str) -> Option<PathBuf> {
-    let ok = !conversation.is_empty() && conversation.len() <= 128
-        && conversation.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-    ok.then(|| root.join("brain").join(conversation).join(".system_generated").join("logs").join("transcript.jsonl"))
+    valid_conversation_id(conversation).then(|| root.join("brain").join(conversation).join(".system_generated").join("logs").join("transcript.jsonl"))
 }
 
 pub fn read(root: &Path, conversation: &str, position: u64, before: Option<Seen>) -> Option<Read> {
@@ -76,6 +93,28 @@ fn same_prompt(recorded: &str, sent: &str) -> bool {
     near(middle.len()) || near(middle.len() + middle.matches('\n').count())
 }
 
+/// Fallback when Antigravity's middle truncation (`\n<truncated N bytes>\n`) swallowed
+/// `</USER_REQUEST>` because trailing metadata/settings exceeded the 2048-byte tail window.
+fn same_truncated_unclosed_user_request(raw: &str, sent: &str) -> bool {
+    let trimmed = raw.trim_start();
+    if !trimmed.starts_with("<USER_REQUEST>") || raw.contains("</USER_REQUEST>") {
+        return false;
+    }
+    let normalized = trimmed["<USER_REQUEST>".len()..].replace("\r\n", "\n");
+    let body = normalized.trim_start();
+    let Some((head, rest)) = body.split_once("\n<truncated ") else { return false };
+    let Some((gone, _tail)) = rest.split_once(" bytes>\n") else { return false };
+    let head = head.trim_end_matches(['\u{fffd}', '\r']);
+    if head.len() < 1024 { return false; }
+    let Some(remaining) = sent
+        .strip_prefix(head)
+        .or_else(|| head.strip_suffix('\n').and_then(|h| sent.strip_prefix(h)))
+    else {
+        return false;
+    };
+    gone.parse::<usize>().is_ok_and(|g| g.saturating_add(8) >= remaining.len())
+}
+
 #[cfg(test)]
 pub fn begun(root: &Path, prompt: &str, from: i64, to: i64) -> Vec<String> {
     let mut skip = HashMap::new();
@@ -85,9 +124,9 @@ pub fn begun(root: &Path, prompt: &str, from: i64, to: i64) -> Vec<String> {
 pub fn begun_cached(
     root: &Path, prompt: &str, from: i64, to: i64, skip: &mut HashMap<String, (Option<SystemTime>, u64)>,
 ) -> Vec<String> {
-    const MAX_SKIP_CACHE: usize = 4096;
     let Ok(entries) = fs::read_dir(root.join("brain")) else { return Vec::new() };
     let wanted = flat(prompt);
+    let wanted_plain = flat(strip_mode_prefix(prompt));
     let mut found = Vec::new();
     for entry in entries.flatten() {
         let Some(id) = entry.file_name().to_str().map(str::to_owned) else { continue };
@@ -101,7 +140,16 @@ pub fn begun_cached(
         let Some(step) = first_line(&path).and_then(|l| serde_json::from_slice::<Value>(&l).ok()) else { continue };
         if step.get("type").and_then(Value::as_str) != Some("USER_INPUT") { miss(id, stamp); continue; }
         let raw = text(step.get("content"));
-        if !same_prompt(&flat(&unwrap_user_request(&raw)), &wanted) && flat(&raw) != wanted { miss(id, stamp); continue; }
+        let unwrapped = flat(&unwrap_user_request(&raw));
+        let raw_flat = flat(&raw);
+        let matched = same_prompt(&unwrapped, &wanted)
+            || same_truncated_unclosed_user_request(&raw, &wanted)
+            || raw_flat == wanted
+            || (wanted_plain != wanted
+                && (same_prompt(&unwrapped, &wanted_plain)
+                    || same_truncated_unclosed_user_request(&raw, &wanted_plain)
+                    || raw_flat == wanted_plain));
+        if !matched { miss(id, stamp); continue; }
         let at = step.get("created_at").and_then(Value::as_str).and_then(parse_iso8601_secs)
             .or_else(|| meta.created().ok().and_then(seconds))
             .or_else(|| meta.modified().ok().and_then(seconds));
@@ -109,6 +157,232 @@ pub fn begun_cached(
     }
     found.sort();
     found
+}
+
+fn matches_summary_preview(preview: &str, wanted: &str) -> bool {
+    if wanted.is_empty() { return false; }
+    let unwrapped = flat(&unwrap_user_request(preview));
+    let raw = flat(preview);
+    let prefix_ok = |cand: &str| cand.chars().count() >= 100 && wanted.starts_with(cand);
+    same_prompt(&unwrapped, wanted) || raw == wanted || prefix_ok(&unwrapped) || prefix_ok(&raw)
+}
+
+/// Fallback conversation matcher using `conversation_summaries.db` (read-only immutable WAL copy).
+/// Catches retried sessions whose `transcript.jsonl` no longer starts at step 0 with the initial
+/// prompt, while `conversation_summaries.preview` still preserves it.
+pub fn begun_from_summaries(root: &Path, prompt: &str, folder: &Path, from: i64, to: i64) -> Vec<String> {
+    let wanted = flat(prompt);
+    if wanted.is_empty() { return Vec::new(); }
+    let wanted_plain = flat(strip_mode_prefix(prompt));
+    let mut found = Vec::new();
+    for row in crate::discover::agy_summary_prompts_for(root) {
+        if !valid_conversation_id(&row.id) || row.preview.trim().is_empty() { continue; }
+        if !folder.as_os_str().is_empty() && !row.workspaces.is_empty()
+            && !row.workspaces.iter().any(|w| crate::discover::same_norm_path(w, folder))
+        {
+            continue;
+        }
+        let prompt_ok = matches_summary_preview(&row.preview, &wanted)
+            || (wanted_plain != wanted && matches_summary_preview(&row.preview, &wanted_plain));
+        if !prompt_ok { continue; }
+        let at = row.last_user_input.or(row.last_modified).or_else(|| {
+            fs::metadata(root.join("brain").join(&row.id)).ok()
+                .and_then(|m| m.created().ok().or_else(|| m.modified().ok()))
+                .and_then(seconds)
+        });
+        let in_window = at.is_some_and(|t| (from..=to).contains(&t))
+            || row.last_modified.is_some_and(|t| (from..=to).contains(&t));
+        if in_window { found.push(row.id); }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+fn log_pid_and_conversation(text: &str) -> (Option<u32>, Option<String>) {
+    const PID_PREFIX: &str = "Starting language server process with pid ";
+    const CONV_PREFIXES: [&str; 3] = [
+        "Created conversation ",
+        "Starting conversation update stream for ",
+        "Streaming conversation ",
+    ];
+    let (mut pid, mut conv) = (None, None);
+    for line in text.lines() {
+        if pid.is_none() {
+            if let Some(rest) = line.split_once(PID_PREFIX).map(|(_, r)| r.trim_start()) {
+                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Some(n) = digits.parse::<u32>().ok().filter(|&n| n > 0) { pid = Some(n); }
+            }
+        }
+        if conv.is_none() {
+            for prefix in CONV_PREFIXES {
+                if let Some(rest) = line.split_once(prefix).map(|(_, r)| r.trim_start()) {
+                    let token = rest.split_whitespace().next().unwrap_or("");
+                    if valid_conversation_id(token) && token.len() >= 8 {
+                        conv = Some(token.to_owned());
+                        break;
+                    }
+                }
+            }
+        }
+        if pid.is_some() && conv.is_some() { break; }
+    }
+    (pid, conv)
+}
+
+fn read_log_head(path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() { return None; }
+    let mut bytes = Vec::new();
+    File::open(path).ok()?.take(LOG_SCAN).read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Reads an explicit `agy --log-file` and extracts the first conversation ID it created or streamed.
+pub fn conversation_from_log_file(path: &Path) -> Option<String> {
+    let text = read_log_head(path)?;
+    log_pid_and_conversation(&text).1
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn read_fd_target(path: &Path, fallback: bool) -> Option<PathBuf> {
+    if let Ok(target) = fs::read_link(path) {
+        return Some(target);
+    }
+    if fallback {
+        let raw = fs::read_to_string(path).ok()?;
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn conversation_for_pid_in_proc(proc_dir: &Path, root: &Path, pid: u32) -> Option<String> {
+    if pid == 0 { return None; }
+    let fallback = proc_dir != Path::new("/proc");
+    let entries = fs::read_dir(proc_dir.join(pid.to_string()).join("fd")).ok()?;
+    let (mut presence_conv, mut log_path) = (None::<String>, None::<PathBuf>);
+    for entry in entries.flatten() {
+        let Some(target) = read_fd_target(&entry.path(), fallback) else { continue };
+        let Some(file_name) = target.file_name().and_then(|n| n.to_str()) else { continue };
+        let Some(parent) = target.parent() else { continue };
+        let Some(parent_name) = parent.file_name().and_then(|n| n.to_str()) else { continue };
+        let Some(store) = parent.parent() else { continue };
+        if !crate::discover::same_norm_path(store, root) { continue; }
+        match parent_name {
+            "conversations" => {
+                if let Some(id) = file_name.strip_suffix(".db").filter(|s| valid_conversation_id(s)) {
+                    return Some(id.to_owned());
+                }
+            }
+            "presence" if presence_conv.is_none() => {
+                if let Some(id) = file_name.strip_suffix(".lock").filter(|s| valid_conversation_id(s)) {
+                    presence_conv = Some(id.to_owned());
+                }
+            }
+            "log" if log_path.is_none() && file_name.starts_with("cli-") && file_name.ends_with(".log") => {
+                log_path = Some(target);
+            }
+            _ => {}
+        }
+    }
+    presence_conv.or_else(|| log_path.as_deref().and_then(conversation_from_log_file))
+}
+
+#[cfg(target_os = "linux")]
+fn conversation_for_pid_proc(root: &Path, pid: u32) -> Option<String> {
+    conversation_for_pid_in_proc(Path::new("/proc"), root, pid)
+}
+
+/// Returns true if `pid` currently holds `<root>/conversations/<conv>.db` open.
+pub fn pid_has_open_conv_db(root: &Path, pid: u32, conv: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if pid == 0 || !valid_conversation_id(conv) { return false; }
+        let want = format!("{conv}.db");
+        let Ok(entries) = fs::read_dir(Path::new("/proc").join(pid.to_string()).join("fd")) else { return false };
+        for entry in entries.flatten() {
+            let Ok(target) = fs::read_link(entry.path()) else { continue };
+            let Some(file_name) = target.file_name().and_then(|n| n.to_str()) else { continue };
+            if file_name != want { continue; }
+            let Some(parent) = target.parent() else { continue };
+            if parent.file_name().and_then(|n| n.to_str()) != Some("conversations") { continue; }
+            if parent.parent().is_some_and(|store| crate::discover::same_norm_path(store, root)) {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (root, pid, conv);
+        false
+    }
+}
+
+/// Reads at most the last 256 KiB of `transcript.jsonl` and returns the latest terminal/waiting
+/// event (`Ended`, `Error`, or `Waiting`) together with the file length.
+pub fn last_settled_event(root: &Path, conversation: &str) -> Option<(Option<Event>, u64)> {
+    let mut file = File::open(transcript(root, conversation)?).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() { return None; }
+    let len = meta.len();
+    let start = len.saturating_sub(TAIL_SCAN);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(TAIL_SCAN).read_to_end(&mut bytes).ok()?;
+    let slice = if start > 0 {
+        let Some(nl) = bytes.iter().position(|&b| b == b'\n') else { return Some((None, len)) };
+        &bytes[nl + 1..]
+    } else {
+        &bytes[..]
+    };
+    let (events, _) = steps(slice, true);
+    let last = events.into_iter().rev().find(|e| matches!(e, Event::Ended(_) | Event::Error(_) | Event::Waiting(_)));
+    Some((last, len))
+}
+
+/// Finds the Antigravity conversation ID created/streamed by a specific `agy` CLI process PID
+/// from `/proc/<pid>/fd` (on Linux) or `<root>/log/cli-*.log`. Caches log files known to belong
+/// to other PIDs so they are not re-opened on subsequent polls.
+pub fn conversation_for_pid(
+    root: &Path, pid: u32, from: i64, wrong_pid_cache: &mut HashMap<String, Option<u32>>,
+) -> Option<String> {
+    if pid == 0 { return None; }
+    #[cfg(target_os = "linux")]
+    if let Some(conv) = conversation_for_pid_proc(root, pid) {
+        return Some(conv);
+    }
+    let Ok(entries) = fs::read_dir(root.join("log")) else { return None };
+    let mut files: Vec<(Option<SystemTime>, String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
+        if !name.starts_with("cli-") || !name.ends_with(".log") { continue; }
+        if matches!(wrong_pid_cache.get(&name), Some(Some(other)) if *other != pid) { continue; }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+        if meta.file_type().is_symlink() || !meta.is_file() { continue; }
+        let mtime = meta.modified().ok();
+        if mtime.and_then(seconds).is_some_and(|at| at < from) {
+            if wrong_pid_cache.len() < MAX_SKIP_CACHE { wrong_pid_cache.insert(name, Some(0)); }
+            continue;
+        }
+        files.push((mtime, name, path));
+    }
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (_, name, path) in files {
+        let Some(text) = read_log_head(&path) else { continue };
+        let (found_pid, conv) = log_pid_and_conversation(&text);
+        match found_pid {
+            Some(p) if p == pid => return conv,
+            Some(other) if wrong_pid_cache.len() < MAX_SKIP_CACHE => { wrong_pid_cache.insert(name, Some(other)); }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn seconds(time: SystemTime) -> Option<i64> { i64::try_from(time.duration_since(UNIX_EPOCH).ok()?.as_secs()).ok() }
@@ -372,5 +646,218 @@ mod tests {
             "created_at": "2026-12-21T18:52:00Z", "content": "<SYSTEM_MESSAGE>\n<USER_REQUEST>\nFix the bug\n</USER_REQUEST>\n</SYSTEM_MESSAGE>",
         }));
         assert!(begun(root.path(), "Fix the bug", at - 60, at + 60).is_empty());
+    }
+
+    #[test]
+    fn begun_from_summaries_matches_retried_session_truncated_preview_and_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let other_ws = tempfile::tempdir().unwrap();
+        let uri_of = |p: &Path| {
+            let s = p.to_string_lossy().replace('\\', "/");
+            if s.starts_with('/') { format!("file://{s}") } else { format!("file:///{s}") }
+        };
+        let db_path = root.path().join("conversation_summaries.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT,
+                preview TEXT,
+                status TEXT,
+                not_fully_idle INTEGER,
+                workspace_uris TEXT,
+                killed INTEGER,
+                has_waiting_steps INTEGER,
+                parent_conversation_id TEXT,
+                spawner_conversation_id TEXT,
+                last_modified_time TEXT,
+                last_user_input_time TEXT
+            );",
+        ).unwrap();
+        let long_prompt = format!("Fix button layout across every board view {}", "details ".repeat(80));
+        let truncated_preview: String = long_prompt.chars().take(400).collect();
+        let ws_json = serde_json::to_string(&[uri_of(ws.path())]).unwrap();
+        let other_json = serde_json::to_string(&[uri_of(other_ws.path())]).unwrap();
+        for (id, preview, uris, mod_t, in_t) in [
+            ("conv-retried-1111", "Fix button layout", ws_json.as_str(), "2026-01-02 10:05:00+00:00", "2026-01-02 10:01:00+00:00"),
+            ("conv-wrong-ws-2222", "Fix button layout", other_json.as_str(), "2026-01-02 10:05:00+00:00", "2026-01-02 10:01:00+00:00"),
+            ("conv-stale-3333", "Fix button layout", ws_json.as_str(), "2026-01-01 01:00:00+00:00", "2026-01-01 01:00:00+00:00"),
+            ("conv-long-4444", truncated_preview.as_str(), ws_json.as_str(), "2026-01-02 10:02:00+00:00", "2026-01-02 10:01:30+00:00"),
+        ] {
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, '', ?2, 'CASCADE_RUN_STATUS_RUNNING', 1, ?3, 0, 0, '', '', ?4, ?5)",
+                rusqlite::params![id, preview, uris, mod_t, in_t],
+            ).unwrap();
+        }
+        drop(conn);
+        // Transcript on disk starts at step 2 with "retry" — line-1 matching misses it,
+        // while conversation_summaries.db still matches by preview + workspace + time.
+        write_step(root.path(), "conv-retried-1111", json!({
+            "step_index": 2, "type": "USER_INPUT", "created_at": "2026-01-02T10:01:00Z", "content": "<USER_REQUEST>\nretry\n</USER_REQUEST>",
+        }));
+        let from = parse_iso8601_secs("2026-01-02T10:00:00Z").unwrap();
+        let to = parse_iso8601_secs("2026-01-02T10:06:00Z").unwrap();
+        assert!(begun(root.path(), "Fix button layout", from, to).is_empty());
+        assert_eq!(begun_from_summaries(root.path(), "Fix button layout", ws.path(), from, to), vec!["conv-retried-1111"]);
+        assert_eq!(begun_from_summaries(root.path(), "/goal Fix button layout", ws.path(), from, to), vec!["conv-retried-1111"]);
+        assert_eq!(begun_from_summaries(root.path(), &long_prompt, ws.path(), from, to), vec!["conv-long-4444"]);
+    }
+
+    #[test]
+    fn conversation_for_pid_and_explicit_log_file_match_exact_process() {
+        let root = tempfile::tempdir().unwrap();
+        let log_dir = root.path().join("log");
+        fs::create_dir_all(&log_dir).unwrap();
+        fs::write(
+            log_dir.join("cli-20260101_100000.log"),
+            "I0101 10:00:00.000 10 server.go:100] Starting language server process with pid 1111\n\
+             I0101 10:00:01.000 10 server.go:200] Created conversation aaaaaaaa-1111-4000-8000-000000000001 (backend=UNSPECIFIED)\n",
+        ).unwrap();
+        fs::write(
+            log_dir.join("cli-20260101_100001.log"),
+            "I0101 10:00:02.000 10 server.go:100] Starting language server process with pid 2222\n\
+             I0101 10:00:03.000 10 server.go:200] Created conversation bbbbbbbb-2222-4000-8000-000000000002 (backend=UNSPECIFIED)\n\
+             I0101 10:00:04.000 10 server.go:200] Created conversation cccccccc-3333-4000-8000-000000000003 (backend=UNSPECIFIED)\n",
+        ).unwrap();
+        let stream_log = log_dir.join("cli-20260101_100002.log");
+        fs::write(
+            &stream_log,
+            "I0101 10:00:05.000 10 server.go:100] Starting language server process with pid 3333\n\
+             I0101 10:00:06.000 10 server.go:210] Starting conversation update stream for dddddddd-4444-4000-8000-000000000004\n",
+        ).unwrap();
+
+        let mut cache = HashMap::new();
+        assert_eq!(
+            conversation_for_pid(root.path(), 2222, 0, &mut cache).as_deref(),
+            Some("bbbbbbbb-2222-4000-8000-000000000002"),
+        );
+        assert_eq!(
+            conversation_for_pid(root.path(), 3333, 0, &mut HashMap::new()).as_deref(),
+            Some("dddddddd-4444-4000-8000-000000000004"),
+        );
+        assert_eq!(conversation_for_pid(root.path(), 99999, 0, &mut cache), None);
+        assert_eq!(cache.get("cli-20260101_100000.log"), Some(&Some(1111)));
+        assert_eq!(conversation_from_log_file(&stream_log).as_deref(), Some("dddddddd-4444-4000-8000-000000000004"));
+    }
+
+    #[test]
+    fn begun_matches_truncated_user_request_when_closing_tag_is_swallowed() {
+        let root = tempfile::tempdir().unwrap();
+        let at = parse_iso8601_secs("2026-12-21T18:50:00Z").unwrap();
+        let meta_tail = format!(
+            "\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n{}\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\n{}\n</USER_SETTINGS_CHANGE>",
+            "Skill note line.\n".repeat(120),
+            "Setting entry line.\n".repeat(120),
+        );
+        let truncate = |prompt: &str| {
+            let whole = format!("<USER_REQUEST>\n{prompt}{meta_tail}");
+            let (head, tail) = (&whole.as_bytes()[..2048], &whole.as_bytes()[whole.len() - 2048..]);
+            format!("{}\n<truncated {} bytes>\n{}", String::from_utf8_lossy(head), whole.len() - 4096, String::from_utf8_lossy(tail))
+        };
+        let long = format!("Start task.\n{}End task.", "One line of detail.\n".repeat(130));
+        let utf8_long = "é木".repeat(600);
+        // "<USER_REQUEST>\n" (15 bytes) + 2032 bytes + "\n" (1 byte) == 2048 bytes.
+        let boundary = "a".repeat(2032);
+        let short_unclosed = format!(
+            "<USER_REQUEST>\n{}\n<truncated 500 bytes>\n</USER_SETTINGS_CHANGE>",
+            "short ".repeat(50),
+        );
+        for (id, kept) in [
+            ("plain-unclosed", truncate(&long)),
+            ("crlf-unclosed", truncate(&long.replace('\n', "\r\n"))),
+            ("utf8-unclosed", truncate(&utf8_long)),
+            ("boundary-unclosed", truncate(&boundary)),
+            ("short-unclosed", short_unclosed),
+        ] {
+            write_step(root.path(), id, json!({ "type": "USER_INPUT", "created_at": "2026-12-21T18:50:00Z", "content": kept }));
+        }
+        let find = |prompt: &str| begun(root.path(), prompt, at - 60, at + 60);
+        assert_eq!(find(&long), ["crlf-unclosed", "plain-unclosed"]);
+        assert_eq!(find(&format!("/swarm {long}")), ["crlf-unclosed", "plain-unclosed"]);
+        assert_eq!(find(&utf8_long), ["utf8-unclosed"]);
+        assert_eq!(find(&boundary), ["boundary-unclosed"]);
+        // Wrong prefix must not match.
+        assert!(find(&long.replace("Start task.", "Other task.")).is_empty());
+        // Remaining text far longer than the truncated byte count must not match.
+        assert!(find(&format!("{long}{}", "Extra line.\n".repeat(500))).is_empty());
+        // Short (< 1024 bytes) unclosed truncated prefix must not match.
+        assert!(find(&format!("{}tail", "short ".repeat(50))).is_empty());
+    }
+
+    #[test]
+    fn conversation_for_pid_in_proc_handles_db_presence_log_and_root_isolation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("antigravity-cli");
+        let other = tmp.path().join("other-store");
+        let proc_dir = tmp.path().join("proc");
+        let log_dir = root.join("log");
+        fs::create_dir_all(&log_dir).unwrap();
+        let log_file = log_dir.join("cli-20260101_100003.log");
+        fs::write(
+            &log_file,
+            "I0101 10:00:00.000 10 server.go:100] Starting language server process with pid 5003\n\
+             I0101 10:00:01.000 10 server.go:200] Created conversation conv-from-log (backend=UNSPECIFIED)\n",
+        ).unwrap();
+
+        let add_fd = |pid: &str, fd: &str, target: &Path| {
+            let dir = proc_dir.join(pid).join("fd");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(fd), target.to_string_lossy().as_bytes()).unwrap();
+        };
+        // PID 5001: has both presence lock and active conversation DB -> DB wins.
+        add_fd("5001", "3", &root.join("presence").join("conv-old.lock"));
+        add_fd("5001", "4", &root.join("conversations").join("conv-db.db"));
+        // PID 5002: idle CLI holding only presence/<id>.lock.
+        add_fd("5002", "3", &root.join("presence").join("conv-presence.lock"));
+        // PID 5003: only cli-*.log open -> parses log.
+        add_fd("5003", "3", &log_file);
+        // PID 5004: FD points at a different store root -> ignored for root isolation.
+        add_fd("5004", "3", &other.join("conversations").join("conv-other.db"));
+        add_fd("5004", "4", &other.join("presence").join("conv-other.lock"));
+
+        assert_eq!(conversation_for_pid_in_proc(&proc_dir, &root, 5001).as_deref(), Some("conv-db"));
+        assert_eq!(conversation_for_pid_in_proc(&proc_dir, &root, 5002).as_deref(), Some("conv-presence"));
+        assert_eq!(conversation_for_pid_in_proc(&proc_dir, &root, 5003).as_deref(), Some("conv-from-log"));
+        assert_eq!(conversation_for_pid_in_proc(&proc_dir, &root, 5004), None);
+        assert_eq!(conversation_for_pid_in_proc(&proc_dir, &root, 0), None);
+    }
+
+    #[test]
+    fn last_settled_event_reads_small_and_large_transcripts() {
+        let root = tempfile::tempdir().unwrap();
+        // Small transcript ending with PLANNER_RESPONSE.
+        let small = transcript(root.path(), "conv-small").unwrap();
+        fs::create_dir_all(small.parent().unwrap()).unwrap();
+        let small_body = format!(
+            "{}\n{}\n",
+            json!({ "type": "USER_INPUT", "status": "DONE", "content": "hi" }),
+            json!({ "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Final small reply." }),
+        );
+        fs::write(&small, &small_body).unwrap();
+        let (ev, len) = last_settled_event(root.path(), "conv-small").unwrap();
+        assert_eq!(len, small_body.len() as u64);
+        assert_eq!(ev, Some(Event::Ended("Final small reply.".into())));
+
+        // Large transcript (> 256 KiB) skips torn leading line and finds final reply.
+        let large = transcript(root.path(), "conv-large").unwrap();
+        fs::create_dir_all(large.parent().unwrap()).unwrap();
+        let pad_line = format!("{}\n", json!({ "type": "GENERIC", "status": "DONE", "content": "x".repeat(4000) }));
+        let mut content = pad_line.repeat(80);
+        content.push_str(&format!("{}\n", json!({ "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Final large reply." })));
+        assert!(content.len() as u64 > TAIL_SCAN);
+        fs::write(&large, &content).unwrap();
+        let (ev, len) = last_settled_event(root.path(), "conv-large").unwrap();
+        assert_eq!(len, content.len() as u64);
+        assert_eq!(ev, Some(Event::Ended("Final large reply.".into())));
+
+        // Transcript with only USER_INPUT returns None event with full file length.
+        let only_prompt = transcript(root.path(), "conv-prompt").unwrap();
+        fs::create_dir_all(only_prompt.parent().unwrap()).unwrap();
+        let p_body = format!("{}\n", json!({ "type": "USER_INPUT", "status": "DONE", "content": "working" }));
+        fs::write(&only_prompt, &p_body).unwrap();
+        let (ev, len) = last_settled_event(root.path(), "conv-prompt").unwrap();
+        assert_eq!(len, p_body.len() as u64);
+        assert_eq!(ev, None);
     }
 }

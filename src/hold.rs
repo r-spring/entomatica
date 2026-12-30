@@ -461,7 +461,7 @@ pub fn hold(db: &mut Board, spec: Spec, ready: &mut dyn FnMut(Ready)) -> Result<
         }
     };
     ready(Ready { ok: true, id: claim.id, ..Ready::default() });
-    let follower = plan.map(|p| p.follow(&db.project, claim.id, claim.attempt));
+    let follower = plan.map(|p| p.with_pid(session.child_pid).follow(&db.project, claim.id, claim.attempt));
 
     let (started_at, mut code, mut exited, mut closed) = (Instant::now(), None, None::<Instant>, false);
     let mut answers: Vec<Receiver<()>> = Vec::new();

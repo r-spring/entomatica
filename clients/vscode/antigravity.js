@@ -102,12 +102,17 @@ function conversationsFrom(answer, platform = process.platform, extraLinks, kill
     const waiting = summaryWaiting(s), running = summaryRunning(s), parent = parents.get(id), root = roots.get(id);
     if (!isKilledId(id, s.killed === true) && !cancelled && !failed && (parent || root)) { if (running) activeChildren.push(id); if (waiting) waitingChildren.push(id); }
     const title = [s.annotations?.title, s.summary].map((v) => (typeof v === 'string' ? v.replace(/\s+/g, ' ').trim() : '')).find(Boolean);
+    const source = typeof s.source === 'string' ? s.source : (typeof meta.source === 'string' ? meta.source : '');
+    const appDataDir = typeof s.appDataDir === 'string' ? s.appDataDir : (typeof meta.appDataDir === 'string' ? meta.appDataDir : '');
+    const nonTopLevel = s.nonTopLevel === true || meta.nonTopLevel === true;
+    const isCli = source.toUpperCase() === 'CORTEX_TRAJECTORY_SOURCE_CLI' || appDataDir.toLowerCase() === 'antigravity-cli';
     out.set(id, {
       running, waiting, killed: s.killed === true, cancelled, failed,
       folders: [...new Set(listed.filter((u) => typeof u === 'string' && u).map((u) => normalFolder(u, platform)))],
       project: typeof meta.projectId === 'string' ? meta.projectId : undefined,
       created: time(s.createdTime), lastInput: time(s.lastUserInputTime),
       ...(parent ? { parent } : {}), ...(root ? { root } : {}), ...(title ? { title } : {}),
+      ...(isCli ? { isCli: true } : {}), ...(nonTopLevel ? { nonTopLevel: true } : {}),
     });
   }
   const prop = (ids, fn) => { for (const cid of ids) walkAncestors(cid, parents, roots, (aid) => { const e = out.get(aid); if (e && !isKilledId(aid, e.killed)) fn(e); return false; }); };

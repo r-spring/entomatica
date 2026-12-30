@@ -902,7 +902,8 @@ function createProvidersMethods(rt) {
               if (s.provider === 'antigravity' && agyMap instanceof Map && agyMap.has(s.session_id)) continue;
               if (s.provider === 'antigravity' && cliDisk?.extraLinks?.has(s.session_id)) continue;
               if (s.provider === 'antigravity' && cliDisk?.killedIds?.has(s.session_id) && !bySession.has(s.session_id)) continue;
-              const place = s.provider === 'antigravity' ? 'panel'
+              const place = s.provider === 'antigravity'
+                ? ((s.kind === 'cli' || s.kind === 'terminal') ? 'terminal' : 'panel')
                 : (s.kind === 'ide' || s.kind === 'vscode' || s.kind === 'panel') ? 'panel' : 'terminal';
               const args = [
                 '--project', root, 'adopt', '--provider', s.provider, '--place', place,
