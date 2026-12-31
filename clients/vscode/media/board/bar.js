@@ -1,8 +1,5 @@
 // Entomatica board page: top bar (back, counts, search, Settings, appearance), settings controls,
 // peeking, navigation history, and card keyboard shortcuts.
-// Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
-// GNU GPL version 3 by its LICENSE file): media/board/entomatica.js.
-// Changed: shared look in Settings (settings.js), createAgentFields(lastUsed) with close disposal.
 const eaSaved = savedDrafts.boardUi?.edition || {}, ea = { history: [], laneFocus: new Map(), undo: null, created: "" };
 document.body.classList.add("entomatica");
 const eaPreferences = () => ({ workspaces: Entomatica.preferences() });

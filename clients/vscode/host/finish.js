@@ -2,15 +2,47 @@
 // Finish pipeline, conflict radar & auto-resolution, pending auto-finishes, panel/tab
 // cleanup, checks, resume, go-on/sayTo, rename, and fix-checks/leave-finish helpers.
 //
-// Extracted from clients/vscode/extension.js (adapted in parts from r-spring/entomatical,
-// branch development/entomatica, revision 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GPL-3.0).
-// Licensed GPL-3.0-only.
+// Extracted from clients/vscode/extension.js (GPL-3.0-only).
 
-const { isObj, parseJson, reason, setTimer } = require('../host-util.js');
+const { guardTrustedCli, isObj, launchGuardedTerminal, parseJson, reason, setTimer } = require('../host-util.js');
 const {
   FINISH_CONFLICTS, FINISH_PUSH, GO_ON, IN_SESSION, LIM, MS, RE, VER,
   killPidTree, labelFits, laneOf, pidAlive, positive, saysOpen, short, streamCommand, viewTypeOf,
 } = require('./helpers.js');
+
+const GIT_AUTH_NON_REMOTE_STAGE_RE = /(?:^|\n)\s*finish stopped while (?:running the checks|committing the work|merging\b|checking the task|stopping\b|bringing the work|removing the task|marking the task|switching the task|ending leftover)/i;
+
+const GIT_AUTH_ERROR_RE = new RegExp([
+  'wincredman',
+  'unable to persist credentials',
+  'could not read username',
+  'could not read password',
+  'terminal prompts disabled',
+  'failed to execute prompt script',
+  '/dev/tty',
+  'authentication failed',
+  'invalid username or token',
+  'support for password authentication was removed',
+  'permission denied\\s*\\(publickey[^)]*\\)',
+  'host key verification failed',
+  'could not read from remote repository',
+  'gcm_interactive',
+  'cannot prompt because',
+  'interactivity has been disabled',
+  'credential-manager[^\\n]*(?:interactive|prompt|failed|unable|cannot|could not|disabled|denied|error)',
+  '(?:interactive|prompt)[^\\n]*credential-manager',
+  'could not open a connection to your authentication agent',
+  'logon failed',
+  'could not authenticate',
+  'interactive terminal',
+].join('|'), 'i');
+
+function isGitAuthFinishError(text) {
+  const hay = String(text || '');
+  if (!hay.trim()) return false;
+  if (GIT_AUTH_NON_REMOTE_STAGE_RE.test(hay)) return false;
+  return GIT_AUTH_ERROR_RE.test(hay);
+}
 
 function createFinishMethods(rt) {
   const { vscode, cliPath } = rt;
@@ -272,28 +304,95 @@ function createFinishMethods(rt) {
       return { termPidPromise };
     },
 
-    finishReviewFailed(id, task, errText, fullLog, stage = '', pushed = true) {
+    isGitAuthFinishError,
+
+    finishReviewFailed(id, task, errText, fullLog, stage = '', pushed = true, verdict = undefined) {
       const out = this.finishOutput();
-      out.appendLine(`[${new Date().toISOString()}] FAILED #${id} (${stage || 'finish'}): ${errText}`);
+      const errStr = String(errText || '');
+      out.appendLine(`[${new Date().toISOString()}] FAILED #${id} (${stage || 'finish'}): ${errStr}`);
       out.show(true);
-      const canMarkDone = Boolean(task && task.state !== 'done' && String(errText || '').toLowerCase().includes('has no branch'));
-      const canFinishLocal = Boolean(!canMarkDone && pushed && task?.isolated && /unrelated (git )?histories|while pushing|refused the push|could not fetch|follows no branch on a remote|non-fast-forward|protected branch|has commits not in/i.test(`${stage}\n${errText || ''}`));
+      const canMarkDone = Boolean(task && task.state !== 'done' && errStr.toLowerCase().includes('has no branch'));
+      const canFinishInTerminal = Boolean(!canMarkDone && pushed && task?.isolated && isGitAuthFinishError(errStr));
+      const canFinishLocal = Boolean(
+        !canMarkDone && pushed && task?.isolated && (
+          canFinishInTerminal
+          || /unrelated (git )?histories|while pushing|refused the push|could not fetch|follows no branch on a remote|non-fast-forward|protected branch|has commits not in/i.test(`${stage}\n${errStr}`)
+        ),
+      );
       const canResumeFix = Boolean(!canMarkDone && !canFinishLocal && task && task.state !== 'done' && this.canDeliverToTask(task));
+      const keptVerdict = ['pass', 'miss'].includes(verdict) ? verdict : undefined;
       const text = String(fullLog || '').slice(-LIM.streamCap);
-      const entry = { ok: false, at: Date.now() / 1000, stage, error: errText, text, canFinishLocal, canMarkDone };
+      const entry = { ok: false, at: Date.now() / 1000, stage, error: errStr, text, canFinishLocal, canFinishInTerminal, canMarkDone, ...(keptVerdict ? { verdict: keptVerdict } : {}) };
       this.finishLogs.delete(id);
       this.finishLogs.set(id, entry);
       while (this.finishLogs.size > LIM.finishLogs) this.finishLogs.delete(this.finishLogs.keys().next().value);
       this.post({ type: 'finishLog', id, log: entry });
-      const [doneBtn, localBtn, resumeFixBtn, showBtn, fixBtn] = ['Mark done', 'Finish, no push', 'Resume to fix', 'Show Output', 'Fix Error\u2026'];
-      const buttons = canMarkDone ? [doneBtn, showBtn] : canFinishLocal ? [localBtn, showBtn, fixBtn] : canResumeFix ? [resumeFixBtn, showBtn, fixBtn] : [showBtn, fixBtn];
-      Promise.resolve(this.err(`Finish of #${id}${task ? ' ' + short(task.title) : ''} failed. ${short(errText.split(/\r?\n/)[0] || errText)}`, ...buttons)).then(async (a) => {
+      const [doneBtn, termBtn, localBtn, resumeFixBtn, showBtn, fixBtn] = ['Mark done', 'Finish in Terminal', 'Finish, no push', 'Resume to fix', 'Show Output', 'Fix Error\u2026'];
+      const buttons = canMarkDone ? [doneBtn, showBtn]
+        : canFinishInTerminal ? [termBtn, localBtn, showBtn]
+        : canFinishLocal ? [localBtn, showBtn, fixBtn]
+        : canResumeFix ? [resumeFixBtn, showBtn, fixBtn]
+        : [showBtn, fixBtn];
+      const note = canFinishInTerminal
+        ? `Finish of #${id}${task ? ' ' + short(task.title) : ''} failed: Git could not authenticate non-interactively. Use Finish in Terminal to authenticate and push.`
+        : `Finish of #${id}${task ? ' ' + short(task.title) : ''} failed. ${short(errStr.split(/\r?\n/)[0] || errStr)}`;
+      Promise.resolve(this.err(note, ...buttons)).then(async (a) => {
         if (a === doneBtn) await this.markDone(id);
-        else if (a === localBtn) await this.finishReview(id, { push: false });
+        else if (a === termBtn) await this.finishInTerminal(id, { verdict: keptVerdict });
+        else if (a === localBtn) await this.finishReview(id, { push: false, verdict: keptVerdict });
         else if (a === resumeFixBtn) await this.resumeFixFinish(id);
         else if (a === showBtn) out.show(true);
         else if (a === fixBtn) await this.pageDo('carryOn', { id, from: 'finish' });
       }, () => {});
+    },
+
+    finishInTerminal(id, opts = {}) {
+      const taskId = positive(id), task = taskId && this.task(taskId);
+      if (!task || !this.guard(VER.finishing, 'Finish')) return false;
+      if (this.finishingIds.has(taskId)) { this.finishOutput().show(true); return false; }
+      if (!task.isolated) {
+        this.info(`task #${taskId} works in the project folder. Only a task with its own worktree can be finished.`);
+        return false;
+      }
+      const guard = guardTrustedCli(
+        this, vscode, cliPath,
+        { postMessage: (m) => { if (m && m.error) this.warn(m.error); } },
+        'finishTerminal', 'finishing in a terminal',
+      );
+      if (!guard) return false;
+      const { root, cli } = guard;
+      const prevVerdict = this.finishLogs.get(taskId)?.verdict;
+      const rawVerdict = opts.verdict !== undefined ? opts.verdict : prevVerdict;
+      const verdict = ['pass', 'miss'].includes(rawVerdict) ? rawVerdict : undefined;
+      const args = [
+        '--project', root, 'finish', String(taskId), '--push',
+        ...(verdict ? ['--' + verdict] : []),
+        '--stop',
+        ...(this.has('finishVerbose') ? ['--verbose', '--kill-helpers'] : []),
+      ];
+      const termName = `Entomatica Finish #${taskId}`;
+      const unsafe = [cli, ...args].some((s) => /\$\{|[\x00-\x1f\x7f\u0080-\u009f]/.test(s));
+      launchGuardedTerminal(vscode, termName, cli, args, root, this);
+      if (unsafe) return false;
+      this.disarmPendingFinish(taskId, true);
+      this.finishLogs.delete(taskId);
+      this.post({ type: 'finishLog', id: taskId, log: null });
+      if (typeof vscode.window.onDidCloseTerminal === 'function') {
+        let handled = false;
+        let sub;
+        sub = vscode.window.onDidCloseTerminal((closed) => {
+          if (handled) return;
+          if (this.gone) { handled = true; sub?.dispose?.(); return; }
+          const closedName = closed && (closed.name || closed.creationOptions?.name || closed.options?.name);
+          if (closedName !== termName) return;
+          handled = true;
+          sub?.dispose?.();
+          this.post({ type: 'ended', id: taskId });
+          this.changed();
+          if (this.has('conflictRadar')) this.scheduleConflicts(true);
+        });
+      }
+      return true;
     },
 
     async finishReview(id, opts = {}) {
@@ -414,7 +513,7 @@ function createFinishMethods(rt) {
               log('Finish hit a merge conflict mid-flight; pivoting to conflict resolution + auto-finish');
               if ((await this.handleFinishConflict(id, this.task(id) || liveTask, { push, verdict, autoResolveAttempt, log })) === 'armed') return;
             }
-            return this.finishReviewFailed(id, liveTask, errText, fullLog(), 'finishing repository actions', push);
+            return this.finishReviewFailed(id, liveTask, errText, fullLog(), 'finishing repository actions', push, verdict);
           }
           this.finishLogs.delete(id); this.post({ type: 'finishLog', id, log: null });
           log(`Finished #${id} cleanly${push ? '' : ' (local only)'}.`);
@@ -654,4 +753,4 @@ function createFinishMethods(rt) {
   };
 }
 
-module.exports = { createFinishMethods };
+module.exports = { createFinishMethods, isGitAuthFinishError };

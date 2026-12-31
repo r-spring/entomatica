@@ -1,7 +1,4 @@
 // Entomatica board, Table look: status-sorted table with inline expanded cards (dense list when narrow) and modal composer.
-// Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
-// GNU GPL version 3 by its LICENSE file): media/board/looks/table.js
-// Changed: uses shared dataTable() for the table header/shell and single-pass row reconciliation; drops dead shims.
 const TABLE_HEADERS = [
   { cls: "c-st", attr: { "aria-sort": "ascending" }, kids: () => [el("span", { text: "Status" }), icon("sort")] },
   { cls: "c-task", text: "Task" }, { cls: "c-agent", text: "Agent" }, { cls: "c-now", text: "Now" },

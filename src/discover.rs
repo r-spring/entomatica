@@ -3,11 +3,7 @@
 //!
 //! Covers F17 (Claude + tombstones), F33 (Codex via `/proc`), and F139 (Grok & Antigravity).
 //!
-//! Attribution: adapted from `r-spring/entomatical` (`development/entomatica` at revision `1a7e7f0`,
-//! GNU GPL version 3 per `LICENSE`): `src/sessions.ts`, `src/codex.ts`, `src/acpSessions.ts`,
-//! `src/board.ts`.
-//!
-//! Changes in Rust: strictly read-only on all provider folders; Antigravity SQLite reads use
+//! Strictly read-only on all provider folders; Antigravity SQLite reads use
 //! `?immutable=1` or a mtime/size-cached private temp WAL replay copy (cleaned up on drop) so zero
 //! `-shm`/`-wal` sidecars are created in provider folders.
 

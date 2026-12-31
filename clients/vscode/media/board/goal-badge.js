@@ -1,6 +1,4 @@
 // Entomatica board page, Codex goal badge (`codex.goal` fact): label, elapsed time, budget meter & Pause/Resume.
-// Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
-// GNU GPL version 3): media/board/ui.js (cardGoal, goalLabel, goalProgress).
 (function (root) {
   'use strict';
   const LABELS = { active: 'Goal active', paused: 'Goal paused', blocked: 'Goal blocked', stalled: 'Goal blocked', complete: 'Goal complete' };

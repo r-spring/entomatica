@@ -1,9 +1,4 @@
 // Entomatica board page: visual capability profile & template editor (F224).
-// SOURCE: Adapted from `media/board/profile-editor.js` (r-spring/entomatical,
-// branch `development/entomatica`, revision `1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee`, GNU GPL
-// version 3 by its LICENSE file; see board/LICENSE).
-// Changes: UMD module; zero innerHTML; in-place chip-list & tab updates preserving focused inputs;
-// unified RPC request tracker; explicit verification badge (never auto-verifies).
 (function (root) {
   'use strict';
   const SCHEMA_VERSION = 1;

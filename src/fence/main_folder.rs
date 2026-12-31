@@ -7,9 +7,6 @@
 //! a script file, a program that starts git itself, a folder worked out by another command. The
 //! commands it is held to are the table in `tests/main_folder.rs`.
 //!
-//! Adapted from `mainCheckoutViolation`, `parseGitInvocation`, `unwrapPrefix`, `moved`,
-//! `resolvePath` and `isMainCheckoutPath` in `hook/agent-fence.js` in r-spring/entomatical
-//! `development/entomatica` at 1a7e7f0 (GNU GPL version 3, LICENSE), with the reader rewritten.
 use crate::util::path::{forward, user_home};
 use std::{collections::BTreeMap, env, fs, path::Path};
 

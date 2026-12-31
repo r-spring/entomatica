@@ -1,9 +1,7 @@
 //! Provider hook handler: translates Claude Code and Codex JSON hook events into board state.
 //!
-//! State transitions, question detection, tool labels, billing/limit classifiers, and Claude
-//! transcript title extraction follow `src/board.ts`, `hook/hook.js`, `src/sessions.ts`,
-//! `src/status-line.ts`, and `src/limits.ts` in r-spring/entomatical `development/entomatica` at
-//! 1a7e7f0 (GNU GPL version 3, by its LICENSE file). Code is new, regex-free, and writes to board.
+//! Regex-free state transitions, question detection, tool labels, billing/limit classifiers, and
+//! Claude transcript title extraction written directly to the board.
 
 use crate::board::{background, Board, Hooked, Step};
 use crate::{attach, handoff, limits, provider, util::{fsx, hash, path, text}};

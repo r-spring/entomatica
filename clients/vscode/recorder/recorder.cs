@@ -2,10 +2,6 @@
 // Records the default input device as 16 kHz mono 16-bit PCM with winmm's waveIn API (part of Windows) and writes it raw to
 // stdout in 100 ms chunks until it is killed or stdout closes. Errors go to stderr with exit code 1.
 // Built with the .NET Framework compiler that ships with Windows (C# 5) when the sidebar is packaged; see recorder\build.js.
-//
-// Adapted from Robert's own Entomatical: wrapper/recorder.cs, repository r-spring/entomatical,
-// branch development/entomatica, revision 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3 by its LICENSE
-// file. Changed: the name in its messages (Entomatica, not Entomatical) and these comments. It records the same way.
 using System;
 using System.IO;
 using System.Runtime.InteropServices;

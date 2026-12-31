@@ -1,9 +1,4 @@
-/*
- * Carried over from Robert's own Entomatical board (imported from r-spring/entomatical
- * development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3):
- *   media/board/workspaces/deck.css
- * Changed: native CSS nesting, deduplicated .dk-keys hide rule, containment on .dk-entry and .dk-monitor.
- */
+/* Entomatica board styles: Deck workspace. (GPL-3.0-only) */
 [data-workspace=deck] .ws-header { min-height: 55px; height: auto; }
 #board[data-workspace=deck] .ws-header .ws-create { background: transparent; border: 1px solid var(--w-accent); color: var(--w-accent); &:enabled:hover { background: var(--w-spot); } }
 .dk-grid { height: 100%; display: grid; grid-template-columns: clamp(232px, 21%, 372px) minmax(0, 1fr); min-height: 594px; }

@@ -2,16 +2,6 @@
 // Entomatica for VS Code. A sidebar board over the standalone `entomatica` command.
 // The command owns every task and session; this host runs `entomatica follow`, forwards events,
 // executes explicit user subcommands, and opens each task in its terminal or provider panel.
-//
-// Adapted in parts from the Entomatical board (r-spring/entomatical, branch
-// development/entomatica, revision 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL v3):
-//   src/extension.ts (openSettings, newerInstalledVersion, panelHost, Antigravity tab/bridge/serializer,
-//     dictation, closeClaudeTab, accountSettings), src/board.ts (panel start/watchers/transcript links),
-//   src/sessions.ts (formatReadOnlyTranscript), src/session-tabs.ts (tabColumn), src/codex.ts (bundledCodex),
-//   src/codexRelay.ts & src/providerPanel.ts (Codex/Grok relay), src/finish.ts (finishFixPrompt),
-//   src/copy-text.ts (copy on select), media/board/helpers.js (Refine), media/board/card-parts.js (Fix it).
-// Changed: standalone CLI engine, shared host-util/panel engine, modular clients/vscode/host/* split,
-// zero hidden model calls or auto-approvals.
 // Licensed GPL-3.0-only.
 
 const vscode = require('vscode');
@@ -695,6 +685,11 @@ const MESSAGE_HANDLERS = {
   async finishLocal(m, _, id) {
     const task = id && this.task(id), verdict = task && !this.finishingIds.has(id) ? await this.askGrade(task, m.verdict) : '';
     return task && verdict !== undefined ? this.finishReview(id, { push: false, verdict }) : undefined;
+  },
+  async finishInTerminal(m, _, id) {
+    const task = id && this.task(id), prevVerdict = this.finishLogs.get(id)?.verdict;
+    const verdict = task && !this.finishingIds.has(id) ? await this.askGrade(task, m.verdict || prevVerdict) : '';
+    return task && verdict !== undefined ? this.finishInTerminal(id, { verdict }) : undefined;
   },
   resolveConflicts(_, __, id) { return id ? this.resumeFixFinish(id, { prepareConflict: true }) : undefined; },
   reviewOpen(m, _, id) { return id ? vscode.commands.executeCommand(REVIEW_COMMANDS.open, { id, title: m.title }) : undefined; },

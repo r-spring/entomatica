@@ -1,9 +1,4 @@
-/*
- * Carried over from Robert's own Entomatical board (imported from r-spring/entomatical
- * development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3):
- *   media/board/workspaces/kit.css
- * Changed: native CSS nesting, paint containment on .ws-dialog, centralized [hidden] and reduced-motion in base.css.
- */
+/* Entomatica board styles: workspace kit base. (GPL-3.0-only) */
 body.ws-active #board { top: 0; }
 #board[data-type=mono] { --w-font: var(--w-mono); } #board[data-type=serif] { --w-font: var(--w-serif); }
 #board[data-workspace] {

@@ -2,9 +2,7 @@
 // Webview HTML/CSP, sidebar & editor-tab attachment, sink flushing/greeting, look/themes,
 // settings bridge, prefs sync, workspace source inspection, and clipboard helper.
 //
-// Extracted from clients/vscode/extension.js (adapted in parts from r-spring/entomatical,
-// branch development/entomatica, revision 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GPL-3.0).
-// Licensed GPL-3.0-only.
+// Extracted from clients/vscode/extension.js (GPL-3.0-only).
 
 const fs = require('fs');
 const os = require('os');

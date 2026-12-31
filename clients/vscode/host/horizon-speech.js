@@ -1,9 +1,7 @@
 'use strict';
 // Long Horizon (preview, queue, local checks, grading, insights, backfill) and Speech/Dictation.
 //
-// Extracted from clients/vscode/extension.js (adapted in parts from r-spring/entomatical,
-// branch development/entomatica, revision 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GPL-3.0).
-// Licensed GPL-3.0-only.
+// Extracted from clients/vscode/extension.js (GPL-3.0-only).
 
 const fs = require('fs');
 const path = require('path');

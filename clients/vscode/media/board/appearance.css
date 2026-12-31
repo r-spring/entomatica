@@ -1,9 +1,4 @@
-/*
- * Carried over from Robert's own Entomatical board (imported from r-spring/entomatical
- * development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3):
- *   media/board/appearance.css
- * Changed: density via CSS custom properties (zero !important density overrides), centralized motion/hidden guards in base.css; hidden parts come from parts.json/parts.js.
- */
+/* Entomatica board styles: appearance and density overrides. (GPL-3.0-only) */
 body {
   &[data-accent] .vs { button.primary:not(.b) { background: var(--btn); color: var(--btn-fg); } .toggle:has(input:checked) { background: var(--btn); color: var(--btn-fg); border-color: var(--btn); } }
   &[data-accent-text] .vs button.primary:not(.b) { color: var(--btn-fg); }

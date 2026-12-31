@@ -1,8 +1,6 @@
 // Legacy Long Horizon (deprecated in favor of the Ento-zon v2 native add-on and `entomatica measure`),
 // on the New task form and board top bar, while `entomatica.experimental.longHorizon`
-// is on (`state.longHorizon`). Adapted from r-spring/entomatical (development/entomatica at
-// 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3): media/board/compose.js,
-// accounts.js, form.js, board.js. Changed: shared dialogBox/dataTable/rpcGate; persisted labels.
+// is on (`state.longHorizon`).
 const lhDeprecationCopy = "Legacy Long Horizon is deprecated. Migrate to the Ento-zon v2 add-on (Settings → Add-ons or entomatica addons) and opt-in entomatica measure. Finish Pass/Miss grading, horizon checks, and ~/.longhorizen remain supported.";
 let horizonRequest, horizonAttachment = savedDrafts.horizon && typeof savedDrafts.horizon === "object" ? savedDrafts.horizon : undefined;
 const horizonSaves = new Map(), lhPreviewGate = rpcGate(), lhBackfillGate = rpcGate();

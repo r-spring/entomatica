@@ -1,7 +1,4 @@
-/* Entomatica board page, notification bell popover and prompt-cache warmth chip (F225).
- * Adapted from r-spring/entomatical (branch development/entomatica, revision
- * 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3): media/board/notifications.css.
- * Changed: native CSS nesting, --c status vars, containment on .nf-pop and .nf-item. */
+/* Entomatica board styles: notification bell popover and prompt-cache warmth chip (F225). (GPL-3.0-only) */
 .vs {
   .nf-btn { display: inline-flex; align-items: center; gap: 4px; position: relative; padding: 0 6px; }
   .nf-badge { display: inline-flex; align-items: center; justify-content: center; min-width: 15px; height: 15px; padding: 0 4px; border-radius: 999px;

@@ -1,5 +1,5 @@
 //! Per-user Entomatica home folder: trusted boards, one-time panel keys, provider accounts, and
-//! shared client look. Separate from `~/.entomatical` and every provider's own folder.
+//! shared client look. Separate from every provider's own folder.
 use crate::{board::Board, util::{fsx, path}, wire};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};

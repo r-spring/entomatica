@@ -1,7 +1,5 @@
 // Entomatica board page, arranging by hand: dragging cards / Alt+Up/Down, Lanes card size, open-card
 // parts, and lane/provider context menus.
-// Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
-// GNU GPL version 3): media/board/arrange.js (F197) & src/extension.ts (F198).
 function saveLayout(change) {
   if (!change?.order) return;
   const next = { ...boardUi.order };

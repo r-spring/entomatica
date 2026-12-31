@@ -1,8 +1,7 @@
 //! Usage-limit stops per sign-in, shared across boards.
 //!
-//! Inspired by `src/limits.ts` (r-spring/entomatical `development/entomatica` at 1a7e7f0, GNU GPL
-//! version 3); none of its code is used here. Keeps one JSON file per sign-in (`dir` hashed via
-//! FNV-1a), advises unless `ui.limits.strict` is on, and distinguishes billing failures.
+//! Keeps one JSON file per sign-in (`dir` hashed via FNV-1a), advises unless `ui.limits.strict`
+//! is on, and distinguishes billing failures.
 
 use crate::{history, home::{self, spelled}, provider, schedule, util::{fsx, hash, path, time}};
 use anyhow::Result;

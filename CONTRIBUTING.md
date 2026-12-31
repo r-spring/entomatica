@@ -18,7 +18,7 @@ This repository (`r-spring/entomatica`) is public. Never commit or push private 
 
 ## Licensing and attribution
 
-All code in this repository is licensed under **GPL-3.0-only** (see `LICENSE`). When adapting code or behavior from `r-spring/entomatical` or another source, carry forward the attribution comment with:
+All code in this repository is licensed under **GPL-3.0-only** (see `LICENSE`). When adapting code or behavior from an external source, carry forward the attribution comment with:
 
 - source path relative to the upstream repository (not a local ignored folder),
 - repository name,

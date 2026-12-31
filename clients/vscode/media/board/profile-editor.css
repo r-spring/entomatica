@@ -1,7 +1,4 @@
-/* Entomatica board page: visual capability profile & template editor modal (F224).
-   SOURCE: Adapted from `media/board/profile-editor.css` (r-spring/entomatical,
-   branch `development/entomatica`, revision `1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee`, GNU GPL
-   version 3; see board/LICENSE). Changes: shares .ea-dialog chrome, native nesting, --c status tints. */
+/* Entomatica board styles: visual capability profile & template editor modal (F224). (GPL-3.0-only) */
 .vs.ea-dialog.profile-editor { width: min(820px, calc(100% - 16px)); max-height: calc(100% - 16px); padding: 12px; border-radius: 6px; overflow: hidden;
   &[open] { display: flex; flex-direction: column; gap: 8px; } }
 .profile-editor {

@@ -1,8 +1,4 @@
 // Entomatica board, Lanes look: status lanes (folded to rails when empty/collapsed), drawer card view, popover composer.
-// Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
-// GNU GPL version 3 by its LICENSE file): media/board/looks/lanes.js
-// Changed: fixed lane widths, drag reorder via arrange.js, holdLane keeps order on hover/focus-visible,
-// uses shared syncSummaryList(), removed dead archive/grip/feature-settings shims.
 const laneAnchors = new Map();
 const anchorOf = (ids) => ({ ids, initialIds: new Set(ids), pending: false, timer: null });
 const clearLaneAnchor = (k) => { const e = laneAnchors.get(k); if (e) { clearTimeout(e.timer); laneAnchors.delete(k); } };

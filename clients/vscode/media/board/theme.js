@@ -1,8 +1,4 @@
-// Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
-// GNU GPL version 3): src/appearance.ts, src/board-theme.ts, media/board/theme.schema.json, theme-editor.js, ui.js.
-// Changed: resolution, validation & library run in the page over the look store; compact palette tables;
-// per-part Settings colors/sizes override theme defaults via partTheme/partsBeside; a saved theme may also hold a
-// design (design.js): how each part looks and where it sits, kept beside the themes in look.designs, by the same id.
+// Entomatica board page, themes: resolution, validation, library, per-part overrides, and design presets.
 const BoardTheme = (() => {
   // Shared visual language: use document icon ("file") for Review instead of "eye" (which means Peek).
   if (typeof STATUS_INFO === "object" && STATUS_INFO?.review?.icon === "eye") STATUS_INFO.review.icon = "file";

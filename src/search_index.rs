@@ -1,9 +1,7 @@
 //! Fast ranked Done-card search index (F181), backed by SQLite FTS5 when compiled into
 //! `rusqlite` (`bundled`), with an automatic SQLite BM25 inverted-index fallback.
 //!
-//! Adapted from `src/card-index.ts` (`r-spring/entomatical`, branch `development/entomatica` at
-//! `1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee`, GNU GPL version 3 per `LICENSE`).
-//! Changed: stored directly in the board's SQLite database with SQLite FTS5 + BM25 inverted-index
+//! Stored directly in the board's SQLite database with SQLite FTS5 + BM25 inverted-index
 //! fallback, bulk sync with early timestamp skip, corpus-wide DF, chunked SQL `IN` clauses, and
 //! lightweight tombstones (`deleted = 1`).
 

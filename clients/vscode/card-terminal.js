@@ -1,8 +1,6 @@
 'use strict';
 // F89: real terminal inside an open card of a held running task (Sidebar 0.6.18, engine 0.19.0).
 // Runs `entomatica attach ID --frames --history N` over piped stdio (`S`/`H`/`O`/`X`/`I`/`R` frames).
-// Adapted from r-spring/entomatical (src/cardTerminal.ts, development/entomatica at 1a7e7f0, GPL-3.0):
-// 16 ms / 16 KiB output batching and webview message shapes. Changed: attaches via frames, no local pty.
 
 const { EventEmitter } = require('events');
 const { StringDecoder } = require('string_decoder');

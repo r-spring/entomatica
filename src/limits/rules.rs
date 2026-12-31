@@ -1,9 +1,7 @@
 //! Stateless rules for limits and guards (`tests/guard_limits.rs` includes this file by path).
 //!
-//! Follows `docs/parity/FEATURES.md` for F48, F175, F80, and F154 in r-spring/entomatical
-//! `development/entomatica` at 1a7e7f0 (GNU GPL version 3, by its LICENSE file). No code is
-//! carried over; fallback models, strict refusals, and Finish next steps are advisory and never
-//! auto-run or escalate permissions.
+//! Fallback models, strict refusals, and Finish next steps are advisory and never auto-run or
+//! escalate permissions.
 
 pub const QUIET: i64 = 10 * 60;
 pub const FAMILIES: [&str; 4] = ["fable", "opus", "sonnet", "haiku"];

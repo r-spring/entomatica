@@ -1,14 +1,11 @@
 //! `entomatica-grok`: JSON-RPC relay for Grok (`pawelhuryn.grok-vscode-phuryn`) and persistent
 //! panel owner (`panel ID --window PID` for Grok tasks).
 //!
-//! Behaviour follows `wrapper/entomatical-grok.js`, `wrapper/relay-core.js`, and
-//! `src/providerPanel.ts` (`r-spring/entomatical` `development/entomatica` at
-//! `1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee`, GNU GPL v3): transparent ACP stdio forwarding,
-//! quoted board prompts, armed `session/new` -> `session/load` resume with quoted replay,
-//! `session/cancel` stop, and strict request-only owner allowlist (never answering approvals,
-//! questions, or plans). Changes: new Rust built on `relay::RelayHost` and `panel::RelayOwner`,
-//! per-window endpoints under `ENTOMATICA_HOME`, FIFO bounded tracking, chained-relay `asked`
-//! tracking, exact JSON id matching, and session-scoped response envelopes.
+//! Transparent ACP stdio forwarding, quoted board prompts, armed `session/new` -> `session/load`
+//! resume with quoted replay, `session/cancel` stop, and strict request-only owner allowlist
+//! (never answering approvals, questions, or plans). Built on `relay::RelayHost` and
+//! `panel::RelayOwner` with per-window endpoints under `ENTOMATICA_HOME`, FIFO bounded tracking,
+//! chained-relay `asked` tracking, exact JSON id matching, and session-scoped response envelopes.
 use crate::board::{Board, Task};
 use crate::hooks::{self, Told};
 use crate::panel::{

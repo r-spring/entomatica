@@ -2,15 +2,9 @@
 //! model at its highest effort and keeps the proposal in a receipt (and optional result file)
 //! without modifying the draft.
 //!
-//! Adapted from `src/text-actions.ts` (`REFINE_INSTRUCTION`, `HANDOFF_REFINE_INSTRUCTION`,
-//! `REFINE_SCHEMA`, `refinePrompt`, `handoffRefinePrompt`, `validRefinement`,
-//! `validHandoffRefinement`, `helperPolicy`), `src/refine-context.ts`, `projectContext` in
-//! `src/jobs.ts`, `detectHandoff` in `src/handoffs.ts`, `src/limits.ts`, `HELPER_EFFORT_ORDER` in
-//! `src/action-picks.ts`, and `media/board/helpers.js` in r-spring/entomatical
-//! `development/entomatica` at 1a7e7f0 (GNU GPL version 3). Instructions, schema, packets, and
-//! validation match the original verbatim; differs by running in a terminal without RECEIVING
-//! SESSION, Done-when, path checks, retries, or provider fallback, counting chars (not UTF-16),
-//! sorting package scripts/deps alphabetically, and normalizing CRLF to LF.
+//! Runs in a terminal without RECEIVING SESSION, Done-when, path checks, retries, or provider
+//! fallback, counting chars (not UTF-16), sorting package scripts/deps alphabetically, and
+//! normalizing CRLF to LF.
 use crate::board::Board;
 use crate::handoff;
 use crate::helper::{self, capital, Ask, Call};

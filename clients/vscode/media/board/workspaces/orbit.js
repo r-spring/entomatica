@@ -1,7 +1,4 @@
 // Orbit · polar layout showing parent/subtask links and inspector.
-// Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
-// GNU GPL version 3 by its LICENSE file): media/board/workspaces/orbit.js
-// Changed: added render signature short-circuiting to skip rebuilding SVG paths/nodes when unchanged.
 Entomatica.register({
   id: "orbit", name: "Orbit", description: "Inspect a task and follow its parent or subtasks.",
   mark: "M19 8a8 8 0 1 1-3-3 M22 5a3 3 0 1 1-6 0 3 3 0 0 1 6 0 M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0",

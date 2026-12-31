@@ -1,11 +1,8 @@
 //! One-click workspace setup (F126), explicit-confirmation Park & Sweep plans (F225), and
 //! ergonomic status-line & CLI alias helpers (F70 / F187).
 //!
-//! Adapted in design and safety rules from `src/workspace-setup.ts`, `src/park-sweep.ts`, and
-//! `src/status-line.ts` (`r-spring/entomatical`, branch `development/entomatica` at
-//! `1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee`, GNU GPL version 3 per `LICENSE`).
-//! Changed: standalone Rust for Windows/Linux (`CREATE_NO_WINDOW`), keeps `.entomatica/` strictly
-//! separate from Entomatical, and enforces enumerate-then-act confirmation tokens.
+//! Standalone Rust for Windows/Linux (`CREATE_NO_WINDOW`); enforces enumerate-then-act
+//! confirmation tokens.
 
 use crate::board::Board;
 use crate::util::fsx::{read_regular_utf8_capped, write_json_atomic};

@@ -2,8 +2,6 @@
 // Grok's own panel: connects `pawelhuryn.grok-vscode-phuryn` to `entomatica-grok` via `grok.cliPath`
 // and talks to the relay once announced. Only changes `grok.cliPath` (Global) and
 // `<ENTOMATICA_HOME>/grok-panel-before.json` after explicit modal confirmation.
-// Adapted from r-spring/entomatical (src/providerPanel.ts & clients/vscode/extension.js,
-// development/entomatica at 1a7e7f0, GPL-3.0). Shared helpers delegated to ./host-util.
 
 const path = require('path');
 const {

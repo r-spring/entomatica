@@ -1,9 +1,4 @@
-/*
- * Carried over from Robert's own Entomatical board (imported from r-spring/entomatical
- * development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3):
- *   media/board/shell.css
- * Changed: centralized .cmp-pop sizing, paint containment on overlays, removed unused setup/edge rules.
- */
+/* Entomatica board styles: shell layout and overlays. (GPL-3.0-only) */
 body.has-vs { overflow: hidden; }
 .theme-scroll { scrollbar-width: thin; scrollbar-color: var(--hair2) transparent; }
 .vs {

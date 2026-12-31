@@ -1,7 +1,4 @@
 // Portable workspace recipe editor (data only, never evaluated source).
-// Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
-// GNU GPL version 3 by its LICENSE file): media/board/workspaces/customize.js
-// Changed: uses shared dialogBox() and el() helpers; header stands at top or bottom; order/reset hold dialog open.
 const WorkspaceEditor = (() => {
   const sources = new Map(), statuses = ["needs-input", "review", "running", "queued", "done"];
   const choices = { font: ["system", "serif", "mono"], density: ["compact", "regular", "roomy"], navigation: ["top", "bottom", "left", "right"], inspector: ["right", "left", "wide"], composer: ["center", "right", "bottom"], sort: ["board", "title", "recent"] };

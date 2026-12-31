@@ -1,9 +1,4 @@
-/*
- * Entomatica board page, Run a plan setup dialog (F116: Setup, Steps, Order, Presets).
- * Adapted from r-spring/entomatical (revision 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3):
- *   media/plan-setup.css
- * Changed: shares .ea-dialog chrome, agent menus, preview task list, native CSS nesting, content-visibility on step cards.
- */
+/* Entomatica board styles: Run a plan setup dialog (F116). (GPL-3.0-only) */
 .vs.ea-dialog.plan-setup-dialog { width: min(760px, calc(100% - 16px)); max-height: calc(100% - 16px); padding: 12px; border-radius: 6px; }
 .plan-setup {
   min-width: 0; max-width: 100%; padding: 14px; background: var(--raise); border: 1px solid var(--hair2); border-radius: 8px; color: var(--fg);

@@ -1,6 +1,4 @@
 //! Strictly read-only sign-in identity extraction for Grok and Antigravity (F93).
-//! Attribution: adapted from `src/providerUsage.ts` (`grokSignIn`, `scanLogSignIn`, `antigravitySignIn`),
-//! `r-spring/entomatical` (`development/entomatica` @ `1a7e7f0`, GNU GPL version 3).
 //! Standalone Rust with bounded reads, email validation, and `mask_email`; never returns tokens.
 
 use crate::util::{fsx, path as upath, text};

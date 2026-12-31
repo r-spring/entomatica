@@ -1,13 +1,9 @@
 //! `panel ID` for a Codex task: persistent owner of a conversation running in Codex's editor panel
 //! (`openai.chatgpt` `chatgpt.conversationEditor`) via `entomatica-codex` (`src/relay.rs`).
 //!
-//! Behaviour follows `Board.startNow`, `codexPanelActivity`, and `openInCodex` in `src/board.ts`
-//! (lines 9968-10030, 10560-10700, 11050-11080), `startPanel`, `openPanel`, and `interrupt` in
-//! `tools/codex-panel-bridge.cjs`, and `seen` in `src/codexRelay.ts` (`r-spring/entomatical`
-//! `development/entomatica` at `1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee`, GNU GPL v3):
-//! `thread/start`, `openai-codex://route/local/<thread>`, 30 s open wait before `turn/start`,
-//! Goal mode (`codex.goal`, F195), and `turn/interrupt` on stop. Changes: new Rust owner on
-//! shared `panel::RelayOwner`, never answering approvals/questions.
+//! Handles `thread/start`, `openai-codex://route/local/<thread>`, 30 s open wait before
+//! `turn/start`, Goal mode (`codex.goal`, F195), and `turn/interrupt` on stop via shared
+//! `panel::RelayOwner`, never answering approvals/questions.
 use crate::board::{Board, Claim, Step, Task};
 use crate::hooks::{self, Told};
 use crate::panel::{

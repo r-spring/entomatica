@@ -1,8 +1,7 @@
 //! Pull requests and GitHub issues (F176, F191, F199): list, show, create and track PRs/MRs on
 //! GitHub (`gh`), GitLab (`glab`), Azure DevOps (`az`) and Bitbucket (REST v2.0 via `curl`),
 //! read GitHub issues into task prompts, and detect protected-branch push refusals.
-//! Adapted from `src/pr-provider.ts`, `src/github.ts`, `src/pr-board.ts` (r-spring/entomatical at
-//! 1a7e7f0, GNU GPL v3). Windowless subprocesses, non-interactive env, Bitbucket creds on stdin.
+//! Windowless subprocesses, non-interactive env, Bitbucket creds on stdin.
 use crate::program;
 use crate::util::{
     cli::{emit, CliArgs},

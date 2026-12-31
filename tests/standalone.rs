@@ -315,7 +315,6 @@ fn independent_terminals() {
     assert_eq!(snapshot["tasks"][0]["attempt"], 2);
     assert_eq!(snapshot["tasks"][1]["state"], "done");
     assert_eq!(snapshot["tasks"][2]["state"], "queued");
-    assert!(!dir.join(".entomatical").exists());
     assert!(git(&["status", "--porcelain"]).trim().is_empty());
 }
 

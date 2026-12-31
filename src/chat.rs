@@ -1,6 +1,5 @@
 //! Append-only agent chat board (F218); priority notes are parent-card or the user only.
-//! SOURCE: `src/chat-board.ts` (r-spring/entomatical `development/entomatica` @ `1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee`,
-//! GNU GPL version 3). Stored in SQLite with append-only triggers; caller delivers `notices`.
+//! Stored in SQLite with append-only triggers; caller delivers `notices`.
 
 use crate::util::{cli::CliArgs, fsx::read_regular_utf8_capped, sql::{open_wal_db, with_immediate_tx}, time::now_i64};
 use anyhow::{bail, ensure, Context, Result};

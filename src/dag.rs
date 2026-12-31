@@ -1,8 +1,6 @@
 //! Deterministic order of a plan's steps (F66).
 //!
-//! Adapted from r-spring/entomatical (rev 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL v3):
-//! `src/plan.ts` (`after` cycle check) and `src/workflow.ts` (slots). Rewritten in Rust
-//! using Kahn's algorithm with a declaration-order heap and [`Dag::waves`].
+//! Uses Kahn's algorithm with a declaration-order heap and [`Dag::waves`].
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::fmt;

@@ -289,7 +289,7 @@ jobs:
               if ($names -notcontains $want) { throw "VSIX missing bundled entry: $want" }
             }
             $forbidden = @(
-              '(?i)(^|/)(\.entomatica|\.entomatical|\.scratch|\.git|private|test|node_modules)(/|$)',
+              '(?i)(^|/)(\.entomatica|\.scratch|\.git|private|test|node_modules)(/|$)',
               '(?i)(^|/)\.env(\.|$)',
               '(?i)\.(vsix|sqlite|sqlite3|sqlite-wal|sqlite-shm|sqlite3-wal|sqlite3-shm|db|key|pem|pfx|p12|jks|log|map|cs)$',
               '(?i)(^|/)recorder/build\.js$'

@@ -1,7 +1,4 @@
 // New task starting defaults (ui.new-task, ui.defaults, ui.last.<agent>). UMD for page + Node tests.
-// Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
-// GNU GPL version 3 by its LICENSE file): media/board/form.js (startOnLastUsed).
-// Changed: board-scoped prefs, place/worktree/start/ultracode/orchestrator flags, unsent draft precedence, per-agent defaults.
 (function (root) {
   const PROVIDERS = ['claude', 'codex', 'grok', 'antigravity'], EFFORT = /^[a-z0-9_-]{1,20}$/i;
   const PERMISSIONS = ['ask', 'edits', 'auto', 'plan', 'bypass'], PLACES = ['terminal', 'held', 'panel'];

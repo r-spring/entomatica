@@ -1,7 +1,4 @@
 // Entomatica board page: the agent chat board drawer (F218).
-// SOURCE: media/board/chat.js (r-spring/entomatical, development/entomatica at
-// 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3).
-// Changes: UMD wrapper for Node tests; reads `state.chat`, posts `chatPost`; compact DOM helpers.
 (function (root) {
   'use strict';
   const CB_TEXT_CAP = 8000, CB_MAX_TARGETS = 10;

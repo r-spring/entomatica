@@ -1,6 +1,5 @@
 //! Saved prompts filled with the current subject and project context (no model call).
-//! Adapted from `src/prompt-buttons.ts`, r-spring/entomatical `development/entomatica` @ 1a7e7f0
-//! (GNU GPL version 3). Stored in Entomatica's home folder; context uses IDF-weighted word overlap.
+//! Stored in Entomatica's home folder; context uses IDF-weighted word overlap.
 use crate::{alike, board::{Board, Task}, handoff, home, recall, session::plain, util::{fsx, path::is_symlink_or_reparse, text}};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};

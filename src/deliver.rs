@@ -2,9 +2,7 @@
 //! files on its branch (leaving out secret-like files), then syncs to local main, pushes the
 //! worktree branch to the remote, or both.
 //!
-//! Adapted from `src/deliver.ts` (`deliver`, `deliveryDue`) and F108 in `docs/parity/FEATURES.md`,
-//! r-spring/entomatical `development/entomatica` at 1a7e7f0 (GNU GPL version 3, by its LICENSE
-//! file). Shares git steps with `finish.rs`; claims delivery atomically before running git.
+//! Shares git steps with `finish.rs`; claims delivery atomically before running git.
 use crate::board::{Asked, Board, Claimed};
 use crate::finish::{self, Bringing, Merged};
 use crate::session::{attached, said, Git};

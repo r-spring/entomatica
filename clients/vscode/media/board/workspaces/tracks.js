@@ -1,8 +1,4 @@
 // Tracks · every session on one clock: what it did, when it waited, and what it is at now.
-// Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
-// GNU GPL version 3 by its LICENSE file): media/board/workspaces/tracks.js
-// Changed: lanes are drawn from the whole record by kind of activity (time.js) and follow the clock; columns and
-// panes can be sized, moved and hidden; the time axis zooms and pans; open tasks by default.
 const TRACK_SPANS = [[300000, "5 min"], [900000, "15 min"], [3600000, "1 hour"], [14400000, "4 hours"], [43200000, "12 hours"], [86400000, "24 hours"], [604800000, "7 days"], [0, "Fit all"]];
 Entomatica.register({
   id: "tracks", name: "Tracks", description: "Every session on one clock: what it did, when it waited, what it is at now.",

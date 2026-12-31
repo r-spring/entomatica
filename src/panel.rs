@@ -1,12 +1,9 @@
 //! `panel ID`: Antigravity panel owner plus shared `PanelHost` and `RelayOwner<D: PanelDriver>`
 //! infrastructure reused by `src/codex_panel.rs` and `src/grok_panel.rs`.
 //!
-//! Antigravity panel behaviour follows `Board.startInProviderPanelNow` and `pollProviderPanels`
-//! in `src/board.ts` (lines 12779-12797 and 12933-12970) from `r-spring/entomatical`
-//! `development/entomatica` at `1a7e7f0` (GNU GPL v3, by its LICENSE file): launch brief prefixing,
-//! recording the conversation id before turns proceed, hub waiting/running/idle state mapping, and
-//! interrupted endings on cancel/failure/disappearance. Changes: new Rust code speaking JSON lines
-//! with the window, streaming transcripts incrementally, and factoring shared panel/relay-owner host.
+//! Launch brief prefixing, recording the conversation id before turns proceed, waiting/running/idle
+//! state mapping, and interrupted endings on cancel/failure/disappearance. Speaks JSON lines with
+//! the window and streams transcripts incrementally.
 use crate::board::{Board, Claim, Step, Task};
 use crate::hooks::{self, Told};
 use crate::relay::{self, LineRead};

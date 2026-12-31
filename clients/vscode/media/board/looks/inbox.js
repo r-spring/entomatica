@@ -1,7 +1,4 @@
 // Entomatica board, Inbox look: grouped status list + side-by-side inspector (or stacked pages when narrow).
-// Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
-// GNU GPL version 3 by its LICENSE file): media/board/looks/inbox.js
-// Changed: uses shared syncSummaryList() and drops dead archive/feature shims.
 const inboxRegion = (cls, key, ...kids) => el("div", { cls, data: { scroll: key } }, kids);
 const inboxNone = (text) => el("p", { cls: "none", text });
 function inboxSelectHint(model) {

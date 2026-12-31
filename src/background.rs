@@ -1,7 +1,4 @@
 //! Background-work holds for Claude turns that end with commands or sub-agents still running.
-//! Adapted from r-spring/entomatical `development/entomatica` @ 1a7e7f0 (GNU GPL version 3):
-//! `background`/`BG_ID_RE` (`hook/hook.js`), `commandsLeft`/`activeCommands`/`busyCommands`
-//! (`src/board.ts`), and `formatLiveHeartbeat` (`src/status-line.ts`).
 use super::{add_step, delegation, task, Step, Task, COLUMNS};
 use crate::util::{path as upath, text};
 use anyhow::Result;

@@ -2,11 +2,9 @@
 //! opened) within limits, recording every act on both tasks.
 //!
 //! Defaults (4 open, 100 total, 4 levels deep, max 8), non-widening child permissions, settled
-//! messages, and close conditions follow `src/orchestrator.ts` (`DEFAULT_CAPS`, `add`/`finish`
-//! refusals) and `docs/parity/FEATURES.md` (F71, F117, F120, F153, F189) from
-//! r-spring/entomatical `development/entomatica` at 1a7e7f0 (GNU GPL version 3). New code:
-//! per-task user limits, auto-delegation by default (disableable per board), fourth running-task
-//! cap, local-branch close check, and no cross-session typing. Runs inside `board` transactions.
+//! messages, close conditions, per-task user limits, auto-delegation by default (disableable per
+//! board), fourth running-task cap, local-branch close check, and no cross-session typing. Runs
+//! inside `board` transactions.
 use super::{add_step, capacity, fact, set_fact, Board, Step};
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};

@@ -2,9 +2,7 @@
 // Unified 4-provider panel engine: Claude wrapper panel, Antigravity server/tabs/owners,
 // and Codex & Grok relay panels.
 //
-// Extracted from clients/vscode/extension.js (adapted in parts from r-spring/entomatical,
-// branch development/entomatica, revision 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GPL-3.0).
-// Licensed GPL-3.0-only.
+// Extracted from clients/vscode/extension.js (GPL-3.0-only).
 
 const cp = require('child_process');
 const fs = require('fs');

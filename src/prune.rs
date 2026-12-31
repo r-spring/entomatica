@@ -1,6 +1,5 @@
 //! Done-task retention pruning (F217): `prune [--days N] [--dry-run]` or `ui.retention_days`.
-//! Concept follows `pruneBoardArtifacts` in `src/board.ts` (r-spring/entomatical
-//! `development/entomatica` @ 1a7e7f0, GNU GPL version 3). Keeps done parents of retained tasks.
+//! Keeps done parents of retained tasks.
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};

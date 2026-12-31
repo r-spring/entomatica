@@ -1,9 +1,4 @@
-/*
- * Carried over from Robert's own Entomatical board (imported from r-spring/entomatical
- * development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3):
- *   media/board/workspaces/tracks.css
- * Changed: lanes are canvases drawn by kind of activity; sizes come from columns and panes a person sets (time.css).
- */
+/* Entomatica board styles: Tracks workspace. (GPL-3.0-only) */
 .tr-studio { height: 100%; min-height: 420px; display: grid; grid-template-rows: auto auto minmax(140px, 1fr) auto minmax(84px, var(--tr-dock, 26%)); }
 .tr-seek { flex: 1 1 120px; min-width: 60px; accent-color: var(--w-accent); height: 24px; margin: 0; cursor: ew-resize; }
 .tr-clock { min-width: 62px; text-align: center; font: 550 12px var(--w-mono); color: var(--w-accent); }

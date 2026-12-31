@@ -1,9 +1,4 @@
-/*
- * Carried over from Robert's own Entomatical board (imported from r-spring/entomatical
- * development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3):
- *   media/board/entomatica.css
- * Changed: unscoped shared dialog chrome with paint containment, density vars for tile sizing, single-line Review buttons, native nesting.
- */
+/* Entomatica board styles: shared dialog chrome and controls. (GPL-3.0-only) */
 body.entomatica { --ea-height: 42px; --font-ui: var(--vscode-font-family, "Segoe UI", system-ui, sans-serif); }
 .ea-dialog {
   inset: 0; box-sizing: border-box; background-color: var(--vscode-editor-background, Canvas); background-image: linear-gradient(var(--raise), var(--raise)); color: var(--fg);

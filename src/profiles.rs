@@ -1,7 +1,5 @@
 //! Capability profiles (F110): per-provider MCP/skill/plugin allow/deny policies, built-in
 //! templates, strict-mode verification attestations, delegable subset enforcement, and CLI.
-//! Adapted from `src/profiles.ts`, `src/strict-attest.ts`, `src/strict-claude.ts`, and
-//! `src/profile-editor.ts` (r-spring/entomatical `development/entomatica` at 1a7e7f0, GNU GPL v3).
 use crate::util::cli::CliArgs;
 use crate::util::fsx::{read_regular_utf8_capped, remove_if_exists, write_json_atomic, write_json_atomic_private};
 use crate::util::hash::sha256_hex;

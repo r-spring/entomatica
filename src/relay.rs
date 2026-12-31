@@ -1,13 +1,10 @@
 //! `entomatica-codex`: JSON-RPC relay for Codex (`openai.chatgpt`) and shared `RelayHost`
 //! infrastructure reused by `entomatica-grok` (`src/grok_panel.rs`).
 //!
-//! Behaviour follows `wrapper/entomatical-codex.js`, `wrapper/relay-core.js`, and
-//! `tools/codex-panel-bridge.cjs` (`r-spring/entomatical` `development/entomatica` at
-//! `1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee`, GNU GPL v3): program discovery, pass-through,
-//! 64 MiB framed forwarding, per-window endpoints, `initialize` gating, `ento-` response holding
-//! (only for ids asked by this relay), Goal mode F195 extraction, and late title lookups. Changes:
-//! new Rust under `ENTOMATICA_HOME`, strict request-only allowlist (no approvals or budget
-//! overrides), and shared `RelayHost` + `RelayCore` + `RelayDriver`.
+//! Program discovery, pass-through, 64 MiB framed forwarding, per-window endpoints, `initialize`
+//! gating, `ento-` response holding (only for ids asked by this relay), Goal mode F195 extraction,
+//! and late title lookups. Runs under `ENTOMATICA_HOME` with a strict request-only allowlist (no
+//! approvals or budget overrides) and shared `RelayHost` + `RelayCore` + `RelayDriver`.
 use crate::{home, program, wire, wrap};
 use anyhow::{ensure, Context, Result};
 #[cfg(unix)]

@@ -1,9 +1,4 @@
-/*
- * Carried over from Robert's own Entomatical board (imported from r-spring/entomatical
- * development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3):
- *   media/board/workspaces/orbit.css
- * Changed: native CSS nesting, containment on map/inspector/rows.
- */
+/* Entomatica board styles: Orbit workspace. (GPL-3.0-only) */
 .orb-work { height: 100%; display: grid; grid-template-columns: minmax(0, 1fr) clamp(318px, 28%, 440px); min-height: 512px; }
 .orb-map { position: relative; isolation: isolate; min-width: 0; overflow: clip; display: grid; grid-template-rows: auto minmax(0, 1fr) auto 40px; padding: var(--w-gutter); contain: layout style paint;
   background: radial-gradient(ellipse 55% 65% at 50% 49%, color-mix(in srgb, var(--w-accent) 11%, transparent), transparent),

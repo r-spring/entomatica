@@ -1,9 +1,7 @@
 //! How each provider's own CLI program is started for a task (flags read from `--help` on
-//! 2026-12-19: claude, codex, grok, agy). Permission mappings and sign-in env clearing follow
-//! `src/board.ts`, `src/codex.ts`, and `src/acp.ts` (r-spring/entomatical `development/entomatica`
-//! at 1a7e7f0, GNU GPL version 3 by its LICENSE file). The code is new: direct CLI plans, scoped
-//! Claude `--settings`, optional WSL Codex launches with POSIX single-quoted hook paths, escaped
-//! Codex TOML `-c` values, and explicit bypass matching so unknown modes fail safe.
+//! 2026-12-19: claude, codex, grok, agy). Direct CLI plans, scoped Claude `--settings`, optional
+//! WSL Codex launches with POSIX single-quoted hook paths, escaped Codex TOML `-c` values, and
+//! explicit bypass matching so unknown modes fail safe.
 
 use crate::board::{Board, Task};
 use crate::session::plain;
@@ -297,8 +295,7 @@ fn claude_settings_with_model(db: &Board, task: &Task, panel: bool) -> Result<(P
     }
     // Ultracode has no CLI flag of its own (`--effort ultracode` would alter effort too); in
     // settings.json it applies to terminal and panel alike without touching effort.
-    // Adapted from `writeHooks` in src/board.ts (r-spring/entomatical at 4ebfa50b, GNU GPL v3),
-    // extended so `off` can also override a user setting.
+    // Also supports `off` to override a user setting.
     if !task.ultracode.is_empty() { settings["ultracode"] = json!(task.ultracode == "on"); }
     let mut resolved_model = None;
     if panel {

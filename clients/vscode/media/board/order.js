@@ -1,6 +1,4 @@
 // Manual per-lane card ordering persisted under pref ui.order: lane -> [[taskNumber, attempt], ...].
-// Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
-// GNU GPL version 3): media/board/arrange.js (F197 handPlaces/placeTile).
 (function (root) {
   const LANES = ['needs-input', 'review', 'running', 'queued', 'done'];
   const MOST = 500;

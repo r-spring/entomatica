@@ -1,9 +1,5 @@
 // Entomatica board page, drafts: composer normalization, explicit sidebar <-> tab copy sync (F229),
 // and pasted image/file attachment helpers (F127). UMD module (`BoardDrafts` / CommonJS).
-// Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
-// GNU GPL version 3 by its LICENSE file): media/board/{drafts,entomatica,form}.js.
-// Changed: packaged as UMD for Entomatica composer fields (incl. ultracode, goalMode, swarmMode,
-// agyOrchestrator); explicit on-request peer copy only.
 (function (root) {
   'use strict';
   const PEER_COPY_TIMEOUT_MS = 8000, ATTACH_MAX_BYTES = 20 * 1024 * 1024, ATTACH_MAX_BATCH_BYTES = 50 * 1024 * 1024, ATTACH_MAX_FILES = 10, IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp)$/i;

@@ -1,8 +1,6 @@
 'use strict';
 // Focused tests for the Wave 4 host polish helpers (clients/vscode/timings.js) and the F200 / F156
 // contract checks. Zero VS Code host, zero network, no provider sessions.
-// The helpers adapt src/extension.ts (r-spring/entomatical development/entomatica
-// at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3).
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');

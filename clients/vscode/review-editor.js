@@ -1,8 +1,6 @@
 'use strict';
 // F227, F216: editor half of reviewing a task's diff (Sidebar 0.7.0, engine 0.21.0).
-// Adapted from r-spring/entomatical (src/review-editor.ts, review-changes.ts `noteLocation`,
-// branch development/entomatica at 1a7e7f0, GPL-3.0). Changed: notes & reviewed commit live in
-// engine board fact `review`; unified walkDiff scanner; review.busy guarded across all async CLI ops.
+// Notes & reviewed commit live in engine board fact `review`; unified walkDiff scanner; review.busy guarded.
 
 const SCHEME = 'entomatica-review', NOTE_CAP = 4000, PATCH_CAP = 4 * 1024 * 1024, MAX_REVIEWS = 10;
 const NOTE_ID_RE = /^[A-Za-z0-9._-]+$/;

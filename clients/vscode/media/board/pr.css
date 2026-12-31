@@ -1,8 +1,4 @@
-/* Entomatica board page: Pull Requests dialogs, live badge, repo assignment bar, and card PR section (pr.js).
-   SOURCE: media/board/pr.css (r-spring/entomatical development/entomatica at
-   1a7e7f0, GNU GPL version 3, by its LICENSE file; see board/LICENSE). Changes: shared .ea-dialog chrome,
-   native CSS nesting, content-visibility on .pr-item; added live top-bar badge, live status pill, repo
-   default assignment bar, new-PR highlight, and per-PR Tackle dialog styles. */
+/* Entomatica board styles: Pull Requests dialogs, live badge, repo assignment bar, and card PR section (pr.js). (GPL-3.0-only) */
 .vs.ea-dialog.pr-dialog { box-sizing: border-box; width: min(700px, calc(100% - 16px)); max-height: calc(100% - 20px); overflow: auto; }
 :is(.pr-dialog, .pr-card-box) .pr-err { color: var(--err); font-size: 12px; margin: 6px 0; }
 .pr-dialog {

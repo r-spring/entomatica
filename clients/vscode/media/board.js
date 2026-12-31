@@ -1,8 +1,4 @@
 // Entomatica board page, drawing: render(), mounting a look, host message dispatch and tick scheduler.
-// Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
-// GNU GPL version 3): media/board.js.
-// Changed: pushed CLI lines; single visibility-aware tick scheduler with cached [data-bg] parse;
-// clears per-task UI state on mode/folder switch; click-away unified via openLayers().
 let indexedBoardRev = -1, indexedAgentsRunRev = -1, indexedHere, indexedClosing, hostFrame, blankFor = "", workspaceSig = "", lastLook = "", renderHeld = false, tickCount = 0;
 const directDirty = { screens: false, chat: false, notif: false };
 

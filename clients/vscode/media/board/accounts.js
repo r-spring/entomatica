@@ -1,6 +1,4 @@
 // Entomatica board page, sign-ins: Accounts popover, usage meters, limits, headroom & Daily usage.
-// Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
-// GNU GPL version 3): media/board/accounts.js, media/usage.js & media/board.js.
 const USAGE_STALE = 1_800_000, LIMIT_KEPT = 604_800_000;
 const usageOn = () => Array.isArray(state.usage), usageLevel = (p) => (p >= (partValue("acct.hot") || 85) ? "lv-hot" : p >= (partValue("acct.warm") || 75) ? "lv-warm" : "lv-ok");
 const usageMs = (s) => (typeof s === "number" && Number.isFinite(s) && s > 0 ? s * 1000 : 0);

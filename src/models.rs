@@ -1,10 +1,8 @@
 //! Provider model catalog, parsing, resolution, and on-demand sync (`grok models`, `agy models`,
 //! Codex `app-server`, Claude Code `initialize` control request — no prompt, no model call).
 //!
-//! Adapted from `src/models.ts`, `src/model-sync.ts`, `src/claude-models.ts`, `src/usage.ts`,
-//! `src/acp.ts`, and `src/codex.ts` in r-spring/entomatical `development/entomatica` at 1a7e7f0
-//! (GNU GPL version 3, by its LICENSE file). Changes: regex-free parsing, no timer, single list
-//! per provider, parallel `sync`, and provider-native labels/efforts/permissions.
+//! Regex-free parsing, no timer, single list per provider, parallel `sync`, and provider-native
+//! labels/efforts/permissions.
 
 use crate::board::{Board, Task};
 use crate::provider::{self, PROVIDERS};

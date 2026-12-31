@@ -1,11 +1,8 @@
 //! One step that brings a worktree task's work into the project and tidies up after it, with the
 //! checks and the list of changes that go with it.
 //!
-//! Adapted from `src/finish.ts` (`SECRET`, `scriptedCommitMessage`, `updateLocal`),
-//! `Board.completeSteps` in `src/board.ts`, and `src/checks.ts` from r-spring/entomatical
-//! `development/entomatica` at 1a7e7f0 (GNU GPL version 3, by its LICENSE file). The code is new.
-//! Changed: starts no model to resolve conflicts, never stops a session unless asked, runs nothing
-//! out of sight, opens no PR unless `--pr-on-reject`, and pushes only when `--push` is passed.
+//! Starts no model to resolve conflicts, never stops a session unless asked, runs nothing out of
+//! sight, opens no PR unless `--pr-on-reject`, and pushes only when `--push` is passed.
 use crate::board::Board;
 use crate::session::{attached, attached_or_away, branched, clear_leftover, come_home, drop_flag, folder, git_dir_fast, merge_in_project, own_folder, plain, release_links, said, settled, Git};
 pub(crate) use crate::session::midway;
@@ -866,7 +863,6 @@ fn normalize_crlf(bytes: &[u8]) -> Vec<u8> {
 }
 
 /// Checks a batch of untracked regular files against blobs on `branch` in a single `git cat-file --batch` call.
-/// Adapted from `matchesBlob` in `src/finish-untracked.ts` (r-spring/entomatical 1a7e7f0, GPL v3).
 fn batch_untracked_matches_branch(project: &Path, branch: &str, candidates: &[String]) -> Vec<bool> {
     const MAX_MATCH_BYTES: usize = 32 * 1024 * 1024;
     let mut results = vec![false; candidates.len()];
@@ -1434,7 +1430,6 @@ fn closable(db: &mut Board, id: u32) -> Result<std::result::Result<(String, Path
 }
 
 /// Close a worktree task whose work is already in the project's branch.
-/// Adapted from `finishLanded`/`finish` in `src/board.ts` & `src/orchestrator.ts` (r-spring/entomatical 1a7e7f0, GPL v3).
 pub fn close(db: &mut Board, id: u32) -> Result<String> {
     let refuse = |why: String| anyhow::anyhow!("close: nothing was changed: {why}. Finish on task #{id} is the user's");
     let _finish_lock = acquire_finish_lock(db.state_dir()).map_err(|e| refuse(format!("{e:#}")))?;

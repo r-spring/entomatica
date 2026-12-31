@@ -2,10 +2,6 @@
 // Antigravity's own panel (antigravity.js) against a fake window: the extension's exports, its
 // server and the clock are stand-ins below, so no server is called, no extension is activated, no
 // webview is opened and no provider's program is started.
-// Carried over from the cases of test/provider-panel.test.js (Entomatical,
-// r-spring/entomatical, branch development/entomatica, at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
-// GNU GPL version 3 by its LICENSE file) that still apply to a task's own tab, written again for
-// this module; the case for begin sending no message is new.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const vm = require('node:vm');

@@ -2,9 +2,6 @@
 // Dictate: local microphone recording + transcription via whisper-cli, parakeet-cli, or a custom
 // program. No audio or words leave this computer. Starts the speech program alongside recording
 // (`-f -`) so the model loads while speaking; ends every child process and cleans up temp files.
-// Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0, GPL-3.0): src/voice.ts,
-// src/speech-process.ts, src/parakeet.ts, src/speech-settings.ts.
-// Changed: local-only; silence stops all engines; stdin streaming; ./host-util helpers; O(1) chunk buffer.
 const cp = require('child_process');
 const fs = require('fs');
 const os = require('os');

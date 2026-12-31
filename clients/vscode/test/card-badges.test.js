@@ -1,9 +1,5 @@
 'use strict';
 // Focused Node unit tests for Wave 4 card-badges (F143, F13/F211, F204/F225, F172, F12, F130).
-//
-// Attribution: tests Entomatica's board card-badges module adapted from Robert's Entomatical board
-// (media/board/{card.js,card-parts.js,ui.js,card.css}, r-spring/entomatical,
-// branch development/entomatica, revision 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GPLv3).
 // Uses a minimal fake DOM document only; zero VS Code host, zero network, zero real sessions.
 
 const test = require('node:test');
@@ -86,8 +82,8 @@ function collectText(node) {
 test('source hygiene: card-badges.js never references innerHTML or outerHTML and CSS uses Harbour tokens', () => {
   const jsSrc = fs.readFileSync(JS_PATH, 'utf8');
   assert.doesNotMatch(jsSrc, /innerHTML|outerHTML/i);
-  assert.match(jsSrc, /1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee/);
-  assert.match(jsSrc, /GPLv3|GPL version 3/i);
+  assert.match(jsSrc, /Entomatica board page/);
+  assert.doesNotMatch(jsSrc, /entomatical/i);
 
   const cssSrc = fs.readFileSync(CSS_PATH, 'utf8');
   for (const token of ['--bg-2', '--line', '--text', '--muted', '--ok', '--warn', '--err', '--accent']) {
@@ -344,6 +340,7 @@ test('Wave 3 regressions: card.js, board.js, core.js, and attribution headers', 
 
   for (const file of ['card.js', 'core.js', 'bar.js', 'shell.js']) {
     const head = fs.readFileSync(path.join(boardDir, file), 'utf8').slice(0, 1200);
-    assert.match(head, /r-spring\/entomatical/, `${file} header missing r-spring/entomatical`);
+    assert.match(head, /Entomatica board page/, `${file} header missing Entomatica board page`);
+    assert.doesNotMatch(head, /entomatical/i, `${file} header should not reference entomatical`);
   }
 });

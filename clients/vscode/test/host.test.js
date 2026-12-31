@@ -593,7 +593,6 @@ test('the board page can create a board, add a task and turn it off', async (t) 
   await say({ type: 'on' });
   await until('the board comes back', () => tasks().length === 1);
   assert.equal(last('state').state.mode, 'board');
-  assert.equal(fs.existsSync(path.join(root, '.entomatical')), false);
 });
 
 test('the sidebar starts when what a refinement left behind cannot be removed', async (t) => {
@@ -3029,7 +3028,7 @@ test('View transcript opens a read-only Markdown tab of a task\u2019s prompts, a
 
 test('a newer sidebar installed beside this one reaches every page and Restart asks first, and a replaced command starts the feed again once', async (t) => {
   // This sidebar as VS Code installs it, a newer copy beside it, one VS Code marked for removal and
-  // the original app, which is another extension.
+  // another extension whose id shares the same prefix.
   const extensions = fs.mkdtempSync(path.join(scratch, 'extensions-'));
   const copy = (name, version) => {
     fs.mkdirSync(path.join(extensions, name));
@@ -3038,7 +3037,7 @@ test('a newer sidebar installed beside this one reaches every page and Restart a
   copy('r-spring.entomatica-0.6.3', '0.6.3');
   copy('r-spring.entomatica-0.6.4', '0.6.4');
   copy('r-spring.entomatica-0.6.9', '0.6.9');
-  copy('r-spring.entomatical-9.0.0', '9.0.0');
+  copy('r-spring.entomatica2-9.0.0', '9.0.0');
   fs.writeFileSync(path.join(extensions, '.obsolete'), JSON.stringify({ 'r-spring.entomatica-0.6.9': true }));
   const options = { command: '0.7.0', extensionFolder: path.join(extensions, 'r-spring.entomatica-0.6.3') };
   const s = await open(t, true, options);
@@ -5037,4 +5036,335 @@ test('accountLogin, accountAdd, and accountLogout set ENTOMATICA_REMOTE_LOGIN on
   s.closeTerminal(sshTerm, 0);
   await s.settle();
   assert.deepEqual(s.fake.sent('account').filter((c) => c[1] === 'sync'), [['account', 'sync', '--provider', 'antigravity']]);
+});
+
+test('isGitAuthFinishError classifies Git auth/credential failures accurately without false positives on non-auth errors', () => {
+  const { isGitAuthFinishError } = require('../host/finish.js');
+  const authErrors = [
+    [
+      'Finish stopped while pushing: Git could not fetch origin/main. Without --push, finish asks the remote for nothing',
+      "fatal: Unable to persist credentials with the 'wincredman' credential store.",
+      'bash: line 1: /dev/tty: No such device or address',
+      'error: failed to execute prompt script (exit code 1)',
+      "fatal: could not read Username for 'https://github.com': No such file or directory",
+    ].join('\n'),
+    "fatal: could not read Username for 'https://github.com': terminal prompts disabled",
+    "fatal: could not read Password for 'https://user@example.com': terminal prompts disabled",
+    "remote: Invalid username or token. Password authentication is not supported for Git operations.\nfatal: Authentication failed for 'https://github.com/org/repo.git/'",
+    'remote: Support for password authentication was removed on August 13, 2021.',
+    'git@github.com: Permission denied (publickey).',
+    'Permission denied (publickey,keyboard-interactive).',
+    'Host key verification failed.\nfatal: Could not read from remote repository.',
+    'fatal: Cannot prompt because user interactivity has been disabled. (GCM_INTERACTIVE=never)',
+    'git-credential-manager: failed to open interactive prompt',
+    'Could not open a connection to your authentication agent.',
+    'Logon failed, use ctrl+c to cancel basic credential prompt.',
+    'Finish stopped while pushing: Git could not authenticate non-interactively. Run entomatica finish 1 --push in an interactive terminal.',
+  ];
+  for (const sample of authErrors) {
+    assert.equal(isGitAuthFinishError(sample), true, `expected auth error: ${sample}`);
+  }
+
+  const nonAuthErrors = [
+    '',
+    null,
+    undefined,
+    'Finish stopped while pushing: ! [rejected] main -> main (non-fast-forward)',
+    'Finish stopped while pushing: remote: error: GH006: Protected branch update failed for refs/heads/main.',
+    'Finish stopped while pushing: origin/main and main have unrelated Git histories',
+    'Finish stopped while pushing: main follows no branch on a remote',
+    "Finish stopped while merging the project's branch into the task's: main and entomatica/1 changed the same places: a.js",
+    'Finish stopped while running the checks: Check 1 failed (bash: /dev/tty: No such device or address)',
+    'Finish stopped while running the checks: test_auth expected Authentication failed',
+    'Finish stopped while checking the task: Task #1 has no branch.',
+    'Finish stopped while committing the work: secret-like file .env',
+    'Finish stopped while pushing: The remote refused the push and the work is on this computer.',
+  ];
+  for (const sample of nonAuthErrors) {
+    assert.equal(isGitAuthFinishError(sample), false, `expected non-auth error: ${String(sample)}`);
+  }
+});
+
+test('Finish auth failures enable Finish in Terminal via notification and webview, scrub session env, preserve verdict, and enforce security guards', async (t) => {
+  const s = await open(t, true, { command: '0.35.0' });
+  const page = s.page();
+  await page.tell({ type: 'ready' });
+  await page.tell({ type: 'add', title: 'Remote push task', worktree: true, provider: 'claude', place: 'panel', prompt: 'Work' });
+  await page.tell({ type: 'add', title: 'Project folder task', worktree: false, provider: 'claude', place: 'panel', prompt: 'Local' });
+  Object.assign(s.fake.board.tasks[0], { state: 'review', group: 'review', isolated: true, attempt: 1 });
+  Object.assign(s.fake.board.tasks[1], { state: 'review', group: 'review', isolated: false, attempt: 1 });
+  await page.tell({ type: 'refresh' });
+  s.vscode.workspace.isTrusted = true;
+
+  const prevLower = process.env.entomatica_task;
+  process.env.entomatica_task = '99';
+  t.after(() => {
+    if (prevLower === undefined) delete process.env.entomatica_task;
+    else process.env.entomatica_task = prevLower;
+  });
+
+  const failFinishWith = (stderr) => {
+    s.fake.spawn = () => {
+      const child = fakeChild();
+      setImmediate(() => {
+        child.stderr.emit('data', stderr + '\n');
+        child.emit('close', 1);
+      });
+      return child;
+    };
+  };
+
+  // 1. Real wincredman + /dev/tty trace sets canFinishInTerminal + canFinishLocal and opens terminal from notification click.
+  const wincredTrace = [
+    'Finish stopped while pushing: Git could not fetch origin/main. Without --push, finish asks the remote for nothing',
+    "fatal: Unable to persist credentials with the 'wincredman' credential store.",
+    'bash: line 1: /dev/tty: No such device or address',
+    'error: failed to execute prompt script (exit code 1)',
+    "fatal: could not read Username for 'https://github.com': No such file or directory",
+  ].join('\n');
+  failFinishWith(wincredTrace);
+  s.answers.push('Finish in Terminal');
+  await page.tell({ type: 'finish', id: 1 });
+  await s.settle();
+
+  const wincredAsked = s.shown.asked.at(-1);
+  assert.deepEqual(wincredAsked.buttons, ['Finish in Terminal', 'Finish, no push', 'Show Output']);
+  assert.match(wincredAsked.text, /Git could not authenticate non-interactively/);
+  const finishLogEvents = page.posted.filter((m) => m.type === 'finishLog' && m.id === 1);
+  const failedLogMsg = finishLogEvents.find((m) => m.log && m.log.ok === false);
+  assert.ok(failedLogMsg, 'finishLog failure posted to webview');
+  assert.equal(failedLogMsg.log.canFinishInTerminal, true);
+  assert.equal(failedLogMsg.log.canFinishLocal, true);
+  assert.equal(failedLogMsg.log.canMarkDone, false);
+
+  assert.equal(s.terminals.length, 1, 'clicking Finish in Terminal creates one guarded terminal');
+  const term1 = s.terminals[0];
+  assert.equal(term1.options.name, 'Entomatica Finish #1');
+  assert.equal(term1.options.shellPath, cliFile);
+  assert.deepEqual(term1.options.shellArgs, ['--project', s.root, 'finish', '1', '--push', '--stop', '--verbose', '--kill-helpers']);
+  assert.equal(term1.options.cwd, s.root);
+  assert.equal(term1.options.isTransient, true);
+  assert.equal(term1.options.env.ENTOMATICA_TASK, null);
+  assert.equal(term1.options.env.ENTOMATICA_ATTEMPT, null);
+  assert.equal(term1.options.env.ENTOMATICA_PROJECT, null);
+  assert.equal(term1.options.env.entomatica_task, null);
+  assert.equal(s.client.finishLogs.has(1), false, 'launching Finish in Terminal clears stale finishLog');
+  assert.equal(page.last('finishLog').log, null);
+
+  // Closing the Finish terminal posts ended and wakes the feed.
+  const endedBefore = page.posted.filter((m) => m.type === 'ended' && m.id === 1).length;
+  const wakesBefore = s.fake.feeds[0].asked.filter((m) => m.type === 'wake').length;
+  s.closeTerminal(term1, 0);
+  await s.settle();
+  assert.equal(page.posted.filter((m) => m.type === 'ended' && m.id === 1).length, endedBefore + 1);
+  assert.ok(s.fake.feeds[0].asked.filter((m) => m.type === 'wake').length > wakesBefore);
+
+  // 2. Other auth errors also set canFinishInTerminal: true and canFinishLocal: true.
+  for (const err of [
+    "Finish stopped while pushing: fatal: could not read Username for 'https://github.com': terminal prompts disabled",
+    "Finish stopped while pushing: fatal: Authentication failed for 'https://github.com/org/repo.git/'",
+    'Finish stopped while pushing: git@github.com: Permission denied (publickey).',
+    'Finish stopped while pushing: Host key verification failed.\nfatal: Could not read from remote repository.',
+  ]) {
+    failFinishWith(err);
+    s.answers.push('Show Output');
+    await page.tell({ type: 'finish', id: 1 });
+    await s.settle();
+    const entry = s.client.finishLogs.get(1);
+    assert.equal(entry?.canFinishInTerminal, true, `canFinishInTerminal for: ${err}`);
+    assert.equal(entry?.canFinishLocal, true, `canFinishLocal for: ${err}`);
+    assert.deepEqual(s.shown.asked.at(-1).buttons, ['Finish in Terminal', 'Finish, no push', 'Show Output']);
+  }
+
+  // 3. Non-auth push errors set canFinishLocal: true and canFinishInTerminal: false.
+  for (const err of [
+    'Finish stopped while pushing: ! [rejected] main -> main (non-fast-forward)',
+    'Finish stopped while pushing: remote: error: GH006: Protected branch update failed for refs/heads/main.',
+    'Finish stopped while pushing: origin/main and main have unrelated Git histories',
+    'Finish stopped while pushing: main follows no branch on a remote',
+  ]) {
+    failFinishWith(err);
+    s.answers.push('Show Output');
+    await page.tell({ type: 'finish', id: 1 });
+    await s.settle();
+    const entry = s.client.finishLogs.get(1);
+    assert.equal(entry?.canFinishLocal, true, `canFinishLocal for: ${err}`);
+    assert.equal(entry?.canFinishInTerminal, false, `canFinishInTerminal must be false for: ${err}`);
+    assert.deepEqual(s.shown.asked.at(-1).buttons, ['Finish, no push', 'Show Output', 'Fix Error\u2026']);
+  }
+
+  // 4. Local-only finish (push: false) never sets canFinishInTerminal even if stderr mentions /dev/tty.
+  failFinishWith('bash: /dev/tty: No such device or address');
+  s.answers.push('Show Output');
+  await s.client.finishReview(1, { push: false });
+  await s.settle();
+  assert.equal(s.client.finishLogs.get(1)?.canFinishInTerminal, false);
+
+  // 5. Webview { type: 'finishInTerminal', id } launches terminal and preserves verdict from failed Finish.
+  failFinishWith(wincredTrace);
+  s.answers.push('Show Output');
+  await s.client.finishReview(1, { push: true, verdict: 'pass' });
+  await s.settle();
+  assert.equal(s.client.finishLogs.get(1)?.verdict, 'pass');
+  const termsBefore = s.terminals.length;
+  await page.tell({ type: 'finishInTerminal', id: 1 });
+  assert.equal(s.terminals.length, termsBefore + 1);
+  assert.deepEqual(s.terminals.at(-1).options.shellArgs, ['--project', s.root, 'finish', '1', '--push', '--pass', '--stop', '--verbose', '--kill-helpers']);
+
+  // Older CLI (<0.26.0) omits --verbose and --kill-helpers.
+  const prevCmd = s.client.command;
+  s.client.command = '0.25.0';
+  await page.tell({ type: 'finishInTerminal', id: 1, verdict: 'miss' });
+  assert.deepEqual(s.terminals.at(-1).options.shellArgs, ['--project', s.root, 'finish', '1', '--push', '--miss', '--stop']);
+  s.client.command = prevCmd;
+
+  // 6. Security guards: untrusted workspace, workspace entomatica.path overrides, unsafe chars/${...}, non-isolated task.
+  failFinishWith(wincredTrace);
+  s.answers.push('Show Output');
+  await page.tell({ type: 'finish', id: 1 });
+  await s.settle();
+  assert.equal(s.client.finishLogs.has(1), true);
+
+  for (const trustVal of [false, undefined]) {
+    s.vscode.workspace.isTrusted = trustVal;
+    const beforeTerms = s.terminals.length;
+    const beforeWarns = s.shown.warnings.length;
+    await page.tell({ type: 'finishInTerminal', id: 1 });
+    assert.equal(s.terminals.length, beforeTerms, `untrusted workspace (${String(trustVal)}) must not open terminal`);
+    assert.equal(s.shown.warnings.length, beforeWarns + 1);
+    assert.match(s.shown.warnings.at(-1), /trusted project/);
+    assert.equal(s.client.finishLogs.has(1), true, 'rejected launch keeps finishLog');
+  }
+  s.vscode.workspace.isTrusted = true;
+
+  const origGetConfig = s.vscode.workspace.getConfiguration;
+  for (const overrideField of ['workspaceValue', 'workspaceFolderValue', 'workspaceRemoteValue', 'workspaceFolderRemoteValue']) {
+    s.vscode.workspace.getConfiguration = (section) => {
+      const base = origGetConfig(section);
+      if (section !== 'entomatica') return base;
+      return { ...base, inspect: (key) => (key === 'path' ? { key, globalValue: cliFile, [overrideField]: '/evil/entomatica' } : base.inspect(key)) };
+    };
+    const beforeTerms = s.terminals.length;
+    const beforeWarns = s.shown.warnings.length;
+    await page.tell({ type: 'finishInTerminal', id: 1 });
+    assert.equal(s.terminals.length, beforeTerms, `${overrideField} override must not open terminal`);
+    assert.equal(s.shown.warnings.length, beforeWarns + 1);
+    assert.match(s.shown.warnings.at(-1), /workspace override for entomatica\.path/);
+    assert.equal(s.client.finishLogs.has(1), true);
+  }
+  s.vscode.workspace.getConfiguration = origGetConfig;
+
+  const origRoot = s.client.root.bind(s.client);
+  for (const badRoot of ['/tmp/${workspaceFolder}/proj', '/tmp/proj\nbad']) {
+    s.client.root = () => badRoot;
+    const beforeTerms = s.terminals.length;
+    const beforeWarns = s.shown.warnings.length;
+    await page.tell({ type: 'finishInTerminal', id: 1 });
+    assert.equal(s.terminals.length, beforeTerms, `unsafe root ${JSON.stringify(badRoot)} must not open terminal`);
+    assert.equal(s.shown.warnings.length, beforeWarns + 1);
+    assert.match(s.shown.warnings.at(-1), /control characters or editor variables/);
+    assert.equal(s.client.finishLogs.has(1), true);
+  }
+  s.client.root = origRoot;
+
+  // Non-isolated task is refused cleanly without opening a terminal.
+  const termsBeforeNonIso = s.terminals.length;
+  await page.tell({ type: 'finishInTerminal', id: 2 });
+  assert.equal(s.terminals.length, termsBeforeNonIso);
+  assert.match(s.shown.info.at(-1), /works in the project folder/);
+});
+
+test('card finishStopView renders Finish in Terminal as primary button on auth failures and keeps Finish, no push primary on non-auth push failures', () => {
+  const vm = require('vm');
+  const cardSrc = fs.readFileSync(path.join(__dirname, '..', 'media', 'board', 'card.js'), 'utf8').replace(/\r\n/g, '\n');
+  const extract = (start) => {
+    const at = cardSrc.indexOf('\n' + start);
+    assert.ok(at >= 0, start);
+    const rest = cardSrc.slice(at + 1);
+    return start.startsWith('function') ? rest.slice(0, rest.indexOf('\n}\n') + 3) : rest.slice(0, rest.indexOf('\n') + 1);
+  };
+  const renderStop = ({ finishLogs = {}, detailFinish = null, isolated = true } = {}) => {
+    const buttons = [];
+    const recordBtn = (label, type, title, kind) => {
+      const btn = { label, type, title, kind };
+      buttons.push(btn);
+      return btn;
+    };
+    const context = vm.createContext({
+      state: { finishLogs, conflicts: null, pendingFinishes: {} },
+      detailOf: () => (detailFinish ? { finish: detailFinish } : null),
+      el: (_tag, _props, ...kids) => ({ kids }),
+      icon: () => null,
+      clock: () => '12:00',
+      send() {},
+      button: (label, _fn, title, kind) => recordBtn(label, 'button', title, kind),
+      taskAction: (_t, label, type, title, kind) => recordBtn(label, type, title, kind),
+      carryOnButton: (_t, label, _from, title, kind) => recordBtn(label, 'carryOn', title, kind),
+      finishing: () => true,
+      handing: () => true,
+      landed: () => false,
+      changesOf: () => null,
+      renderOwnSet: new Set(),
+    });
+    vm.runInContext([
+      'let conflictsRef',
+      'const REMOTE_FINISH_RE',
+      'function conflictOf',
+      'function conflictFixed',
+      'function finishStopped',
+      'function finishStopView',
+    ].map(extract).join('\n'), context);
+    context.finishStopView({ id: '1', n: 1, isolated, state: 'review', runs: 1, sessionId: 'sess-1' });
+    return buttons;
+  };
+
+  // Host flagged canFinishInTerminal: true -> Finish in Terminal is primary (b-pri), Finish, no push is secondary (b-sec).
+  const authBtns = renderStop({
+    finishLogs: {
+      1: {
+        ok: false, at: 100, error: "fatal: Unable to persist credentials with the 'wincredman' credential store.",
+        canFinishInTerminal: true, canFinishLocal: true, canMarkDone: false,
+      },
+    },
+  });
+  const termBtn = authBtns.find((b) => b.label === 'Finish in Terminal');
+  const localBtn = authBtns.find((b) => b.label === 'Finish, no push');
+  assert.ok(termBtn, 'Finish in Terminal button rendered');
+  assert.equal(termBtn.type, 'finishInTerminal');
+  assert.equal(termBtn.kind, 'b-pri');
+  assert.match(termBtn.title, /integrated terminal.*authenticate and push/i);
+  assert.ok(localBtn, 'Finish, no push button rendered');
+  assert.equal(localBtn.kind, 'b-sec');
+
+  // Host flagged canFinishInTerminal: false, canFinishLocal: true -> no Finish in Terminal; Finish, no push is primary (b-pri).
+  const nonAuthBtns = renderStop({
+    finishLogs: {
+      1: {
+        ok: false, at: 100, error: 'Finish stopped while pushing: ! [rejected] main -> main (non-fast-forward)',
+        canFinishInTerminal: false, canFinishLocal: true, canMarkDone: false,
+      },
+    },
+  });
+  assert.equal(nonAuthBtns.some((b) => b.label === 'Finish in Terminal'), false);
+  assert.equal(nonAuthBtns.find((b) => b.label === 'Finish, no push')?.kind, 'b-pri');
+
+  // Persisted detail.finish after window reload (no finishLogs in memory) still detects remote auth error.
+  const reloadedAuthBtns = renderStop({
+    detailFinish: {
+      ok: false, at: 100,
+      text: "Finish stopped while pushing: fatal: Unable to persist credentials with the 'wincredman' credential store.\nbash: line 1: /dev/tty: No such device or address",
+    },
+  });
+  assert.equal(reloadedAuthBtns.find((b) => b.label === 'Finish in Terminal')?.kind, 'b-pri');
+  assert.equal(reloadedAuthBtns.find((b) => b.label === 'Finish, no push')?.kind, 'b-sec');
+
+  // Persisted check failure mentioning /dev/tty must NOT show Finish in Terminal or Finish, no push.
+  const checkBtns = renderStop({
+    detailFinish: {
+      ok: false, at: 100,
+      text: 'Finish stopped while running the checks: Check 1 failed: bash: /dev/tty: No such device or address',
+    },
+  });
+  assert.equal(checkBtns.some((b) => b.label === 'Finish in Terminal'), false);
+  assert.equal(checkBtns.some((b) => b.label === 'Finish, no push'), false);
 });

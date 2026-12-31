@@ -1,10 +1,6 @@
 'use strict';
 // Antigravity's own panel (F131, F220): starts, sends to, stops, lists, archives, and displays a
 // task's conversation in Google's Antigravity extension (`google.google-antigravity`) in a task tab.
-// Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0, 2575def, cb49f6f, GPL-3.0):
-// src/providerPanel.ts, src/acp.ts, src/models.ts, src/extension.ts.
-// Changed: plain JS, split begin/send, dedicated tab only, shared compareVersions/reason from
-// ./host-util, unified parent/root trajectory walk, and in-flight/TTL-capable configs().
 
 const crypto = require('crypto');
 const path = require('path');

@@ -1,7 +1,5 @@
 //! Finished-work records (`reference`) and prompt-source outcome reports (`report`/`table`).
-//! Adapted from `reference`/`cardRow` (`tools/board.js`), `outcomeOf` (`src/efficiency.ts`), and
-//! `tools/prompt-outcomes.js`, r-spring/entomatical `development/entomatica` @ 1a7e7f0 (GNU GPL
-//! version 3). Built on demand with a 64-bit FNV-1a stamp.
+//! Built on demand with a 64-bit FNV-1a stamp.
 use crate::{activity, board::{Board, Task}, handoff, review, util::{hash::fnv1a_hex, text::truncate_chars}};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Map, Value};

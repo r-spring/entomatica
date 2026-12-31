@@ -2,11 +2,9 @@
 //! returns board events and the next offset.
 //!
 //! Layout (`brain/<id>/.system_generated/logs/transcript.jsonl` under `~/.gemini/antigravity-cli`
-//! or `~/.gemini/antigravity`), step kinds, tool normalization, and WAIT status detection follow
-//! `extractAgyTranscriptEvents`, `extractAgyText`, and `parseAgyToolCallInfo` in `src/agyStore.ts`
-//! (`r-spring/entomatical` `development/entomatica` at `1a7e7f0`, GNU GPL v3). Changes: reads only
-//! JSONL transcripts, supports word/numeric statuses, streams incrementally, settles replies on
-//! next prompt or unchanged file state, and matches conversations by first prompt.
+//! or `~/.gemini/antigravity`): reads JSONL transcripts, supports word/numeric statuses, streams
+//! incrementally, settles replies on next prompt or unchanged file state, and matches conversations
+//! by first prompt.
 use crate::util::time::parse_iso8601_secs;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;

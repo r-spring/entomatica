@@ -1,6 +1,4 @@
 //! Scheduled starts for queued tasks: after a sign-in's next reset, or at an explicit time.
-//! Adapted from `src/board.ts`, `src/usage-history.ts`, and F173 (`docs/parity/FEATURES.md`),
-//! r-spring/entomatical `development/entomatica` at 1a7e7f0 (GNU GPL v3). Rewritten in Rust.
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use crate::{board::{Board, Task}, history, limits, usage};

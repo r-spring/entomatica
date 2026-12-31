@@ -1,6 +1,4 @@
-//! Programs are started by their full path from PATH, never from a task's folder. Adapted in
-//! behaviour from `src/program.ts` (r-spring/entomatical `development/entomatica`
-//! at 1a7e7f0, GNU GPL version 3 by its LICENSE file); the code is new.
+//! Programs are started by their full path from PATH, never from a task's folder.
 use anyhow::{bail, ensure, Context, Result};
 use std::{env, ffi::{OsStr, OsString}, path::{Path, PathBuf}, process::Command};
 

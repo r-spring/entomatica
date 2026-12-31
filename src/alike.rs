@@ -1,6 +1,5 @@
 //! Duplicate-task word/ID/path warning (never blocks adding a task).
-//! Adapted from `duplicateSignals` and `findDuplicateCards` in `tools/board.js`, r-spring/entomatical
-//! `development/entomatica` @ 1a7e7f0 (GNU GPL version 3). Regex-free Rust with binary-searched stopwords.
+//! Regex-free Rust with binary-searched stopwords.
 use crate::board::Task;
 use crate::util::text::clip_chars;
 use std::collections::BTreeSet;

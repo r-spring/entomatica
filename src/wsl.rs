@@ -1,9 +1,7 @@
 //! Windows <-> WSL path translation (F61), attachment translation (F186), and Linux `RLIMIT_AS`
 //! memory limits (F138).
 //!
-//! Attribution: adapted from `r-spring/entomatical` (`development/entomatica` at `1a7e7f0`, GNU
-//! GPL version 3 per `LICENSE`): `src/wsl.ts`, `src/attachments.ts`, `src/codex.ts`,
-//! `src/memory.ts`. Changes: standalone Rust implementation using `program::windowless` on Windows
+//! Standalone Rust implementation using `program::windowless` on Windows
 //! and a Linux `setrlimit(RLIMIT_AS)` wrapper with an explicit `UnsupportedPlatform` no-op.
 
 use crate::program;
@@ -267,7 +265,7 @@ mod tests {
     #[test]
     fn codex_script_uses_entomatica_slice() {
         let s = wsl_codex_script();
-        assert!(s.contains("--slice=entomatica-codex.slice") && s.contains("set-property --runtime entomatica-codex.slice") && !s.contains("entomatical-codex.slice"));
+        assert!(s.contains("--slice=entomatica-codex.slice") && s.contains("set-property --runtime entomatica-codex.slice"));
     }
 
     #[test]

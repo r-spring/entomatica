@@ -1,9 +1,6 @@
 //! Context stores for tasks: Obsidian local Markdown vaults (F85) and Asana projects/tasks (F64).
 //!
-//! Adapted in behaviour from `src/obsidian.ts` and `src/asana.ts` in `r-spring/entomatical`
-//! (`development/entomatica` at revision `1a7e7f0`, GNU GPL version 3 per `LICENSE`).
-//!
-//! Changes in Rust: explicit scan coverage warnings (`truncated`, `warning`), depth/size caps,
+//! Explicit scan coverage warnings (`truncated`, `warning`), depth/size caps,
 //! zero-copy YAML frontmatter parser with inline comment stripping, symlink & Windows reparse-point
 //! guards, UTF-8 char-boundary truncation, opt-in write-back, and full-path windowless `curl`
 //! with `--config -` on stdin so tokens never appear on argv or disk.

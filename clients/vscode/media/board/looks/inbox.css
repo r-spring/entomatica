@@ -1,9 +1,4 @@
-/*
- * Carried over from Robert's own Entomatical board (the reference snapshot in this repository, imported from
- * Entomatical's development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3 by its LICENSE file):
- *   media/board/looks/inbox.css
- * Changed: native CSS nesting.
- */
+/* Entomatica board styles: Inbox look. (GPL-3.0-only) */
 .vs[data-look="inbox"] {
   .ib { position: absolute; inset: 0; display: grid; grid-template-columns: 208px 380px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
   :is(.ib-rail, .ib-list, .ib-insp) { overflow: auto; }

@@ -1,7 +1,4 @@
 // Entomatica workspace author API. Registered themes are trusted extension source; recipes are pure data.
-// Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
-// GNU GPL version 3 by its LICENSE file): media/board/workspaces/kit.js
-// Changed: delegates DOM/SVG/dialog helpers to core.js/ui.js (el, svgEl, dialogBox); drops dead archive shims.
 (() => {
   const host = globalThis.Entomatica;
   const { themes, profiles, views } = host._state;

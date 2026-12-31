@@ -1,4 +1,3 @@
-<!-- Adapted from docs/agents/HANDOFF-FORMAT.md (r-spring/entomatical, development/entomatica at 1a7e7f0, GNU GPL version 3 by its LICENSE file). Redesigned for Entomatica Handoff Schema v2: YAML frontmatter, execution-first two-tier layout (required self-contained Handoff prompt + on-demand supporting context), preflight drift checks, hard boundaries before plan, dirty/in-flight disposition, read-first vs reference pointers, locked decisions & dead ends, and pre-save gate. -->
 # Writing a handoff doc (`entomatica-handoff/v2`)
 
 A handoff is an **executable contract** for a zero-context session, not a progress journal. Write it so the receiving agent starts in the right workspace, verifies nothing drifted, obeys every boundary, loads only the context it needs, and executes faithfully on turn 1.

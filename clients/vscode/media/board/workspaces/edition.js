@@ -1,7 +1,4 @@
 // Edition · personal reading list and daily brief layout.
-// Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
-// GNU GPL version 3 by its LICENSE file): media/board/workspaces/edition.js
-// Changed: added render signature short-circuiting to skip redundant rebuilds on unchanged snapshots.
 Entomatica.register({
   id: "edition", name: "Edition", description: "Read the day's work, answer questions and save a personal reading list.",
   mark: "M3 5h7l2 2 2-2h7v14h-7l-2 2-2-2H3zM12 7v13M6 9h3M6 12h3M15 9h3M15 12h3",

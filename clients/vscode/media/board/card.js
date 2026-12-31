@@ -1,9 +1,5 @@
 // Entomatica board page, cards: task summaries, open card views, actions, model menus, composer,
 // Carry on and Edit dialogs.
-// Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
-// GNU GPL version 3 by its LICENSE file): media/board/{card,compose,board}.js.
-// Changed: standalone CLI actions, interactive card terminal (F89), unified createAgentFields +
-// dialogBox + clampPopup + rpcGate across Composer/Carry on/Edit, unified Codex & Grok panel notices.
 
 const PLACE_WORDS = { terminal: "VS Code terminal", held: "Terminal", panel: "Claude’s panel" };
 const PANEL_NAMES = { antigravity: "Antigravity’s panel", codex: "Codex’s panel", grok: "Grok’s panel" };
@@ -518,22 +514,26 @@ function finishStopped(t) {
   const fact = detailOf(t)?.finish, log = state.finishLogs?.[t.id], kept = fact?.ok === false && typeof fact.text === "string" ? fact.text.trim() : "";
   const seen = log?.ok === false ? [log.error, log.text].map((s) => (typeof s === "string" ? s.trim() : "")).find(Boolean) || "" : "";
   const text = kept || seen, at = (kept && fact.at) || (seen && log.at) || 0;
-  return text && !conflictFixed(t, text, at) ? { text, at, kept: !!kept, remote: !!seen && log.canFinishLocal === true, noBranch: !!seen && log.canMarkDone === true } : null;
+  return text && !conflictFixed(t, text, at) ? { text, at, kept: !!kept, seen: !!seen, remote: !!seen && log.canFinishLocal === true, auth: !!seen && log.canFinishInTerminal === true, noBranch: !!seen && log.canMarkDone === true } : null;
 }
 function finishStopView(t) {
   const stopped = finishStopped(t);
   if (!finishing() || (t.state === "done" && !(t.isolated && changesOf(t)?.data?.has_branch === true)) || !stopped) return null;
   const noBranch = stopped.noBranch || /has no branch/i.test(stopped.text);
-  const canLocal = !noBranch && t.isolated && (stopped.remote || REMOTE_FINISH_RE.test(stopped.text) || landed(t));
+  const nonRemoteStage = /(?:^|\n)\s*finish stopped while (?:running the checks|committing the work|merging\b|checking the task|stopping\b|bringing the work|removing the task|marking the task|switching the task|ending leftover)/i.test(stopped.text);
+  const authText = !nonRemoteStage && /wincredman|unable to persist credentials|could not read (?:username|password)|terminal prompts disabled|failed to execute prompt script|\/dev\/tty|authentication failed|invalid username or token|support for password authentication was removed|permission denied\s*\(publickey[^)]*\)|host key verification failed|could not read from remote repository|gcm_interactive|cannot prompt because|interactivity has been disabled|credential-manager[^\n]*(?:interactive|prompt|failed|unable|cannot|could not|disabled|denied|error)|(?:interactive|prompt)[^\n]*credential-manager|could not open a connection to your authentication agent|logon failed|could not authenticate|interactive terminal/i.test(stopped.text);
+  const canTerminal = !noBranch && t.isolated && (stopped.auth || (!stopped.seen && REMOTE_FINISH_RE.test(stopped.text) && authText));
+  const canLocal = !noBranch && t.isolated && (canTerminal || stopped.remote || REMOTE_FINISH_RE.test(stopped.text) || landed(t));
   const canResumeFix = !noBranch && !canLocal && t.state !== "done" && (!!t.sessionId || renderOwnSet.has(t.id));
   return el("div", { cls: "finish-stop" }, el("p", { cls: "ln err" }, icon("alert"), el("span", { text: "The last Finish stopped" + (stopped.at ? ` at ${clock(stopped.at * 1000)}.` : ".") })),
     el("pre", { cls: "ev-tail", text: stopped.text }), el("div", { cls: "acts" },
       noBranch && t.state !== "done" && taskAction(t, "Mark done", "done", "This task has no branch left to merge. Mark it done.", "b-pri", "done"),
-      canLocal && taskAction(t, "Finish, no push", "finishLocal", "Bring its work into the project here, clear its folder away and mark it done. Nothing is pushed.", "b-pri", "done"),
+      canTerminal && taskAction(t, "Finish in Terminal", "finishInTerminal", "Open Finish in a VS Code integrated terminal so Git and VS Code can authenticate and push.", "b-pri", "term"),
+      canLocal && taskAction(t, "Finish, no push", "finishLocal", "Bring its work into the project here, clear its folder away and mark it done. Nothing is pushed.", canTerminal ? "b-sec" : "b-pri", "done"),
       canResumeFix && taskAction(t, "Resume to fix", "resumeFixFinish", "Resume this task’s own conversation and ask it to read the Finish error, fix it and commit in its folder", "b-pri", "send"),
       stopped.kept && taskAction(t, "Leave this for the task", "leaveFinish", "Leave these words as a message the task reads when it next runs. Nothing is sent until you click.", "b-sec", "send"),
       button("Show output", (e) => { e.stopPropagation(); send("showFinishOutput"); }, "Open the verbose Entomatica: Finish output channel", "b-sec", "term"),
-      handing() && t.runs >= 1 && !noBranch && carryOnButton(t, "Fix error…", "finish", "Have a new conversation find and fix what stopped it, on the agent, account and model you pick", canLocal || canResumeFix ? "b-sec" : "b-pri")));
+      handing() && t.runs >= 1 && !noBranch && carryOnButton(t, "Fix error…", "finish", "Have a new conversation find and fix what stopped it, on the agent, account and model you pick", canTerminal || canLocal || canResumeFix ? "b-sec" : "b-pri")));
 }
 
 // ---- Shared dialog builder for Carry on… & Edit -------------------------------------------------
@@ -750,7 +750,7 @@ function cardSectionSpecs(t, sSig = summarySig(t)) {
   const mainSpecs = [
     { key: "goal", sig: `${rawHash(goalData)}|d${dRev}|p${partValue("open.goal")}`, build: () => { const pg = goalData && typeof BoardGoalBadge === "object" && BoardGoalBadge.parseGoalFact ? BoardGoalBadge.parseGoalFact(goalData) : null; return pg && BoardGoalBadge.renderGoalBadge ? sec("goal", "Goal", BoardGoalBadge.renderGoalBadge(pg, { controls: true, onAction: (action) => send(action, { id, objective: pg.objective }) }), "open.goal") : null; } },
     { key: "context", sig: `d${dRev}|${t.state}|${t.runs}|${t.provider}|${partValue("open.contextWarm")}|${partValue("open.contextHot")}`, build: () => (B?.renderContextWarmth ? B.renderContextWarmth(det.context_budget || (det.context && (typeof det.context.percent === "number" || det.context.tier) ? det.context : null), { warmAt: partValue("open.contextWarm"), hotAt: partValue("open.contextHot"), onCarryOn: mayCarryOn(t) ? () => openCarryOn(renderTasksById.get(id) || t) : undefined }) : null) },
-    { key: "now", sig: `${sSig}|d${dRev}|c${cRev}|${state.codexPanel || ""}|${state.grokPanel || ""}`, build: () => sec("now", "Now", nowBlocks(t)) },
+    { key: "now", sig: `${sSig}|d${dRev}|c${cRev}|fl${state.finishLogs?.[id]?.at || 0}:${state.finishLogs?.[id]?.canFinishInTerminal ? 1 : 0}:${state.finishLogs?.[id]?.canFinishLocal ? 1 : 0}|${state.codexPanel || ""}|${state.grokPanel || ""}`, build: () => sec("now", "Now", nowBlocks(t)) },
     { key: "run", sig: `ag${BoardAgents.has(id) || renderKidsByParent.has(id) ? 1 : 0}|sw${BoardAgents.swarmSig?.(id, t.swarm) || ""}|p${partValue("open.subtasks")}`, build: () => { const hasSw = !!(t.swarm || BoardAgents.hasSwarm?.(id)), hasOther = !!(BoardAgents.hasNonSwarm?.(id) || renderKidsByParent.has(id)); return sec("run", hasSw ? (hasOther ? "Swarm & Subtasks" : "Swarm") : "Subtasks", BoardAgents.section(t), "open.subtasks"); } },
     { key: "processes", sig: `${t.runs > 0 ? 1 : 0}|p${partValue("open.processes")}`, build: () => BoardAgents.watchProcs(sec("processes", "Processes", t.runs > 0 && BoardAgents.procSection(id), "open.processes")) },
     { key: "activityStrip", sig: `d${dRev}|p${partValue("open.activityStrip")}`, build: () => { const st = B?.renderActivityStrip?.(det.activity_strip, [], { onOpenTask: (kidId) => openCard(String(kidId)) }); return st ? sec("activityStrip", "Activity strip", st, "open.activityStrip") : null; } },
@@ -960,7 +960,7 @@ function syncModeToggles(p, place, goalBtn, swarmBtn, modeRow, { goalOn = true, 
 }
 const goalBox = Object.assign(toggleButton(!!draft.goalMode, "Goal: On", "Goal: Off", GOAL_TIP_CODEX), { hidden: true });
 const swarmBox = Object.assign(toggleButton(!!draft.swarmMode, "Swarm: On", "Swarm: Off", SWARM_TIP_AGY), { hidden: true });
-// Adapted from r-spring/entomatical (4ebfa50b, GNU GPL v3): media/board/form.js (F230 Ultracode).
+// F230 Ultracode toggle.
 const ultracodeBox = Object.assign(asPart("new.ultracode", toggleButton(draft.ultracode === "on", "Ultracode: On", "Ultracode: Off", `${ULTRACODE_TIP} Click to switch.`)), { hidden: true });
 const ultracodeSet = () => (ultracodeBox.hidden ? "" : ultracodeBox.checked ? "on" : "off");
 const agyOrchPicker = agyOrchestratorMenu(composerProvider, () => modelBox.value, draft.agyOrchestrator, () => { rememberDraft(); syncComposer(); });

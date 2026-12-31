@@ -1,6 +1,4 @@
 // Entomatica board page, compact header notification bell popover (F225: bounded 20-item ring buffer).
-// Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
-// GNU GPL version 3): media/board/notifications.js & src/notifications.ts.
 (function (root) {
   'use strict';
   const DEFAULT_NOTIFICATION_CAPACITY = 20;

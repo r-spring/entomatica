@@ -743,17 +743,17 @@ fn wsl_paths_codex_command_attachments_and_linux_memory_limits() {
     assert_eq!(spec.args[8..], ["codex", "-m", "gpt-6-luna"]);
     let _cmd = spec.to_command();
 
-    let present: HashSet<String> = ["ENTOMATICAL_EVENTS", "ENTOMATICAL_TASK"]
+    let present: HashSet<String> = ["ENTOMATICA_EVENTS", "ENTOMATICA_TASK"]
         .into_iter()
         .map(str::to_owned)
         .collect();
     let merged = wsl_env(
-        Some("FOO/u:ENTOMATICAL_EVENTS/p"),
+        Some("FOO/u:ENTOMATICA_EVENTS/p"),
         &present,
-        &["ENTOMATICAL_EVENTS", "TMPDIR"],
-        &["ENTOMATICAL_TASK"],
+        &["ENTOMATICA_EVENTS", "TMPDIR"],
+        &["ENTOMATICA_TASK"],
     );
-    assert_eq!(merged, "FOO/u:ENTOMATICAL_EVENTS/p:ENTOMATICAL_TASK");
+    assert_eq!(merged, "FOO/u:ENTOMATICA_EVENTS/p:ENTOMATICA_TASK");
 
     // F186 attachment path translation preserving CRLF and leaving non-attachment text intact
     let prompt = "Check these:\r\n[attached image: C:\\temp\\shot.png]\r\n[attached file: \\\\wsl.localhost\\Ubuntu\\home\\dev\\notes.md]\r\n[attached file: \\\\server\\share\\skip.txt]\r\nDone.";

@@ -1,9 +1,7 @@
 //! Scoped sub-agents (F96): `subagent_brief`, `receipt_gate`, and `write_scoped_settings`.
 //!
-//! SOURCE: hook/subagent-brief.js and hook/receipt-gate.js (r-spring/entomatical, branch
-//! development/entomatica, revision 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3
-//! by its LICENSE file). Changes: rewritten in Rust; `en-*` roles overridable via
-//! `<project>/.entomatica/agents.json`; caller-supplied facts; global-config write guard.
+//! `en-*` roles overridable via `<project>/.entomatica/agents.json`; caller-supplied facts;
+//! global-config write guard.
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};

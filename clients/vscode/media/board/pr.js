@@ -1,11 +1,5 @@
 // Entomatica board page: Live Pull Requests (F176, F199), repo-level PR assignment defaults,
 // per-PR Tackle/Assign form, Create PR form, and a card's PR status chips and section.
-// SOURCE: media/board/pr.js (r-spring/entomatical development/entomatica at 1a7e7f0,
-// GNU GPL version 3 by its LICENSE file; see board/LICENSE).
-// Changes: shared dialogBox/el/chipEl; state kept locally via BoardPr.receive; branch `entomatica/<id>`;
-// card section shows read time and last error with per-task revision tracking; added live PR polling status
-// & top-bar badge, multi-remote selector, repository default PR assignment controls (`ui.pr-tackle`),
-// one-click Tackle, and per-PR Assign/Tackle dialog.
 const PR_HOSTS = { gitlab: "GitLab", azure: "Azure DevOps", bitbucket: "Bitbucket", github: "GitHub" };
 const prHostName = (h) => PR_HOSTS[h] || "Git", prPrefixOf = (h) => (h === "gitlab" ? "!" : "#"), prShortOf = (h) => (h === "gitlab" ? "MR" : "PR");
 const prHttp = (u) => typeof u === "string" && /^https:\/\//i.test(u);

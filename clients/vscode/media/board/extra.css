@@ -1,9 +1,4 @@
-/*
- * Rules for the Entomatica board (provider strip pills adapted from r-spring/entomatical
- * development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3:
- *   media/board/accounts.css, lines 55-97 & 112-113; refine rules from helpers.css).
- * Changed: native CSS nesting, removed redundant [hidden] guards (centralized in base.css), single HC block.
- */
+/* Entomatica board styles: layout shell and provider strip pills. (GPL-3.0-only) */
 html, body { height: 100%; }
 body { margin: 0; padding: 0; display: flex; flex-direction: column; min-height: 0; > #board { flex: 1 1 auto; min-height: 0; } }
 

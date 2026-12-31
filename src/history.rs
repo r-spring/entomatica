@@ -1,8 +1,6 @@
 //! Sign-in allowance history, per-task deltas, daily usage rollups, and linear burn-rate ETA.
 //!
-//! Adapted from `src/usage-history.ts` and `docs/parity/FEATURES.md` F51, F56, F173, and F213 in
-//! r-spring/entomatical `development/entomatica` at 1a7e7f0 (GNU GPL version 3, LICENSE). Kept:
-//! dedup/15-min interval, 1 MiB / 2000-line compaction, reset/unknown rules, sweep-line
+//! Dedup/15-min interval, 1 MiB / 2000-line compaction, reset/unknown rules, sweep-line
 //! concurrency, and burn-rate ETA thresholds.
 use crate::board::{Board, Run, Task};
 use crate::limits;

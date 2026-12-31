@@ -1,11 +1,8 @@
 //! Handoff docs: listing `docs/handoffs`, building start prompts, requesting handoffs,
 //! archiving finished docs, and constructing continuations from the board DB.
 //!
-//! Adapted from `src/handoffs.ts`, `src/handoff-continue.ts`, and `src/run-record.ts` in
-//! r-spring/entomatical `development/entomatica` at 1a7e7f0 (GNU GPL version 3, LICENSE). Kept:
-//! listing order, `Handoff prompt` extraction, request wording, archive banner, and continuation
-//! layout/budgets. Changed: full paths for worktree safety, archive only on user request, and
-//! continuations sourced from the board DB.
+//! Uses full paths for worktree safety, archives only on user request, and builds continuations
+//! from the board DB.
 use crate::board::{Board, Task};
 use crate::home;
 use crate::util::{fsx::read_regular_utf8_capped, path::{forward, is_symlink_or_reparse, plain_path}, redact::redact_text, text::{clip_chars, strip_bom}};

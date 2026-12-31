@@ -1,10 +1,5 @@
 // Entomatica board page, shared UI pieces: icons, status/agent tags, ages, summaries, tree helpers,
 // and shared foundation components (dialogBox, tabBar, chipList, dataTable, syncSummaryList, createAgentFields).
-//
-// Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
-// GNU GPL version 3 by its LICENSE file): media/board/ui.js
-// Changed: added missing "clip" icon; icon() uses svgEl(); added shared dialogBox, tabBar, chipList,
-// dataTable, syncSummaryList, and createAgentFields (with explicit dispose() to prevent liveModelMenus leaks).
 const ICON_MARKUP = {
   alert: '<circle cx="8" cy="8" r="6.2"/><path d="M8 4.6v4M8 10.9v.4"/>',
   eye: '<path d="M1.6 8S4 3.6 8 3.6 14.4 8 14.4 8 12 12.4 8 12.4 1.6 8 1.6 8Z"/><circle cx="8" cy="8" r="2"/>',

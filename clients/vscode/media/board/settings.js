@@ -1,6 +1,5 @@
 // Entomatica board page: unified Settings page (parts.js, parts.json, agent defaults, Finish/sync,
 // agents' own panels, folder actions, and VS Code extension settings). New to this project (GPL-3.0-only).
-// Layout and slot rows adapted from r-spring/entomatical (see bar.js).
 
 const eaDialog = el("dialog", { cls: "vs ea-dialog settings", ariaLabel: "Settings" });
 let settingsLive = [];

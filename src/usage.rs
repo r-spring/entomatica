@@ -1,9 +1,7 @@
 //! Sign-in identity and allowance usage queried on demand via each provider's program (no prompt,
 //! no model call, no timer).
 //!
-//! Protocol shapes adapted from `src/usage.ts`, `src/sessions.ts`, `src/codex.ts`, and `src/acp.ts`
-//! (r-spring/entomatical `development/entomatica` at 1a7e7f0, GNU GPL version 3, by its LICENSE
-//! file); none of its code is used. Email display reads Grok `auth.json` and Antigravity logs
+//! Email display reads Grok `auth.json` and Antigravity logs
 //! read-only without extracting tokens; readings append to `history.rs`.
 
 use crate::{history, home, limits, models::{self, Talk}, provider::{self, PROVIDERS}, util::{fsx, time}};

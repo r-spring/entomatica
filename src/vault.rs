@@ -1,10 +1,6 @@
 //! Finish to an encrypted vault for a repository with no remote (F125).
 //!
-//! Adapted in behaviour from the FR2 / GAP-02 vault destination logic in `src/finish.ts`
-//! (`r-spring/entomatical`, branch `development/entomatica` at revision `1a7e7f0`,
-//! GNU GPL version 3 per `LICENSE`).
-//!
-//! Changes in Rust: reads per-repo config from board preferences (`vault.*`), strictly enforces
+//! Reads per-repo config from board preferences (`vault.*`), strictly enforces
 //! board `trust` before executing any helper, runs the helper directly (no shell) with visible
 //! inherited stdio when interactive or captured windowless stdio (`CREATE_NO_WINDOW`), and scrubs
 //! `ELECTRON_*` / `VSCODE_*` from the helper environment.

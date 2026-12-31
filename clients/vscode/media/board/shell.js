@@ -1,6 +1,4 @@
 // Entomatica board page, shell: UI state, board model, tree layout, reconcilers, layers, filters & strip.
-// Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
-// GNU GPL version 3): media/board/shell.js & media/board/accounts.js.
 const LOOK_NAMES = ["control", "lanes", "inbox", "focus", "table", "starter", "operator"], LONG_WAIT_MS = 3_600_000, LOOK_IMPLS = {};
 const WS_TIME_IDS = new Set(["tracks", "rundown", "rails", "timesheet"]);
 const WS_IDS = new Set(["orbit", "edition", "deck", ...WS_TIME_IDS]);

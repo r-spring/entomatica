@@ -1,6 +1,4 @@
 //! Failure log beside the board (`errors.jsonl`) with secret redaction and atomic compaction.
-//! Adapted from `src/error-log.ts` (r-spring/entomatical `development/entomatica` @ 1a7e7f0,
-//! GNU GPL version 3).
 use crate::{board::Board, util::{fsx, path as upath, redact, text, time}};
 use anyhow::{ensure, Result};
 use serde_json::{json, Value};

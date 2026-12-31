@@ -509,24 +509,24 @@ fn review_regressions_plans_and_dag() {
     assert!(snap_b.is_dir());
     assert!(!plans_dir(ap).join("archive").exists());
 
-    // 3. safe_rel and real_file block .entomatical symlinks.
-    assert!(!safe_rel(".entomatical/secret.txt"));
+    // 3. safe_rel and real_file block .entomatica symlinks.
+    assert!(!safe_rel(".entomatica/secret.txt"));
     let sym_dir = tempdir().unwrap();
     let sp = sym_dir.path();
-    write_file(&sp.join(".entomatical/secret.txt"), b"legacy secret");
+    write_file(&sp.join(".entomatica/secret.txt"), b"internal secret");
     fs::create_dir_all(sp.join("notes")).unwrap();
     let link_path = sp.join("notes/link.txt");
     #[cfg(unix)]
-    let made_secret_link = std::os::unix::fs::symlink(sp.join(".entomatical/secret.txt"), &link_path).is_ok();
+    let made_secret_link = std::os::unix::fs::symlink(sp.join(".entomatica/secret.txt"), &link_path).is_ok();
     #[cfg(windows)]
-    let made_secret_link = std::os::windows::fs::symlink_file(sp.join(".entomatical/secret.txt"), &link_path).is_ok();
+    let made_secret_link = std::os::windows::fs::symlink_file(sp.join(".entomatica/secret.txt"), &link_path).is_ok();
     if made_secret_link {
         let plan_sym = make_v2("Sym test", "notes/link.txt");
         save_plan(sp, None, "shared/sym.plan.json", &plan_sym).unwrap();
         let pv = preview(sp, "shared/sym.plan.json", &Values::new(), &checks, sha256_hex).unwrap();
         assert!(!pv.approvable());
         let problem = pv.inputs[0].problem.as_deref().unwrap_or("");
-        assert!(problem.contains(".entomatical"), "unexpected problem: {problem}");
+        assert!(problem.contains(".entomatica"), "unexpected problem: {problem}");
         assert!(approve(sp, &pv, sha256_hex).is_err());
     }
 

@@ -108,6 +108,6 @@ If you think I missed something, [PLEASE COMPLAIN](https://github.com/r-spring/e
 
 ---
 
-[Wiki](https://entomati.ca/wiki/) · [Extension guide](https://github.com/r-spring/entomatica/blob/main/docs/vscode.md) · [Command reference](https://github.com/r-spring/entomatica/blob/main/docs/reference.md) · [Contributing](https://github.com/r-spring/entomatica/blob/main/CONTRIBUTING.md) · GPL-3.0-only, [adapted from Entomatical](https://github.com/r-spring/entomatica/blob/main/docs/reference.md#source-record)
+[Wiki](https://entomati.ca/wiki/) · [Extension guide](https://github.com/r-spring/entomatica/blob/main/docs/vscode.md) · [Command reference](https://github.com/r-spring/entomatica/blob/main/docs/reference.md) · [Contributing](https://github.com/r-spring/entomatica/blob/main/CONTRIBUTING.md) · [GPL-3.0-only](https://github.com/r-spring/entomatica/blob/main/LICENSE)
 
 <sub>The recordings show the real board with made-up tasks.</sub>

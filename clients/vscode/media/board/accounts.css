@@ -1,9 +1,4 @@
-/*
- * The Accounts list and provider strip meters (accounts.js). Adapted from r-spring/entomatical
- * development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3:
- *   media/board/accounts.css
- * Changed: native CSS nesting, density var on footer select, removed redundant [hidden] guards, single HC block.
- */
+/* Entomatica board styles: Accounts list and provider strip meters (accounts.js). (GPL-3.0-only) */
 .vs {
   .accts { > .accounts { display: flex; flex-direction: column; min-height: 0; } .flt-head { cursor: grab; user-select: none; touch-action: none; } &.dragging :is(.accounts header, .flt-head) { cursor: grabbing; } }
   .accounts {

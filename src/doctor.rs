@@ -1,9 +1,7 @@
 //! A read-only look at what this computer and this board need before a task can run, and at what
 //! earlier work left behind. Nothing is installed, stopped, removed or repaired.
 //!
-//! Checks follow `src/env-doctor.ts` and the detection half of `src/park-sweep.ts`, from
-//! r-spring/entomatical `development/entomatica` at 1a7e7f0 (GNU GPL version 3, by its LICENSE
-//! file). Clean Rust implementation; parks no task, sweeps no process, skips Node/WSL/speech.
+//! Parks no task, sweeps no process, skips Node/WSL/speech.
 use crate::board::Board;
 use crate::session::folder;
 use crate::util::{path, proc};

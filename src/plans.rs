@@ -1,6 +1,5 @@
 //! Plan files (F72), plan-first mode (F78), worktree plan routing (F98), archive (F99), and
-//! `may_open` coordinator steps (F119). Adapted from r-spring/entomatical (rev 1a7e7f0, GPL v3):
-//! `src/plan.ts`, `src/plan-contract.ts`, `src/plan-helper.ts`, `hook/plan-folder.js`.
+//! `may_open` coordinator steps (F119).
 use crate::dag;
 use crate::provider::{PERMISSIONS, PROVIDERS};
 use crate::util::{fsx::read_capped as util_read_capped, hash::encode_lower_hex, path::{is_symlink_or_reparse, is_windows_reserved_name}, text::strip_bom};
@@ -186,7 +185,7 @@ fn is_var(s: &str) -> bool {
     !b.is_empty() && b.len() <= 40 && (b[0].is_ascii_alphabetic() || b[0] == b'_') && b.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'_')
 }
 fn blocked_dir(name: &str) -> bool {
-    name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case(".entomatica") || name.eq_ignore_ascii_case(".entomatical")
+    name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case(".entomatica")
 }
 pub fn safe_rel(s: &str) -> bool {
     !s.is_empty() && s.len() <= 300 && !s.starts_with('/')
@@ -678,7 +677,7 @@ fn real_file(project: &Path, rel: &str) -> Result<PathBuf> {
     ensure!(safe_rel(rel), "Input file {rel} is not a safe repository-relative path.");
     let (root, real) = (fs::canonicalize(project)?, fs::canonicalize(project.join(rel)).with_context(|| format!("Input file {rel} is missing"))?);
     let inside = real.strip_prefix(&root).ok().is_some_and(|r| r.components().all(|c| matches!(c, Component::Normal(p) if !blocked_dir(&p.to_string_lossy()))));
-    ensure!(inside, "Input file {rel} leads outside the repository or into .git, .entomatica or .entomatical.");
+    ensure!(inside, "Input file {rel} leads outside the repository or into .git or .entomatica.");
     ensure!(fs::metadata(&real)?.is_file(), "Input file {rel} is not a file.");
     Ok(real)
 }

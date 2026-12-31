@@ -1,7 +1,4 @@
 // Refine draft on New task (0.12.0+): runs `entomatica refine` in a visible terminal; never auto-applies.
-// Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
-// GNU GPL version 3 by its LICENSE file): media/board/helpers.js (requestRefinement, refinementSection).
-// Changed: runs in a terminal; split-button picker uses createAgentFields; rpcGate tracks in-flight rounds.
 const REFINE_SINCE = "0.12.0", REFINERS = AGENT_PROVIDERS.filter(([p]) => p === "claude" || p === "codex");
 const REFINE_OWN = {
   claude: { model: "Fable", effort: "Max", label: "Fable", tip: "Claude’s most capable model. Its allowance is scarce.", is: (c) => /fable/i.test(c.id || c.value) },

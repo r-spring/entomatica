@@ -2,10 +2,8 @@
 //! and `refine`), printing who is asked, the full command line, prompt, streaming output, and
 //! answer, with a receipt stored under `<state>/helpers/`.
 //!
-//! Adapted from `src/text-actions.ts` and `src/worker.ts` in r-spring/entomatical
-//! `development/entomatica` at 1a7e7f0 (GNU GPL version 3, LICENSE). Changed: never out of sight,
-//! flags verified against `--help` (2026-12-20), no fallback/cache, terminal streaming with 15s
-//! wait notices and Ctrl+C termination; Claude and Codex only.
+//! Never out of sight, flags verified against `--help` (2026-12-20), no fallback/cache, terminal
+//! streaming with 15s wait notices and Ctrl+C termination; Claude and Codex only.
 use crate::board::Board;
 use crate::provider::{self, PROVIDERS};
 use crate::usage::{self, SignIn};

@@ -1,7 +1,5 @@
 // Selected text stays selected: while some of the board's text is, what the engine sends waits to be drawn, so that it
 // can be copied (Ctrl+C, or right-click and Copy). Nothing is copied by selecting it.
-// Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
-// GNU GPL version 3): media/copy-select.js, without its copying.
 const selectHold = (() => {
   const HOLD_MS = 30_000, DOWN_CAP_MS = 10_000;
   let down = false, downAt = 0, since = 0, held = false, before = "", timer, release = null;

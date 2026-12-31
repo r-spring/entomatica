@@ -1,6 +1,5 @@
 # Runtime and local workspace state
 .entomatica/
-.entomatical/
 .scratch/
 reference/
 docs/postmortems/

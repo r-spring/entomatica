@@ -4,12 +4,7 @@
 //! F204 (context usage & soft budget cues), F183 (MCP health & CLAUDE.md/AGENTS.md size check),
 //! and F42 (Esc / turn interruption markers).
 //!
-//! Attribution: adapted from `r-spring/entomatical` (`development/entomatica` at revision
-//! `1a7e7f0`, GNU GPL version 3 per `LICENSE`): `src/sessions.ts`, `src/codex.ts`,
-//! `src/acpSessions.ts`, `src/agyStore.ts`, `src/activity-summary.ts`, `media/board/card.js`,
-//! `src/strict-attest.ts`, `src/mcp-health.ts`.
-//!
-//! Changes in Rust: standalone persisted byte-offset cursor (`TranscriptCursor`), stat-based idle
+//! Standalone persisted byte-offset cursor (`TranscriptCursor`), stat-based idle
 //! short-circuit, fast line pre-filtering, O(1) FIFO tool-ID deduplication, strictly read-only.
 
 use crate::util::hash::fnv1a_64;

@@ -1,9 +1,4 @@
-/*
- * Entomatica board page, card badges (card-badges.js: F13/F211, F204/F225, F172, F12).
- * Adapted from r-spring/entomatical (branch development/entomatica, revision
- * 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3 / GPLv3): media/board/{card,ui}.css.
- * Changed: native CSS nesting, --c/--lv vars, centralized reduced-motion/hidden-page guard in base.css.
- */
+/* Entomatica board styles: card badges (card-badges.js). (GPL-3.0-only) */
 :is(.cb-subagents, .cb-child-lanes, .cb-context-warmth, .cb-activity, .cb-partial-reply) {
   --cb-line: var(--line, var(--hair2, rgba(128, 128, 128, 0.35)));
   --cb-bg: var(--bg-2, var(--sec, rgba(128, 128, 128, 0.1)));

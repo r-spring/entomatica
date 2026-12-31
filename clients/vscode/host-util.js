@@ -2,10 +2,7 @@
 // Shared VS Code host utilities for Entomatica: semver, filesystem/atomic JSON, child-process
 // streams/shutdown, and shared panel-relay helpers. Zero external dependencies (Node built-ins).
 //
-// Entomatica's own code (GNU GPL version 3; see LICENSE). Consolidated from clients/vscode/
-// extension.js, grok-panel.js, codex-relay.js, card-terminal.js, speech.js, speech-install.js,
-// and antigravity.js (carrying forward GPL-3.0-only attribution from r-spring/entomatical,
-// branch development/entomatica, revision 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GPL-3.0).
+// Entomatica's own code (GPL-3.0-only; see LICENSE).
 
 const crypto = require('crypto');
 const fs = require('fs');

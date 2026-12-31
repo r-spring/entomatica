@@ -293,7 +293,7 @@ pub fn ingest_single_outcome(db: &mut HubDb, receipt_path: &Path) -> Result<Coll
 /// Scans `outcomes_dir` for new or modified `*.json` receipts and ingests them into `db` under project `"longhorizen"`.
 pub fn collect_card_outcomes(db: &mut HubDb, outcomes_dir: &Path) -> Result<CollectSummary> {
     if !outcomes_dir.is_dir() {
-        return Ok(CollectSummary { status: Some("No local Entomatical outcome directory".into()), ..Default::default() });
+        return Ok(CollectSummary { status: Some("No local Entomatica outcome directory".into()), ..Default::default() });
     }
     ensure_ingested_table(db)?;
     let seen: HashMap<String, (i64, i64)> = {

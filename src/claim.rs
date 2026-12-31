@@ -1,7 +1,5 @@
 //! Taking over abandoned cards (F95) and user-only approvals/denials (F188).
-//! SOURCE: `claim`, `claim-tree`, `request-takeover`, `transfer`, `approve`, `deny` in
-//! `src/orchestrator.ts` (r-spring/entomatical `development/entomatica` @ `1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee`,
-//! GNU GPL version 3). Rewritten in Rust over SQLite with `UserWord` enforcement.
+//! Stored in SQLite with `UserWord` enforcement.
 
 use crate::util::{cli::CliArgs, fsx::read_regular_utf8_capped, sql::{open_wal_db, with_immediate_tx}, time::now_i64};
 use anyhow::{bail, ensure, Context, Result};

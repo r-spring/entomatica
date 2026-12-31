@@ -108,6 +108,6 @@ If you think I missed something, [PLEASE COMPLAIN](https://github.com/r-spring/e
 
 ---
 
-[Wiki](https://entomati.ca/wiki/) · [Extension guide](docs/vscode.md) · [Command reference](docs/reference.md) · [Contributing](CONTRIBUTING.md) · GPL-3.0-only, [adapted from Entomatical](docs/reference.md#source-record)
+[Wiki](https://entomati.ca/wiki/) · [Extension guide](docs/vscode.md) · [Command reference](docs/reference.md) · [Contributing](CONTRIBUTING.md) · [GPL-3.0-only](LICENSE)
 
 <sub>The recordings show the real board with made-up tasks.</sub>

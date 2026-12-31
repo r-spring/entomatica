@@ -1,6 +1,4 @@
 // Entomatica board page: duplicate-task overlap check while typing New task (mirrors src/alike.rs).
-// Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0, GNU GPL version 3):
-// tools/board.js (duplicateSignals, findDuplicateCards). Changed: ASCII lowering, cached per-task signals.
 const BoardAlike = (() => {
   const COMMON = new Set("about after before board build card cards change check checks create doing done each edit entomatica entomatical extension feature file files finish from have into investigate issue just keep list make more need needs next only open plan prompt really review running session should show some start stop task tasks test tests that their them then there these they this through update using want when where which while with work working workspace write".split(" "));
   const PREFIXES = new Set(["fr", "bug", "gap", "m", "issue"]), STANDARDS = new Set(["utf", "sha", "md", "iso", "rfc", "gpt", "tls", "ssl", "aes", "rsa", "http", "ipv", "cp", "es"]);

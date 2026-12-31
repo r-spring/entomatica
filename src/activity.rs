@@ -2,9 +2,6 @@
 //! context cue, child lanes), F12 (partial streaming reply from transcript tail), F83 (helper
 //! receipts list/read/replay & fixture regression), and F106 (prompt outcome report + tombstones).
 //!
-//! Adapted from `src/activity-summary.ts`, `src/helper-receipt.ts`, and `src/efficiency.ts`
-//! (r-spring/entomatical `development/entomatica` at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
-//! GNU GPL version 3).
 use crate::transcripts::ContextBudgetCue;
 use crate::util::fsx::read_tail_bytes;
 use anyhow::{bail, ensure, Context, Result};

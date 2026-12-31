@@ -1,7 +1,6 @@
 'use strict';
 // Host polish helper for the Entomatica sidebar: timings in the Output channel (F145).
-// Adapted from r-spring/entomatical (src/extension.ts, development/entomatica at
-// 1a7e7f0, GPL-3.0). Zero deps; timing lines never carry prompts, tokens, or secrets.
+// Zero deps; timing lines never carry prompts, tokens, or secrets.
 
 // eslint-disable-next-line no-control-regex
 const CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g;

@@ -1,9 +1,7 @@
 'use strict';
 // Copies of `entomatica-codex` and `entomatica-claude` (+ `entomatica`) kept under Entomatica's
 // home so VS Code profile settings never point into a removed extension version folder.
-//
-// Entomatica's own code (GNU GPL version 3). Pattern adapted from r-spring/entomatical
-// (~/.entomatical/entomatical-codex, wrapper/build.ps1; development/entomatica at 1a7e7f0, GPL-3.0).
+// Entomatica's own code (GPL-3.0-only).
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');

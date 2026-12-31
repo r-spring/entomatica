@@ -1,7 +1,4 @@
 // Entomatica board, Focus look: waiting card as hero, side list of remaining cards, and docked composer.
-// Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
-// GNU GPL version 3 by its LICENSE file): media/board/looks/focus.js
-// Changed: dock shows current agent/place/permission settings; uses shared syncSummaryList() and drops dead shims.
 const FOCUS_COUNTS = [["queued", "queued"], ["running", "running"], ["review", "to review"], ["needs-input", "need you"]];
 const FOCUS_SIDE_GROUPS = ["queued", "running", "done"];
 

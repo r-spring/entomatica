@@ -1,10 +1,4 @@
 // Entomatica board page, core: editor bridge, page state, DOM/SVG/RPC helpers and snapshot adaptation.
-//
-// Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
-// GNU GPL version 3 by its LICENSE file): media/board/core.js
-// Changed: standalone command state and task shape; el() supports doc/on/style/data/attr/cls/text and
-// nested arrays; added svgEl(), rpcGate(), clampPopup(); adaptTask() keeps _raw directly with a fast
-// dual-32-bit FNV-1a signature instead of JSON.stringify/parse round-trips.
 const vscode = acquireVsCodeApi();
 const savedDrafts = vscode.getState?.() || {};
 let state = {

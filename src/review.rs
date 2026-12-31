@@ -1,11 +1,9 @@
 //! Reviewing a task's diff (engine 0.21.0): "since my last review" and line notes (F227),
 //! fresh-context review tasks (F216), and compact review evidence (F169).
 //!
-//! Adapted from `src/review-changes.ts`, `review-editor.ts`, and `board.ts` (`diffReviewPrompt`)
-//! in r-spring/entomatical `development/entomatica` at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee
-//! (GNU GPL version 3, LICENSE). Kept: incremental merge-base/ancestor rules, diff flags, 4 MiB
-//! cap blocking Mark reviewed, 12,000-char notes cap, 320-char excerpts, and 48,000-char read-only
-//! prompt. Changed: state/notes stored in `review` fact; review task described, never auto-started.
+//! Incremental merge-base/ancestor rules, diff flags, 4 MiB cap blocking Mark reviewed,
+//! 12,000-char notes cap, 320-char excerpts, and 48,000-char read-only prompt. State/notes are
+//! stored in the `review` fact; review task is described, never auto-started.
 use crate::util::{proc::{git_cmd, git_ok, git_opt, run_with_timeout}, text::{clip_chars, truncate_chars}, time::now_u64};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};

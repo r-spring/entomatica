@@ -1,6 +1,5 @@
 // F89: real xterm.js terminal inside an open card of a held running task (Sidebar 0.6.18, CLI 0.19.0).
-// Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
-// GNU GPL version 3): media/card-terminal.js. Uses vendored xterm.js 6.0.0 & @xterm/addon-fit 0.11.0 (MIT).
+// Uses vendored xterm.js 6.0.0 & @xterm/addon-fit 0.11.0 (MIT).
 (() => {
   const me = document.currentScript, nonce = me?.nonce || '';
   const vendor = (me?.src || '').replace(/card-terminal\.js(?:[?#].*)?$/, 'vendor/xterm/');

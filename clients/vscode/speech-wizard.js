@@ -1,9 +1,6 @@
 'use strict';
 // Local Whisper / Parakeet folder & GGML model verification wizard (F221) plus the local Parakeet
 // audio-file transcription wrapper. Zero downloads, zero installs, zero cloud services.
-// Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0, GPL-3.0):
-// src/whisper-model.ts, src/speech-settings.ts, src/parakeet.ts.
-// Changed: local-only, `windowsHide: true`, sanitized env, ./host-util + ./speech.js helpers, O(N) BFS.
 
 const cp = require('child_process');
 const fs = require('fs');

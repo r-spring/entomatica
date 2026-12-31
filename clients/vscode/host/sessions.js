@@ -2,9 +2,7 @@
 // Task CRUD, terminal session control (start/show/stop/send/type), diff/refine/transcripts,
 // handoffs & carry-on, legacy Entomatical import, search, errors, and file attach dialogs.
 //
-// Extracted from clients/vscode/extension.js (adapted in parts from r-spring/entomatical,
-// branch development/entomatica, revision 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GPL-3.0).
-// Licensed GPL-3.0-only.
+// Extracted from clients/vscode/extension.js (GPL-3.0-only).
 
 const crypto = require('crypto');
 const fs = require('fs');

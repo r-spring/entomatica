@@ -1,7 +1,4 @@
 // Entomatica board page, card badges & compact card helpers (F143, F13/F211, F204, F172, F12, F130).
-// Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
-// GNU GPL version 3 / GPLv3): media/board/{card.js,card-parts.js,ui.js}.
-// Changed: UMD module (`BoardCardBadges` / CommonJS), safe DOM only via createElement/textContent/setAttribute.
 (function (root) {
   'use strict';
   const SEP = ' \u00B7 ';

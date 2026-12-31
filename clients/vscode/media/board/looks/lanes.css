@@ -1,9 +1,4 @@
-/*
- * Carried over from Robert's own Entomatical board (imported from r-spring/entomatical
- * development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3):
- *   media/board/looks/lanes.css
- * Changed: native CSS nesting, moved .cmp-pop to shell.css, density vars, removed unused resize/k-open rules.
- */
+/* Entomatica board styles: Lanes look. (GPL-3.0-only) */
 .vs[data-look="lanes"] {
   .l-main { overflow-x: hidden; }
   .l-body { flex: 1 0 auto; display: flex; flex-direction: column; gap: var(--sec-gap, 8px); }

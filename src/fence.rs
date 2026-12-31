@@ -1,10 +1,6 @@
 //! What a session's shell command is answered: the worktree fast-forward fence (`main_folder`),
 //! F185 Safe Bypass guardrail (`ENTOMATICA_BYPASS_GUARD=1`), and F185 repeating-call circuit breaker.
 //!
-//! Adapted from `parseGitInvocation`, `splitBypassSegments`, `unwrapPrefix`, `bypassHazard`,
-//! `isCatastrophicDeleteTarget`, `isSecretReadPath`, and `gitVerb` in `hook/agent-fence.js`, plus
-//! `repeatStopCheck` in `src/loop-breaker.ts` in r-spring/entomatical `development/entomatica` at
-//! 1a7e7f0 (GNU GPL version 3, LICENSE).
 mod main_folder;
 
 use crate::util::{path::plain_path, text::parse_bool_pref};

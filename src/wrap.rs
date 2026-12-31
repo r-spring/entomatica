@@ -1,11 +1,10 @@
 //! `entomatica-claude`: wrapper run by Claude Code extension (`claudeCode.claudeProcessWrapper`).
 //! Adopts a waiting panel task (folder, account, board reporting, first prompt) or passes through.
 //!
-//! Adapted from `wrapper/entomatical-claude.js` in r-spring/entomatical `development/entomatica`
-//! at 1a7e7f0 (GNU GPL version 3, by its LICENSE file). Changed: rewritten in Rust without
-//! rewriting session output; forwards `--model` and `--effort`; adopts `--resume <session>` on a
-//! trusted board after ticket expiry or direct panel resume; marks first prompt as human-origin
-//! for native tab titling; refuses to start Bypass-permissions tasks when panel disallows bypass.
+//! Never rewrites session output; forwards `--model` and `--effort`; adopts `--resume <session>`
+//! on a trusted board after ticket expiry or direct panel resume; marks first prompt as
+//! human-origin for native tab titling; refuses to start Bypass-permissions tasks when panel
+//! disallows bypass.
 use crate::board::{Board, Claim, Step, Task};
 use crate::session::{checkout, plain};
 use crate::{ending, home, program, provider};

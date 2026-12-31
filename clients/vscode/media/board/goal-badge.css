@@ -1,7 +1,4 @@
-/* Entomatica board page, Codex goal badge (goal-badge.js). Adapted from the goal-mark styles of
-   Robert's Entomatical board (media/board, r-spring/entomatical at
-   1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3). Changed: own file, VS Code theme
-   variables only, colour per data-phase and an exceeded-budget state; unified specificity with ui.css. */
+/* Entomatica board styles: Codex goal badge (goal-badge.js). (GPL-3.0-only) */
 .goal-mark {
   display: inline-flex; align-items: center; gap: 4px; flex: none; max-width: 100%; padding: 0 6px;
   border: 1px solid var(--vscode-badge-background, #4d4d4d); border-radius: 9px;
