@@ -509,3 +509,25 @@ mod tests {
         assert!(rel.is_absolute(), "socket dir must always be absolute: {}", rel.display());
     }
 }
+
+#[cfg(test)]
+mod close_tests {
+    use crate::panel::mock_pair;
+    use std::{io::BufRead, sync::mpsc, thread, time::Duration};
+
+    #[test]
+    fn a_closed_pipe_ends_for_its_reader_while_another_client_reads_nothing() {
+        let (idle, mut unread) = mock_pair();
+        unread.say(&"never read").unwrap();
+        drop(unread);
+        let (mut reader, mut closing) = mock_pair();
+        closing.say(&"read").unwrap();
+        assert_eq!(reader.line::<String>().unwrap(), "read");
+        drop(closing);
+        let (done, ended) = mpsc::channel();
+        thread::spawn(move || { let _ = done.send(reader.recv.read_line(&mut String::new()).unwrap_or(0)); });
+        let end = ended.recv_timeout(Duration::from_secs(10));
+        drop(idle);
+        assert_eq!(end, Ok(0), "the closed pipe stayed open behind the one that nobody reads");
+    }
+}
