@@ -15,15 +15,16 @@ window.acquireVsCodeApi = (() => {
       prompt: "Add a search box to the help page.\nKeep it out of the way on a phone.", line: "Reading src/help/index.ts and the two tests that cover it" }),
     task(2, "Choose how dates are written", "running", { pid: 1102, provider: "codex", model: "gpt-6.2-sol", effort: "medium", permission: "ask", place: "held", held: true, attention: "asked", turned: now - 1260, line: "Asked you something",
       said: "The help pages write dates in two ways.\n\nWhich one should I use everywhere?\n- 26 December 2026\n- 2026-12-26" }),
-    task(3, "Shorten the welcome message", "review", { exit_code: 0, provider: "claude", model: "opus", effort: "xhigh", permission: "auto", account: "work", isolated: true, checks: "passed", has_checks: true, open_todos: 1,
-      line: "Cut it to two sentences.", said: "Cut the welcome message to two sentences and kept the link to the guide.\n\nWhat changed:\n- src/welcome.ts\n- docs/welcome.md" }),
+    task(3, "Prepare the help site for launch", "review", { exit_code: 0, provider: "codex", model: "gpt-6.2-sol", effort: "medium", permission: "ask", place: "panel", goal_mode: true, created: now - 93600, isolated: true, checks: "passed", has_checks: true, open_todos: 1,
+      prompt: "Shorten the welcome message, check the links and prepare the site for launch.",
+      line: "Waiting for a link review.", said: "I shortened the welcome message and kept the link to the guide.\n\nThree links still point to the old page. Review task #10 before finishing." }),
     task(4, "Check the build on Linux", "queued", { provider: "grok", model: "grok-4.7", effort: "low", permission: "plan", needs: [3], ready: false, unread: 1 }),
     task(5, "Sort the list of languages", "queued", { provider: "antigravity", model: "gemini-4-neon", permission: "edits", isolated: true }),
     task(6, "Update the packages", "failed", { exit_code: 2, provider: "claude", model: "sonnet", account: "work", flag: "limited", line: "Claude stopped at the weekly limit" }),
     task(7, "Write the list of what is new", "done", { exit_code: 0, provider: "codex", line: "Listed the last twelve changes." }),
     task(8, "Fix the link in the footer", "done", { exit_code: 0, provider: "claude" }),
     task(9, "Read the tests of the help page", "running", { parent: 1, provider: "claude", model: "haiku", effort: "low", permission: "bypass", place: "held", held: true, attention: "working", pid: 1109, line: "Running the help tests" }),
-    task(10, "Find every link to the old page", "review", { parent: 3, provider: "codex", model: "gpt-6.2-mini", exit_code: 0, line: "Found three links." }),
+    task(10, "Find every link to the old page", "review", { parent: 3, provider: "claude", model: "sonnet", exit_code: 0, checks: "failed", has_checks: true, line: "Found three links." }),
     task(11, "Make the pictures smaller", "running", { pid: 1111, provider: "grok", model: "grok-4.7", effort: "medium", permission: "bypass", place: "panel", attention: "working", line: "Working in Grok’s panel" }),
   ];
   const board = { version: 1, limit: 6, occupied: 4, tasks }, events = [];
@@ -37,11 +38,15 @@ window.acquireVsCodeApi = (() => {
   const models = { claude: [choice("opus", "Opus"), choice("sonnet", "Sonnet"), choice("haiku", "Haiku", [])], codex: [choice("gpt-6.2-sol", "GPT-6.2 Sol"), choice("gpt-6.2-mini", "GPT-6.2 Mini")], grok: [choice("grok-4.7", "Grok 4.7")], antigravity: [choice("gemini-4-neon", "Gemini Neon")] };
   const agent = (id, parent, title, state, extra) => ({ id, parent, group: false, provider: "claude", role: "Explore", title, model: "claude-haiku-5-5", effort: null, state, doing: "", steps: 12, started: now - 900, updated: now - 20, ended: state === "running" ? null : now - 300, record: false, ...extra });
   const time = (at) => new Date(at * 1000).toTimeString().slice(0, 5), step = (back, text, n = 1) => ({ at: now - back, time: time(now - back), text, n });
-  const detail = (id) => ({ type: "detail", id, timeline: [step(3200, "Prompt sent"), step(2600, "Read ×9", 9), step(1500, "Edit ×3", 3), step(900, "Turn ended")], handoff: null, continued: null,
-    turns: [{ id: 1, attempt: 1, at: now - 3200, prompt: "Shorten the welcome message.", reply: "Cut it to two sentences and kept the link to the guide.", replied: now - 900 }],
-    activity: { tools: { Read: 9, Edit: 3, Bash: 2 }, failed: 0, files: ["src/welcome.ts", "docs/welcome.md"], agents: 1, agentsEnded: 1, prompts: 1, same: 0 },
-    todos: [{ content: "Read the message", status: "completed" }, { content: "Cut it down", status: "in_progress" }, { content: "Tell the docs team", status: "pending" }], limit: null, ran: null, checks: ["npm test"],
-    results: { at: now - 600, passed: true, of: 1, rev: "0a1b2c3", uncommitted: false, ran: [{ command: "npm test", code: 0, ok: true, seconds: 4.2, tail: "" }] }, finish: null });
+  const detail = (id) => {
+    const t = tasks.find((row) => row.id === Number(id)), passed = t?.checks === "passed", command = passed ? "npm test" : "npm run check-links";
+    return { type: "detail", id, timeline: [step(3200, "Prompt sent"), step(2600, "Read ×9", 9), step(1500, "Edit ×3", 3), step(900, "Turn ended")], handoff: null, continued: null,
+      turns: [{ id: 1, attempt: 1, at: now - 3200, prompt: t?.prompt, reply: t?.said || t?.line, replied: now - 900 }],
+      activity: { tools: { Read: 9, Edit: 3, Bash: 2 }, failed: 0, files: ["src/welcome.ts", "docs/welcome.md"], agents: 1, agentsEnded: 1, prompts: 1, same: 0 },
+      todos: t?.open_todos ? [{ content: "Shorten the welcome message", status: "completed" }, { content: "Review the three links in #10", status: "pending" }] : [],
+      limit: null, ran: null, checks: t?.has_checks ? [command] : [], finish: null,
+      results: t?.has_checks ? { at: now - 600, passed, of: 1, rev: "0a1b2c3", uncommitted: false, ran: [{ command, code: passed ? 0 : 1, ok: passed, seconds: 4.2, tail: passed ? "" : "Three links point to the old page." }] } : null };
+  };
   const changes = (id) => ({ type: "changes", id, error: "", changes: { id, isolated: true, branch: "entomatica/" + id, onto: "main", has_branch: true, has_folder: true, ahead: 2, behind: 0, total: 2,
     files: [{ path: "src/welcome.ts", state: "M", added: 4, removed: 19 }, { path: "docs/welcome.md", state: "M", added: 2, removed: 6 }], loose: [] } });
   let kept;
@@ -50,6 +55,7 @@ window.acquireVsCodeApi = (() => {
       if (m.type === "ready") {
         post({ type: "state", state: { mode: "board", folder: "Sample board", error: "", here: [], pushed: true, command: "99.0.0", sidebar: "", newer: "", longHorizon: true, codexPanel: "connected", claudePanel: "connected", grokPanel: "connected" } });
         post({ type: "board", trusted: true, board });
+        post({ type: "codexGoal", id: 3, goal: { status: "paused", objective: "Prepare the help site for launch", timeUsedSeconds: 7800, tokensUsed: 24000, tokenBudget: 60000 } });
         post({ type: "events", events });
         post({ type: "prefs", prefs: {} });
         post({ type: "accounts", accounts: [{ name: "work", provider: "claude", dir: "" }] });

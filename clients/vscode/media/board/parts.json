@@ -21,7 +21,6 @@
     { "id": "operator.family", "name": "Parent task", "css": ".op-family" },
     { "id": "bar.logo", "name": "Logo", "css": ".ea-bar > .ws-emblem, .ws-brand > .ws-emblem" },
     { "id": "bar.name", "name": "The word Entomatica", "css": ".ea-bar > strong, .ws-brand > strong" },
-    { "id": "bar.back", "name": "Back" },
     { "id": "bar.counts", "name": "Counts by state", "css": ".ea-counts" },
     { "id": "bar.undo", "name": "Undo clear" },
     { "id": "bar.finishClean", "name": "Finish all clean" },

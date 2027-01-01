@@ -236,6 +236,22 @@ The status bar shows slots in use. The button with the preview icon above the bo
 
 A board made by an older command, or copied from elsewhere, shows a notice until you run `entomatica trust` in its folder. Until then the command starts no agent from it.
 
+### Beginner themes
+
+Open **Themes → Theme editor…** and choose a card under **Beginner themes**. You can also find them in the **Theme** list. Each card gives you a short exercise when you select it. Choose **Try it** to explore the sample tasks, then **Edit** to change the design. No agent runs in the preview.
+
+| Theme file | Suggested layout | What to try |
+| --- | --- | --- |
+| [First Steps](../clients/vscode/media/theme-editor/themes/first-steps.json) | Starter | Open **New task** and check who will run it. **Add task** starts it when possible. **Queue task** saves it for later. Look under **Needs your help** for questions to answer. |
+| [Team View](../clients/vscode/media/theme-editor/themes/team-view.json) | Control Desk | Find Claude’s remaining usage and open #1 under its name. Two of its three subtasks are running. On the board, find #4 and see why it’s waiting for #3. |
+| [Catch Up](../clients/vscode/media/theme-editor/themes/catch-up.json) | Inbox | Read the goal and latest reply. Compare the checks with the changed files, then look for unfinished work. In the sample, task #3 passed its checks but its subtask #10 still has three broken links. |
+
+![First Steps, Team View and Catch Up on the same sample project](media/beginner-themes.png)
+
+**Save and use** saves an editable copy and applies the selected layout. Clear **Use this layout too** to keep your current layout. A separate tab layout stays separate. Choosing a theme leaves agent permissions and Long Horizon settings alone.
+
+If your editor has **Import** but no beginner gallery, save a linked JSON file, import it and choose its suggested **Layout**. Select **Use this layout too** before saving. The file contains the theme, so you can pair it with any layout.
+
 ## Claude's panel
 
 A panel task needs the Claude Code extension and its panel connected: the switch **Claude's panel** in Settings, or **Entomatica: Connect Claude's Panel**. After you agree, it sets `claudeCode.claudeProcessWrapper` in this profile's user settings to a copy of `entomatica-claude`, kept with a copy of `entomatica` in `bin` in the Entomatica home folder. Every panel conversation then starts through it, and it passes straight through unless a board task is waiting. After an update of Entomatica, the next window with a board brings both copies up to date. If the setting still names an `entomatica-claude` somewhere else, that window moves it to the copy and says so. A conversation already open keeps the older command until it is stopped and resumed. A wrapper you had set before keeps running after it: its path is saved in `claude-inner-wrapper` in the Entomatica home folder (`ENTOMATICA_HOME`, or `~/.entomatica`). Turning the switch off, or **Entomatica: Disconnect Claude's Panel**, puts the setting back.

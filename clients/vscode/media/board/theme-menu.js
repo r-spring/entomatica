@@ -77,10 +77,11 @@ function openThemes() {
   box.header.append(cancel, button("Preview", preview, "Try combinations on this board", "b-pri"));
   box.header.insertBefore(cancel, box.closeBtn);
   box.header.insertBefore(box.header.lastElementChild, box.closeBtn);
-  body.append(el("h4", { text: "Interface" }), grid("layout", layouts),
+  body.append(row(button("Theme editor…", () => { finish(false); send("themeEditor"); }, "Try a beginner theme or make your own on a sample board in a new tab", "b-sec"),
+    el("span", { cls: "muted", text: "Try beginner themes on sample tasks." })),
+    el("h4", { text: "Interface" }), grid("layout", layouts),
     el("h4", { text: isHighContrast() ? "Palette · High contrast keeps editor colours" : "Palette" }), grid("palette", palettes),
-    row(button("Theme editor…", () => { finish(false); send("themeEditor"); }, "Drag, resize, restyle and hide the parts of the board, on a sample of it in a tab of its own", "b-sec"),
-      button("Edit theme…", () => { finish(false); BoardTheme.openEditor(); }, "Change this theme’s colors, fonts and sizes from a list", "b-sec")));
+    button("Edit theme…", () => { finish(false); BoardTheme.openEditor(); }, "Change this theme’s colors, fonts and sizes from a list", "b-sec"));
   box.open();
   dialog.querySelector('[aria-pressed="true"]')?.focus();
 }

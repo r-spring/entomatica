@@ -1,6 +1,6 @@
-// Entomatica board page: top bar (back, counts, search, Settings, appearance), settings controls,
-// peeking, navigation history, and card keyboard shortcuts.
-const eaSaved = savedDrafts.boardUi?.edition || {}, ea = { history: [], laneFocus: new Map(), undo: null, created: "" };
+// Entomatica board page: top bar (counts, search, Settings, appearance), settings controls,
+// peeking, and card keyboard shortcuts.
+const eaSaved = savedDrafts.boardUi?.edition || {}, ea = { laneFocus: new Map(), undo: null, created: "" };
 document.body.classList.add("entomatica");
 const eaPreferences = () => ({ workspaces: Entomatica.preferences() });
 let eaOwnLook = eaSaved.look;
@@ -8,12 +8,11 @@ function eaTakeOwnLook() {
   const own = knownLook(eaOwnLook), was = sharedLook(); eaOwnLook = null;
   if (own && own !== was && !tabLook()) saveLook({ ...(inTab ? {} : { layout: own }), parts: { ...(state.look?.parts || {}), "layout.tab": inTab ? own : was } });
 }
-const eaNewLook = () => { ea.history.length = 0; ea.undo = null; closeAllOverlays(); };
+const eaNewLook = () => { ea.undo = null; closeAllOverlays(); };
 const eaLookName = (id) => (id === "control" ? "Control Desk" : Entomatica.nameOf(id) || id[0].toUpperCase() + id.slice(1));
 
 const eaPalette = button("Themes", () => ensureThemes(), "Switch or preview a theme", "b-sec", "layout");
 eaPalette.setAttribute("aria-haspopup", "dialog");
-const eaBack = button("Back", eaReturn, "Return to the card or view you were looking at before.", "b-sec", "left");
 const eaUndo = button("Undo clear", () => { if (!ea.undo) return; const { workspace, ...patch } = ea.undo; ea.undo = null; Entomatica.restore(workspace); searchInput.value = patch.query; setUi(patch); }, "Restore the search query and filters you just cleared.", "b-ghost");
 const eaFinishClean = Object.assign(button("Finish clean", () => send("finishClean"), "Finish every clean Review card in conflict-radar order, skipping any that conflict.", "b-sec", "done"), { hidden: true });
 const eaCounts = el("span", { cls: "ea-counts" });
@@ -54,9 +53,9 @@ function replayPendingPr() {
   for (const msg of pendingPrMsgs.splice(0)) BoardPr.receive(msg);
 }
 const eaAddonPills = el("span", { cls: "ea-addon-pills", hidden: true });
-for (const [id, node] of [["bar.theme", eaPalette], ["bar.settings", eaSettings], ["bar.back", eaBack], ["bar.undo", eaUndo], ["bar.finishClean", eaFinishClean], ["bar.search", eaSearch], ["bar.prs", eaPrs], ["bar.horizon", eaHorizonBtn], ["bar.addonPills", eaAddonPills], ["bar.bell", eaNotifBtn], ["bar.chat", eaChatBtn]]) asPart(id, node);
+for (const [id, node] of [["bar.theme", eaPalette], ["bar.settings", eaSettings], ["bar.undo", eaUndo], ["bar.finishClean", eaFinishClean], ["bar.search", eaSearch], ["bar.prs", eaPrs], ["bar.horizon", eaHorizonBtn], ["bar.addonPills", eaAddonPills], ["bar.bell", eaNotifBtn], ["bar.chat", eaChatBtn]]) asPart(id, node);
 const eaBar = el("div", { cls: "vs ea-bar", role: "region", ariaLabel: "Entomatica" },
-  Entomatica.logo(), el("strong", { text: "Entomatica" }), eaPalette, eaBack, eaCounts, eaUndo, eaFinishClean, el("span", { cls: "sp" }),
+  Entomatica.logo(), el("strong", { text: "Entomatica" }), eaPalette, eaCounts, eaUndo, eaFinishClean, el("span", { cls: "sp" }),
   eaAddonPills, eaHorizonBtn, eaNotifBtn, eaChatBtn, eaPrs, eaSearch, eaSettings);
 boardRoot.before(eaBar);
 // Extra actions and large fonts may wrap. Reserve only the height actually drawn, for the bar and the banner under it.
@@ -102,7 +101,7 @@ function syncAddonSlots() {
 function placeTools() {
   const header = eaBar.hidden && boardRoot.querySelector(".ws-header");
   if (header && eaPalette.parentNode !== header) header.querySelector(".ws-brand").after(eaPalette);
-  else if (!header && eaPalette.parentNode !== eaBar) eaBack.before(eaPalette);
+  else if (!header && eaPalette.parentNode !== eaBar) eaCounts.before(eaPalette);
   eaSearch.hidden = searchBox.parentNode !== popSearchSlot && isShown(searchBox);
   const foot = eaBar.hidden ? boardRoot.querySelector(".ws-utilities") : null;
   if (!eaTools.every((n) => n.parentNode === (foot || eaBar))) { if (foot) foot.append(...eaTools); else eaSearch.before(...eaTools); }
@@ -113,9 +112,6 @@ function eaSyncHeader() {
   eaBar.hidden = state.mode !== "board" || !!LOOK_IMPLS[currentLook()]?.workspace;
   document.body.classList.toggle("ea-bar-hidden", eaBar.hidden);
   placeTools();
-  eaBack.hidden = !ea.history.length;
-  const backTo = renderTasksById.get(ea.history.at(-1)?.sel);
-  eaBack.title = eaBack.ariaLabel = backTo ? "Back to " + backTo.title : "Return to what I was reading";
   eaCounts.hidden = ["focus", "operator", "starter"].includes(currentLook()); eaUndo.hidden = !ea.undo;
   const cleanReview = Array.isArray(state.conflicts?.clean_review) ? state.conflicts.clean_review : [];
   const hasAnyConflict = Array.isArray(state.conflicts?.tasks) && state.conflicts.tasks.some((t) => Array.isArray(t?.conflicts_with_main) && t.conflicts_with_main.length > 0);
@@ -207,24 +203,6 @@ function eaSyncBody() {
 
 const eaQuestion = (t) => (isRunning(t) && t.attention === "asked" ? (t.said || t.line || "It is waiting for your answer").trim() : "");
 const eaEvidence = (t) => [t.isolated && `Its own worktree · branch ${t.branch}`, t.checks === "passed" ? "Checks passed" : t.checks === "failed" && "Checks failed"].filter(Boolean).join(" · ");
-function eaVisit(t) {
-  if (boardUi.sel === t.id) return;
-  const titles = [...boardRoot.querySelectorAll("button.tt")].filter(isShown);
-  ea.history.push({ ...eaFilters(), workspace: Entomatica.capture(), sel: boardUi.sel, idx: boardUi.idx, doneOpen: boardUi.doneOpen,
-    focus: document.activeElement?.dataset?.focusKey || "tt:" + t.id, index: Math.max(0, titles.findIndex((b) => b.closest("[data-id]")?.dataset.id === t.id)),
-    scroll: [...boardRoot.querySelectorAll("[data-scroll]")].filter(isShown).map((e) => [e.dataset.scroll, e.scrollTop, e.scrollLeft]) });
-  if (ea.history.length > 50) ea.history.shift();
-}
-function eaReturn() {
-  const prior = ea.history.pop(); if (!prior) return;
-  const { focus, index, scroll, workspace, ...patch } = prior, missing = patch.sel && !renderTasksById.has(patch.sel);
-  Entomatica.restore(workspace); if (missing) patch.sel = null;
-  searchInput.value = patch.query; setUi({ ...patch, ...overlayResetPatch(), compose: false });
-  queueMicrotask(() => { for (const [k, y, x] of scroll) firstShown('[data-scroll="' + cssEsc(k) + '"]')?.scrollTo(x, y); });
-  const target = firstShown('[data-focus-key="' + cssEsc(focus) + '"]'), titles = [...boardRoot.querySelectorAll("button.tt")].filter(isShown);
-  (target || titles[Math.min(index, titles.length - 1)] || firstShown("[data-focus-key=ws-tools]") || eaSettings).focus({ preventScroll: !!target });
-  if (missing || !target) announce("The previous item is no longer visible. Returned to the nearest available item.");
-}
 const eaPeek = (t) => { if (!openCard(t.id)) return; const c = firstShown('.card[data-task="' + cssEsc(t.id) + '"]'); if (c) { c.tabIndex = -1; c.focus(); } };
 const eaShowsQuestion = (m) => !!eaQuestion(m.t) && showsSession(m.t);
 const clickShowsSession = () => state.cardClick !== "card";

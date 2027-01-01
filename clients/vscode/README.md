@@ -63,7 +63,9 @@ This page is the short version. **[entomati.ca/wiki](https://entomati.ca/wiki/)*
 
 ![The same tasks in all fourteen layouts](https://raw.githubusercontent.com/r-spring/entomatica/main/docs/media/layouts.gif)
 
-**Eleven themes, and your own.** Pick a theme in the board header. Try Paper for warm light, Spruce for soft edges or Graphite for compact rows. Choose **Theme editor…** to make your own on a sample board: drag parts where you want them, pull their edges to resize them, restyle or hide them, then save it or export it as a file. **Edit theme…** has colors, fonts and sizes in a list.
+**New to managing agents?** Open **Themes → Theme editor…** and try a [beginner theme](https://github.com/r-spring/entomatica/blob/main/docs/vscode.md#beginner-themes) on sample tasks. **First Steps** puts questions first. **Team View** shows who is working on what. **Catch Up** brings replies, checks and changed files together after a break.
+
+**Eleven palettes, and your own.** Try Paper for warm light, Spruce for soft edges or Graphite for compact rows. In **Theme editor…**, drag parts, resize them or change their appearance, then save your theme or export it as a file. **Edit theme…** has colors, fonts and sizes in a list.
 
 ![The board in nine of its themes](https://raw.githubusercontent.com/r-spring/entomatica/main/docs/media/themes.gif)
 

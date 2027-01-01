@@ -209,13 +209,15 @@
     slots.decisions.replaceChildren(
       dv("cd-decisions-head", null, icon("alert"), sp("", `${urgent.length} ${urgent.length === 1 ? "card needs" : "cards need"} your decision`), extra > 0 ? sp("muted", `(+${extra} more below)`) : null),
       ...shown.map((t) => {
-        const key = providerKey(t), line = statusLine(t);
+        // The decision replaces the task's usual card. Keep its provider and Stop within reach here too.
+        const key = providerKey(t), line = statusLine(t), { main, stop } = cardActions(t, false);
         const q = t.said || (isRunning(t) && t.attention === "asked" ? (t.line || "Waiting for your answer") : t.flag === "limited" && t.line ? t.line : line.text) || "Needs your attention";
         return dv("cd-dec-row", { data: { id: t.id, provider: key } },
           dv("cd-dec-main", null,
-            dv("cd-dec-top", null, statusIcon(columnOf(t)), sp("cd-id", `#${t.n}`), bt("tt", { text: t.title, title: `#${t.n}: ${t.title}`, data: { open: "1", id: t.id, focusKey: `dec:${t.id}` } }), sp("cd-dot"), effortMeterEl(t.effort, key), permBadgeEl(t.permission, t.provider), ageSpan(t.statusAt || t.updatedAt, "short")),
+            dv("cd-dec-top", null, statusIcon(columnOf(t)), sp("cd-id", `#${t.n}`), bt("tt", { text: t.title, title: `#${t.n}: ${t.title}`, data: { open: "1", id: t.id, focusKey: `dec:${t.id}` } }),
+              sp("cd-agent", null, sp("cd-dot"), providerLabel(t)), effortMeterEl(t.effort, key), permBadgeEl(t.permission, t.provider), ageSpan(t.statusAt || t.updatedAt, "short")),
             el("p", { cls: "cd-dec-q", text: q, title: q })),
-          dv("cd-dec-acts", null, cardActions(t, false).main, button("Details", (e) => { e.stopPropagation(); openCard(t.id); }, "Open this card to read its prompt, reply, git changes, and actions.", "b-ghost"), moreButton(t)));
+          dv("cd-dec-acts", null, main, button("Details", (e) => { e.stopPropagation(); openCard(t.id); }, "Open this card to read its prompt, reply, git changes, and actions.", "b-ghost"), moreButton(t), stop));
       }));
     return decidedIds;
   }

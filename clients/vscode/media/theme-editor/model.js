@@ -33,8 +33,8 @@
       if (Theme.isPalette(choice)) next.design.base = choice;
       return open(next);
     }
-    // A theme from a file or a copy of this one: new, and not saved yet.
-    const adopt = (d) => open({ ...d, id: "", name: Theme.freeName(look, d.name) }, "");
+    // A template can be picked again, so only ask to keep it after an edit. Imports and duplicates start unsaved.
+    const adopt = (d, { template = false } = {}) => open({ ...d, id: "", name: Theme.freeName(look, d.name) }, template ? undefined : "");
     // One that was being made when the editor closed. What it changed may be gone by now.
     function restore(kept) {
       let read;

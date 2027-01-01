@@ -1,0 +1,271 @@
+{
+  "version": 2,
+  "name": "Catch Up",
+  "properties": {
+    "boardBackground": "#F8F4EE",
+    "columnBackground": "#FAF7F2",
+    "cardBackground": "#FFFDF9",
+    "popupBackground": "#FFFDF9",
+    "inputBackground": "#FFFFFF",
+    "text": "#3B3531",
+    "mutedText": "#63574E",
+    "titleText": "#2E211B",
+    "link": "#614196",
+    "border": "#B9ABA2",
+    "accent": "#8D3C24",
+    "accentText": "#FFFFFF",
+    "accentHover": "#6F2B16",
+    "hoverBackground": "#F2E8DB",
+    "selectionBackground": "#F0DFCD",
+    "focus": "#006059",
+    "error": "#A41938",
+    "needsYou": "#743800",
+    "review": "#68419A",
+    "running": "#13558D",
+    "queued": "#505969",
+    "done": "#35634E",
+    "claude": "#92381F",
+    "codex": "#205779",
+    "grok": "#265E43",
+    "antigravity": "#67468B",
+    "fontFamily": "\"Segoe UI\", system-ui, sans-serif",
+    "scale": 100,
+    "density": "comfortable",
+    "statusStripeWidth": 4,
+    "providerEdgeWidth": 0,
+    "needsYouTint": 5,
+    "borderWidth": 1,
+    "cornerRadius": 6,
+    "part.open.activity": "collapsed",
+    "part.open.activityStrip": "collapsed",
+    "part.card.titleLines": 3
+  },
+  "elements": {
+    "bar": {
+      "fill": "@card",
+      "border": "@line/45"
+    },
+    "card.agent": {
+      "weight": 600,
+      "size": 12
+    },
+    "card.age": {
+      "text": "@muted",
+      "size": 12,
+      "weight": 500
+    },
+    "card.chip": {
+      "size": 12,
+      "weight": 500
+    },
+    "card.agents": {
+      "fill": "@running/5",
+      "padX": 6,
+      "padY": 4,
+      "radius": 5
+    },
+    "card.stop": {
+      "weight": 600
+    },
+    "open.title": {
+      "size": 20,
+      "weight": 700,
+      "leading": 130
+    },
+    "open.agent": {
+      "size": 13,
+      "weight": 600
+    },
+    "open.heading": {
+      "size": 14,
+      "weight": 650,
+      "text": "@title"
+    },
+    "open.quote": {
+      "size": 15,
+      "leading": 155,
+      "fill": "@card",
+      "padX": 8,
+      "padY": 5
+    },
+    "open.code": {
+      "size": 13,
+      "leading": 145
+    },
+    "open.goal": {
+      "fill": "@running/6",
+      "radius": 6,
+      "padX": 9,
+      "padY": 7
+    },
+    "open.now": {
+      "fill": "@needs/7",
+      "radius": 6,
+      "padX": 9,
+      "padY": 7
+    },
+    "open.checks": {
+      "fill": "@review/5",
+      "padX": 10,
+      "padY": 8,
+      "radius": 6
+    },
+    "form.run": {
+      "size": 14,
+      "weight": 600,
+      "leading": 145,
+      "fill": "@running/7",
+      "radius": 4
+    },
+    "form.field": {
+      "size": 13,
+      "height": 30
+    },
+    "newtask": {
+      "size": 14,
+      "weight": 650,
+      "padX": 11,
+      "padY": 6
+    },
+    "inbox.nav": {
+      "size": 14,
+      "padY": 6,
+      "radius": 6,
+      "gap": 7
+    },
+    "inbox.rail": {
+      "gap": 13
+    },
+    "inbox.find": {
+      "padY": 10
+    },
+    "group": {
+      "size": 14,
+      "weight": 700,
+      "padY": 7,
+      "padX": 8,
+      "icon": 16
+    },
+    "row": {
+      "padY": 9,
+      "gap": 6
+    },
+    "row:selected": {
+      "fill": "#F6E8D9",
+      "shadow": {
+        "x": 0,
+        "y": 0,
+        "blur": 0,
+        "spread": 1,
+        "inset": true,
+        "color": "@focus"
+      }
+    },
+    "card.title": {
+      "size": 15,
+      "weight": 650,
+      "leading": 135
+    },
+    "card.line": {
+      "size": 13,
+      "leading": 145,
+      "lines": 3
+    },
+    "card.said": {
+      "size": 14,
+      "leading": 145
+    },
+    "card.status": {
+      "icon": 16
+    },
+    "open.head": {
+      "gap": 7
+    },
+    "open.age": {
+      "weight": 600,
+      "size": 13
+    },
+    "open.status": {
+      "weight": 600,
+      "size": 13
+    },
+    "open.body": {
+      "gap": 12
+    },
+    "open.reply": {
+      "border": "@review/55",
+      "sides": "left",
+      "borderWidth": 3,
+      "padX": 8,
+      "padY": 4
+    },
+    "open.work": {
+      "border": "@line/50",
+      "padX": 10,
+      "padY": 8,
+      "radius": 6
+    },
+    "open.todos": {
+      "fill": "@running/5",
+      "padX": 10,
+      "padY": 8,
+      "radius": 6
+    },
+    "open.turns": {
+      "gap": 8
+    },
+    "open.timeline": {
+      "border": "@line/50",
+      "sides": "top",
+      "padY": 6
+    }
+  },
+  "place": {
+    "open.head": [
+      "open.top",
+      "open.title",
+      "open.session",
+      "open.meta"
+    ],
+    "row": [
+      [
+        "card.title",
+        "card.age",
+        "card.peek"
+      ],
+      [
+        "card.agent"
+      ],
+      [
+        "card.chip"
+      ],
+      [
+        "card.line"
+      ],
+      [
+        "card.said"
+      ],
+      [
+        "card.agents"
+      ]
+    ],
+    "open.body": [
+      "open.now",
+      "open.goal",
+      "open.reply",
+      "open.checks",
+      "open.work",
+      "open.todos",
+      "open.run",
+      "open.activityStrip",
+      "open.terminal",
+      "open.pr",
+      "open.turns",
+      "open.prompts",
+      "open.activity",
+      "open.timeline",
+      "open.delegation",
+      "open.details"
+    ]
+  }
+}

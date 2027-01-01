@@ -116,7 +116,7 @@ function withoutClosed(cards, shut, keep) {
 function openCard(id, { toggle } = {}) {
   const t = renderTasksById.get(id); if (!t) return false;
   if (toggle && boardUi.sel === id) { closeCard(); return true; }
-  BoardAgents.leave(); eaVisit(t); setUi({ ...overlayResetPatch(), sel: id, compose: false }); announce(`Opened ${t.title}`); return true;
+  BoardAgents.leave(); setUi({ ...overlayResetPatch(), sel: id, compose: false }); announce(`Opened ${t.title}`); return true;
 }
 function focusBack(target, away) {
   if (!away) target?.focus();

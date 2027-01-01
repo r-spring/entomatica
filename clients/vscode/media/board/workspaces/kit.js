@@ -88,15 +88,14 @@
     for (const [k, v] of Object.entries(p.colors)) root.style.setProperty(`--w-${k}`, v !== d.colors[k] ? v : `var(--theme-w-${k}, ${v})`);
     root.style.setProperty("--w-size", `${p.textSize}px`); root.style.setProperty("--w-space", p.density === "compact" ? "0.74" : p.density === "roomy" ? "1.24" : "1");
     Object.assign(root.dataset, { workspace: d.id, inspector: p.inspector, composer: p.composer, type: p.font, nav: p.navigation });
-    const back = Object.assign(tool("Back", icon("left"), eaReturn, "ws-back"), { title: "Return to the previous card or view." });
     const undo = Object.assign(btn("Undo clear", () => eaUndo.click(), "ws-undo", icon("refresh"), "ws-undo"), { title: "Restore the search query and filters you just cleared." });
-    asPart("bar.back", back); asPart("bar.undo", undo);
+    asPart("bar.undo", undo);
     const create = newTaskBtn(); create.prepend(icon("plus")); create.classList.add("ws-create");
     const counts = box("ws-counts"), widgets = {
       brand: box("ws-brand", logo(), el("strong", { text: "Entomatica" })), search: searchBox, create, counts,
       customize: Object.assign(btn("Customize", ui.customize, "ws-custom", icon("layout"), "ws-customize"), { ariaLabel: "Customize", title: "Customize colors, density, sort order, and panels for this workspace layout." }),
       tools: Object.assign(tool("Tools", icon("more"), ui.tools, "ws-tools"), { title: "Open workspace tools: Customize, Settings, Accounts, and keyboard shortcuts." }),
-      history: box("ws-history", back, undo), utilities: box("ws-utilities", usageStrip), activity: box("ws-notices", noticeBox),
+      history: box("ws-history", undo), utilities: box("ws-utilities", usageStrip), activity: box("ws-notices", noticeBox),
     };
     Object.assign(widgets, d.widgets?.(ui, widgets));
     const main = region("ws-main", "canvas"), blank = box("ws-blank"), stage = box("ws-stage", main, blank);
@@ -104,7 +103,7 @@
     const footer = el("footer", { cls: "ws-footer" }, widgets.counts, widgets.utilities), frame = box("ws-frame", header, widgets.activity, stage, footer);
     const drawer = layerDrawer("Task details", "ws-detail", ui.narrow, closeCard), composer = layerModal("New task", "ws-composer");
     composer.box.append(el("div", { cls: "pop-body", data: { scroll: "ws-compose" } }, composerBox));
-    const slots = { header, footer, main, blank, frame, stage, drawer, composer, widgets, back, undo, counts: widgets.counts };
+    const slots = { header, footer, main, blank, frame, stage, drawer, composer, widgets, undo, counts: widgets.counts };
     Object.assign(ui, { slots, widgets, main, detail: drawer.body, composer: composerBox });
     root.append(frame, drawer.el, composer.shade, composer.box);
     d.arrange?.(ui, slots); d.compose?.(ui, composerBox); ui.parts = d.mount?.(ui, main) || {};
@@ -129,7 +128,7 @@
         title: k === "all" ? STATUS_TIPS.all : `Filter this workspace to ${names[k]} cards. ${STATUS_TIPS[k] || ""}`.trim(), onclick: () => ui.filterBy(k),
       }, k === "all" ? null : statusIcon(k), el("span", { text: names[k] }), text("ws-count", model.counts[k]))));
     }
-    s.back.hidden = !ea.history.length; s.undo.hidden = !ea.undo; s.main.hidden = !ui.tasks.length; s.blank.hidden = !!ui.tasks.length;
+    s.undo.hidden = !ea.undo; s.main.hidden = !ui.tasks.length; s.blank.hidden = !!ui.tasks.length;
     if (!ui.tasks.length) {
       const empty = model.empty && !model.setup, msg = !snapshotReady ? state.error || "Loading board…" : model.setup ? "" : empty ? "Your first task" : "No matching tasks";
       const els = [text("", msg, "h2"), empty ? emptyState() : snapshotReady && !model.setup ? btn("Clear filters", ui.clear, "", icon("filter")) : null].filter(Boolean);

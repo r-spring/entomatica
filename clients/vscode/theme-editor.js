@@ -8,15 +8,29 @@ const BOARD = require('./media/board/manifest.js');
 const { files } = require('./media/theme-editor/canvas.js');
 
 const DRAFT = 'themeDraft', DRAFT_LIMIT = 128 * 1024, SCRIPTS = ['board/design.js', 'theme-editor/canvas.js', 'theme-editor/model.js', 'theme-editor/editor.js'];
+// The files are ordinary editor exports. Keep the suggested layout and sample view here, outside the portable theme.
+const TEMPLATES = [
+  { id: 'first-steps', layout: 'starter', description: 'Start a task and see which questions need an answer.',
+    practice: 'Choose “Try it”, then “New task”. Which button saves a task for later?' },
+  { id: 'team-view', layout: 'control', description: 'See who is working on each task and check provider limits.',
+    practice: 'Choose “Try it”, then open #1 under Claude. Which subtasks are still running?' },
+  { id: 'catch-up', layout: 'inbox', view: 'card', description: 'After a break, review the latest reply, checks and changed files.',
+    practice: 'Choose “Try it” and compare Reply with Checks on #3. What still needs attention before you finish?' },
+];
 
 // The board in the frame takes this page's policy, and its nonce with it (editor.js).
 function pageHtml({ file, csp, nonce }) {
   return `<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${csp} 'nonce-${nonce}'; script-src 'nonce-${nonce}';">\n<meta name="viewport" content="width=device-width, initial-scale=1">\n<link rel="stylesheet" href="${file('theme-editor/editor.css')}">\n<title>Entomatica Theme Editor</title>\n</head>\n<body>\n${SCRIPTS.map((n) => `<script nonce="${nonce}" src="${file(n)}"></script>`).join('\n')}\n</body>\n</html>`;
 }
 async function readSources(media) {
-  const read = async (name) => [name, await fs.promises.readFile(path.join(media, ...name.split('/')), 'utf8')], { styles, scripts } = files(BOARD);
-  const [s, j, [, parts]] = await Promise.all([Promise.all(styles.map(read)), Promise.all(scripts.map(read)), read('board/parts.json')]);
-  return { styles: s, scripts: j, parts };
+  const { styles, scripts } = files(BOARD);
+  const read = (name) => fs.promises.readFile(path.join(media, ...name.split('/')), 'utf8');
+  const named = async (name) => [name, await read(name)];
+  const [s, j, parts, templates] = await Promise.all([
+    Promise.all(styles.map(named)), Promise.all(scripts.map(named)), read('board/parts.json'),
+    Promise.all(TEMPLATES.map(async (t) => ({ ...t, text: await read(`theme-editor/themes/${t.id}.json`) }))),
+  ]);
+  return { styles: s, scripts: j, parts, templates };
 }
 
 // `client` is the sidebar's (extension.js): it keeps the look, and asks for the files a theme is saved to or read from.

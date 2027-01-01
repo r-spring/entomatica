@@ -38,7 +38,7 @@ test('every part of the board is in a group once, and does something', () => {
 test('every part the page or the extension asks for is in the list', () => {
   const asked = new Set();
   for (const [, id] of sources.matchAll(/(?:partOn|partValue|asPart|ifPart|cardPart|savePart|this\.part)\(["']([a-z]+\.\w+)["']/g)) asked.add(id);
-  for (const [, ids] of sources.matchAll(/\["([a-z]+\.\w+)", \w+(?:Box|Btn|eaPalette|eaBack|eaUndo|eaSearch|eaPrs)\]/g)) asked.add(ids);
+  for (const [, ids] of sources.matchAll(/\["([a-z]+\.\w+)", \w+(?:Box|Btn|eaPalette|eaUndo|eaSearch|eaPrs)\]/g)) asked.add(ids);
   assert.ok(asked.size > 60, String(asked.size));
   assert.deepEqual([...asked].filter((id) => !known.has(id)), []);
 });

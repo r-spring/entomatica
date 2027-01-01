@@ -12,6 +12,28 @@
 .vs .d-row :is(.tt, h3) { flex: 1 1 9em !important; }
 .vs .d-row > .cd-pod-kids { flex: 1 1 100%; }
 .vs .d-row .d-push { margin-left: auto !important; }
+.vs .d-row .ln-ago + .ln-text { margin-inline-start: .3em; }
+
+/* When the agent has a row of its own the name fits, even on a side bar that normally shows just the initial. */
+.vs[data-look="inbox"] .srow .row-s.d-row > .agent-tag:only-child {
+  max-width: 100%; white-space: normal; overflow-wrap: anywhere;
+  > .vh { position: static; width: auto; height: auto; clip-path: none; }
+}
+
+/* A repositioned provider strip can wrap. Keep the name and allowance together above the live task numbers. */
+.vs[data-look="control"] .cd-main > .cd-fleet {
+  align-items: stretch;
+  .cd-fleet-ctl { max-width: 100%; flex-wrap: wrap; }
+  .cd-dock-head { flex-wrap: wrap; }
+  .cd-dock-name, .cd-dock-room { flex: none; }
+  .cd-dock-room { margin-left: auto; }
+  .cd-dock-live { flex-wrap: wrap; }
+}
+.vs[data-look="control"][data-mode="wide"] .cd-main > .cd-fleet {
+  .cd-dock { flex-wrap: wrap; align-content: center; }
+  .cd-dock-head { flex-basis: 100%; }
+  .cd-meter { flex: 1 1 28px; }
+}
 
 /* The columns with blocks to the left and right of them. In a narrow view both sides go above, so what waits for you is never under a long list. */
 .vs .d-mid { display: flex; align-items: flex-start; gap: 12px; min-width: 0; }
