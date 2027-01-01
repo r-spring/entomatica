@@ -46,7 +46,15 @@ function keepCopy(name, from, home, version) {
   return file;
 }
 
-async function keepCopyAsync(name, from, home, version) {
+// The board asks again with every change, and a copy can take seconds: callers that come meanwhile share it.
+const copying = new Map();
+function keepCopyAsync(name, from, home, version) {
+  const key = JSON.stringify([name, from, home, version]);
+  if (!copying.has(key)) copying.set(key, copyOnce(name, from, home, version).finally(() => copying.delete(key)));
+  return copying.get(key);
+}
+
+async function copyOnce(name, from, home, version) {
   const file = path.join(home, name + EXE);
   const note = path.join(home, name + '.json');
   const source = await fs.promises.stat(from);

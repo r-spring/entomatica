@@ -72,6 +72,17 @@ test('so do two windows that do it without holding the editor up', async (t) => 
   assert.deepEqual(fs.readdirSync(home).sort(), NAMES, 'nothing is left over');
 });
 
+test('callers that come while a copy is being made share it', async (t) => {
+  const { home, program, read } = folders(t), from = program('entomatica-codex', 'version one');
+  const copies = t.mock.method(fs.promises, 'copyFile');
+  const files = await Promise.all([1, 2, 3].map(() => relay.keepRelayAsync(from, home, '1.0.0')));
+  assert.equal(copies.mock.callCount(), 1);
+  assert.deepEqual(files.map(read), ['version one', 'version one', 'version one']);
+  await relay.keepRelayAsync(program('entomatica-codex', 'version two!'), home, '1.0.1');
+  assert.equal(copies.mock.callCount(), 2);
+  assert.equal(read(files[0]), 'version two!');
+});
+
 test('empty version upgrades stale staged copies while explicit lower semver stays pinned (VSC-9)', async (t) => {
   const { home, program, read } = folders(t);
   const v1 = program('entomatica-codex', 'v1-binary');
