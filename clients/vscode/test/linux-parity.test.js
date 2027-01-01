@@ -402,7 +402,7 @@ test('addons.js v2 rejects C1 control chars, canonicalizes symlinks, and blocks 
       // 4. Symlink pointing outside the project passes the canonicalized real path to CLI.
       const outLink = mkHarness(linkOutside);
       await addons.manage(outLink.client, outLink.vscode, () => '/usr/bin/entomatica', { action: 'install' }, outLink.webview);
-      assert.deepEqual(outLink.seen, [['addons', 'install', fs.realpathSync(outsidePkg)]]);
+      assert.deepEqual(outLink.seen, [['addons', 'install', fs.realpathSync(outsidePkg)], ['addons', 'list']]);
     }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

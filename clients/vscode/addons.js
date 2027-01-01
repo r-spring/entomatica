@@ -4,17 +4,19 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { guardTrustedCli, samePath } = require('./host-util');
+const { compareVersions, guardTrustedCli, samePath, stripErr } = require('./host-util');
+const store = require('./addon-store');
 
 // Entomatica Add-on System v2 host manager.
 // Webview messages select an action and validated identifiers only.
 // Package paths, trust decisions, and capability grants come from native editor dialogs.
 const ACTIONS = new Set([
   'list', 'status', 'grants', 'install', 'link', 'enable', 'disable',
-  'start', 'stop', 'revoke', 'purge-data', 'uninstall', 'open-panel', 'open-web', 'slot-event',
+  'start', 'stop', 'revoke', 'purge-data', 'uninstall', 'open-panel', 'open-web', 'slot-event', 'get', 'check-updates',
 ]);
+const READS = new Set(['list', 'status', 'grants']);
 const NEEDS_ID = new Set([
-  'enable', 'disable', 'start', 'stop', 'revoke', 'purge-data', 'uninstall', 'open-panel', 'open-web', 'slot-event',
+  'enable', 'disable', 'start', 'stop', 'revoke', 'purge-data', 'uninstall', 'open-panel', 'open-web', 'slot-event', 'get',
 ]);
 const ID_RE = /^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)+$/;
 const EVENT_RE = /^[a-zA-Z0-9._:-]{1,64}$/;
@@ -902,6 +904,9 @@ function postSanitized(client, data) {
   return false;
 }
 
+const storeState = (client) => (client.addonStore ||= { busy: {}, updates: {}, note: '' });
+const postStore = (client) => { const { busy, updates, note } = storeState(client); client.post({ type: 'addonStore', offers: store.offers(), busy: { ...busy }, updates: { ...updates }, note }); };
+
 async function syncBusStatusCache(client) {
   if (!client?.addonBus?.connected) return;
   try {
@@ -923,253 +928,332 @@ async function manage(client, vscode, cliPath, message, webview) {
 
   const guard = guardTrustedCli(client, vscode, cliPath, webview, 'addonStatus', 'managing add-ons');
   if (!guard) return;
-  const { root, current, report } = guard;
+  const { root, current } = guard;
+  // Shown last, because reading the list again clears the error before it.
+  let failed;
+  const report = (error) => { failed = error; };
 
   const id = msg.id;
   if (NEEDS_ID.has(action) && !validId(id)) {
-    return report('Invalid add-on identifier.');
+    return guard.report('Invalid add-on identifier.');
   }
   if (id !== undefined && !validId(id)) {
-    return report('Invalid add-on identifier.');
+    return guard.report('Invalid add-on identifier.');
   }
+  // why: what the command said when it failed. changed: whether the list has to be read again.
+  let why = '', changed = false;
   const read = async (...args) => {
     if (!current()) return;
     const timeout = args[0] === 'install' ? 60000 : 15000;
-    const { data } = await client.cliJson(['addons', ...args], { quiet: true, timeout });
+    if (!READS.has(args[0])) changed = true;
+    const { data, out } = await client.cliJson(['addons', ...args], { quiet: true, timeout });
+    why = data ? '' : safeStr(stripErr(out?.error), 300) || '';
     return current() ? data : undefined;
   };
-  if (action === 'list') {
-    const data = await read('list');
-    if (!current()) return;
-    await syncBusStatusCache(client);
-    if (!postSanitized(client, data)) return report('Could not read installed add-ons. Check add-on support and refresh.');
-    return;
+  await perform();
+  if (changed && current()) {
+    const list = await read('list');
+    if (current()) postSanitized(client, list);
   }
+  if (failed) guard.report(failed);
 
-  if (action === 'status' || action === 'grants') {
-    const args = id ? [action, id] : [action];
-    const data = await read(...args);
-    if (!current()) return;
-    await syncBusStatusCache(client);
-    if (!postSanitized(client, data)) {
-      if (action === 'grants' && isPlainObject(data)) {
-        client.post({ type: 'addonStatus', status: sanitizeAddon({ ...data, state: data.state || 'installed' }) });
-        return;
-      }
-      return report('The command could not complete this action. Check add-on support and refresh.');
-    }
-    return;
-  }
-
-  if (action === 'install' || action === 'link') {
-    const isLink = action === 'link';
-    const [dir] = await vscode.window.showOpenDialog({
-      title: isLink ? 'Choose a local add-on development folder to link' : 'Choose an add-on folder outside your projects',
-      canSelectFiles: false,
-      canSelectFolders: true,
-      canSelectMany: false,
-      openLabel: isLink ? 'Link add-on' : 'Install add-on',
-    }) || [];
-    if (!dir || dir.scheme !== 'file' || !current()) return;
-    if (/\$\{|[\x00-\x1f\x7f\u0080-\u009f]/.test(dir.fsPath)) {
-      return client.warn('Choose a path without control characters or editor variables.');
-    }
-    let realRoot = path.resolve(root);
-    try { realRoot = fs.realpathSync(root); } catch { /* synthetic path */ }
-    let realDir = path.resolve(dir.fsPath);
-    try { realDir = fs.realpathSync(dir.fsPath); } catch { /* synthetic path */ }
-    const rel = path.relative(realRoot, realDir);
-    if (insideRel(rel)) {
-      return client.warn('Choose an add-on folder outside this project repository.');
-    }
-    const data = await read(isLink ? 'link' : 'install', realDir);
-    if (!current()) return;
-    if (!data || !isPlainObject(data)) {
-      return report(isLink ? 'Add-on linking failed. Check the folder and manifest.json.' : 'Add-on installation failed. Check the folder and manifest.json.');
-    }
-    const target = Array.isArray(data.addons) ? data.addons.find((a) => a?.id === data.id) || data : data;
-    const pubText = target.unsigned === true || target.publisher_key === null || target.publisher?.ed25519 === null
-      ? 'Unsigned local package (SHA-256 pinned)'
-      : `Publisher: ${safeStr(target.publisher_name || target.publisher?.name, 64) || 'Signed publisher'}`;
-    const req = capList(target.requires);
-    const opt = capList(target.optional);
-    const detail = [
-      `${safeStr(target.name, 64) || safeStr(target.id, 64) || 'Add-on'} ${safeStr(target.version, 32) || ''}`.trim(),
-      pubText,
-      req.length ? `Required capabilities:\n${formatCapGroups(req)}` : 'Required capabilities: None',
-      opt.length ? `Optional capabilities (off by default):\n${formatCapGroups(opt)}` : 'Optional capabilities: None',
-      isLink
-        ? 'Linked disabled by default. Enable it to review and grant capabilities.'
-        : 'Installed disabled by default. Enable it to review and grant capabilities.',
-    ].join('\n\n');
-    await vscode.window.showInformationMessage(isLink ? 'Add-on linked.' : 'Add-on installed.', { modal: true, detail });
-    postSanitized(client, data);
-    return;
-  }
-
-  if (action === 'enable') {
+  // Asks before anything is granted. `about` says where the add-on came from.
+  async function turnOn(id, { caps, allBoards, autoStart, retention, name, about }) {
     const trusted = () => current() && client.trusted === true;
-    if (!trusted()) return client.warn('Trust this board before enabling an add-on.');
-    let requestedCaps = Array.isArray(msg.caps) ? capList(msg.caps) : null;
-    if (Array.isArray(msg.caps) && requestedCaps.length !== msg.caps.length) {
-      return report('One or more requested capabilities are not recognized.');
+    const boardId = allBoards ? undefined : trustedBoardId(root);
+    const detail = [
+      about,
+      formatCapGroups(caps),
+      `Board scope: ${allBoards ? 'All trusted boards on this machine' : 'This board only'}`,
+      `Retention: ${retention || 'add-on default'}`,
+      `Start by itself: ${autoStart ? 'yes' : 'no'}`,
+    ];
+    if (!(await client.confirmModal(`Turn on ${name || id}?`, detail, 'Turn on')) || !trusted()) return;
+    const data = await read('enable', id,
+      ...caps.flatMap((c) => ['--grant', c]),
+      ...(allBoards ? ['--all-boards'] : boardId ? ['--board', boardId] : []),
+      ...(autoStart ? ['--auto-start'] : []),
+      ...(retention ? ['--keep', retention] : []));
+    if (!trusted()) return;
+    if (!postSanitized(client, data)) { report(why || 'Could not turn on the add-on. Check its required capabilities and refresh.'); return; }
+    if (client.addonBus) client.addonBus.ensureConnected({ autoStart: true }).catch(() => {});
+    await startNow(id);
+  }
+
+  async function startNow(id) {
+    const data = await read('start', id);
+    if (!current()) return;
+    if (client.addonBus) await client.addonBus.connect({ autoStart: false }).catch(() => {});
+    await syncBusStatusCache(client);
+    if (!postSanitized(client, data)) report(why || 'Could not start the add-on. Ensure it is enabled and installed.');
+  }
+
+  // Installs or updates one of the add-ons in the store.
+  async function get() {
+    const entry = store.storeEntry(id);
+    if (!entry) return report('This add-on is not in the list.');
+    if (client.trusted !== true) return client.warn('Trust this board before installing an add-on.');
+    const at = storeState(client);
+    if (at.busy[id]) return;
+    const say = (text) => { if (text) at.busy[id] = text; else delete at.busy[id]; postStore(client); };
+    let work;
+    try {
+      say('Downloading…');
+      const before = (await read('list'))?.addons?.find((a) => a?.id === id);
+      if (before?.linked) return report(`${entry.name} is linked from a folder on this computer. Uninstall it here first.`);
+      work = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'entomatica-addon-'));
+      const { dir, version } = await store.fetchAddon(entry, work);
+      if (!current() || client.trusted !== true) return;
+      say('Installing…');
+      const data = await read('install', dir);
+      if (!data) return report(`${entry.name} could not be installed${why ? `: ${why}` : '.'}`);
+      delete at.updates[id];
+      const wasOn = before?.enabled === true;
+      if (wasOn) await read('stop', id);
+      if (data.enabled === true) {
+        if (wasOn) await startNow(id);
+      } else if (!before || wasOn) {
+        say('Waiting for your answer…');
+        const offer = store.offers().find((o) => o.id === id), optional = capList(data.optional);
+        await turnOn(id, {
+          caps: [...new Set([...capList(data.requires), ...offer.extras.filter((c) => optional.includes(c))])], allBoards: true, autoStart: true, name: `${entry.name} ${version}`,
+          about: `From ${offer.from}. The download matches the checksum that GitHub lists.${data.unsigned ? ' It has no publisher’s signature.' : ''}${wasOn ? ' This version asks for other permissions than the last one.' : ''}`,
+        });
+      }
+    } catch (err) {
+      report(`${entry.name} could not be installed: ${safeStr(err?.message, 200)}.`);
+    } finally {
+      if (work) await fs.promises.rm(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {});
+      say('');
     }
-    if (!requestedCaps) {
+  }
+
+  async function checkUpdates() {
+    const at = storeState(client), list = (await read('list'))?.addons;
+    if (!Array.isArray(list)) return report('Could not read installed add-ons.');
+    const mine = list.filter((a) => store.storeEntry(a?.id) && !a.linked);
+    at.note = 'Checking…'; postStore(client);
+    const wrong = [];
+    await Promise.all(mine.map(async (a) => {
+      try {
+        const { version } = await store.latest(store.storeEntry(a.id));
+        if (compareVersions(version, a.version) > 0) at.updates[a.id] = version; else delete at.updates[a.id];
+      } catch (err) { wrong.push(`${store.storeEntry(a.id).name}: ${safeStr(err?.message, 200)}.`); }
+    }));
+    const count = Object.keys(at.updates).length;
+    at.note = wrong.length ? '' : !mine.length ? 'No add-on from this list is installed.' : count ? `${count} ${count === 1 ? 'update' : 'updates'} found.` : 'Everything is up to date.';
+    postStore(client);
+    if (wrong.length) report(`Could not check for updates. ${wrong.join(' ')}`);
+  }
+
+  async function perform() {
+    if (action === 'get') return get();
+    if (action === 'check-updates') return checkUpdates();
+    if (action === 'list') {
+      postStore(client);
+      const data = await read('list');
+      if (!current()) return;
+      await syncBusStatusCache(client);
+      if (!postSanitized(client, data)) return report('Could not read installed add-ons. Check add-on support and refresh.');
+      return;
+    }
+
+    if (action === 'status' || action === 'grants') {
+      const args = id ? [action, id] : [action];
+      const data = await read(...args);
+      if (!current()) return;
+      await syncBusStatusCache(client);
+      if (!postSanitized(client, data)) {
+        if (action === 'grants' && isPlainObject(data)) {
+          client.post({ type: 'addonStatus', status: sanitizeAddon({ ...data, state: data.state || 'installed' }) });
+          return;
+        }
+        return report('The command could not complete this action. Check add-on support and refresh.');
+      }
+      return;
+    }
+
+    if (action === 'install' || action === 'link') {
+      const isLink = action === 'link', isFile = !isLink && msg.file === true;
+      const [dir] = await vscode.window.showOpenDialog({
+        title: isLink ? 'Choose a local add-on development folder to link' : isFile ? 'Choose the add-on’s file' : 'Choose an add-on folder outside your projects',
+        canSelectFiles: isFile,
+        canSelectFolders: !isFile,
+        canSelectMany: false,
+        ...(isFile ? { filters: { 'Add-on': ['zip', 'gz', 'tgz'] } } : {}),
+        openLabel: isLink ? 'Link add-on' : 'Install add-on',
+      }) || [];
+      if (!dir || dir.scheme !== 'file' || !current()) return;
+      if (/\$\{|[\x00-\x1f\x7f\u0080-\u009f]/.test(dir.fsPath)) {
+        return client.warn('Choose a path without control characters or editor variables.');
+      }
+      let realRoot = path.resolve(root);
+      try { realRoot = fs.realpathSync(root); } catch { /* synthetic path */ }
+      let realDir = path.resolve(dir.fsPath);
+      try { realDir = fs.realpathSync(dir.fsPath); } catch { /* synthetic path */ }
+      const rel = path.relative(realRoot, realDir);
+      if (insideRel(rel)) {
+        return client.warn('Choose an add-on folder outside this project repository.');
+      }
+      let data;
+      if (isFile) {
+        const work = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'entomatica-addon-'));
+        try { data = await read('install', await store.unpack(realDir, path.join(work, 'files'))); }
+        catch (err) { return report(safeStr(err?.message, 200) || 'The file could not be unpacked.'); }
+        finally { await fs.promises.rm(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {}); }
+      } else data = await read(isLink ? 'link' : 'install', realDir);
+      if (!current()) return;
+      if (!data || !isPlainObject(data)) {
+        return report(why || (isLink ? 'Add-on linking failed. Check the folder and manifest.json.' : 'Add-on installation failed. Check the folder and manifest.json.'));
+      }
+      const target = Array.isArray(data.addons) ? data.addons.find((a) => a?.id === data.id) || data : data;
+      const pubText = target.unsigned === true || target.publisher_key === null || target.publisher?.ed25519 === null
+        ? 'Unsigned local package (SHA-256 pinned)'
+        : `Publisher: ${safeStr(target.publisher_name || target.publisher?.name, 64) || 'Signed publisher'}`;
+      const req = capList(target.requires);
+      const opt = capList(target.optional);
+      const detail = [
+        `${safeStr(target.name, 64) || safeStr(target.id, 64) || 'Add-on'} ${safeStr(target.version, 32) || ''}`.trim(),
+        pubText,
+        req.length ? `Required capabilities:\n${formatCapGroups(req)}` : 'Required capabilities: None',
+        opt.length ? `Optional capabilities (off by default):\n${formatCapGroups(opt)}` : 'Optional capabilities: None',
+        isLink
+          ? 'It is linked, and off. Turn it on to review and grant capabilities.'
+          : 'It is installed, and off. Turn it on to review and grant capabilities.',
+      ].join('\n\n');
+      await vscode.window.showInformationMessage(isLink ? 'Add-on linked.' : 'Add-on installed.', { modal: true, detail });
+      postSanitized(client, data);
+      return;
+    }
+
+    if (action === 'enable') {
+      const trusted = () => current() && client.trusted === true;
+      if (!trusted()) return client.warn('Trust this board before enabling an add-on.');
+      let requestedCaps = Array.isArray(msg.caps) ? capList(msg.caps) : null;
+      if (Array.isArray(msg.caps) && requestedCaps.length !== msg.caps.length) {
+        return report('One or more requested capabilities are not recognized.');
+      }
+      if (!requestedCaps) {
+        let info = await read('status', id);
+        if (!trusted()) return;
+        if (!Array.isArray(info?.requires)) {
+          const listed = await read('list');
+          if (!trusted()) return;
+          const found = Array.isArray(listed?.addons) ? listed.addons.find((a) => a?.id === id) : undefined;
+          if (found) info = { ...(isPlainObject(info) ? info : {}), ...found };
+        }
+        requestedCaps = capList(info?.requires);
+      }
+      return turnOn(id, {
+        caps: requestedCaps, allBoards: msg.allBoards === true, autoStart: msg.autoStart === true,
+        retention: RETENTIONS.has(msg.retention) ? msg.retention : undefined, name: store.storeEntry(id)?.name,
+      });
+    }
+
+    if (action === 'disable') {
+      const data = await read('disable', id);
+      if (!current()) return;
+      if (!postSanitized(client, data)) return report(why || 'Could not turn off the add-on.');
+      return;
+    }
+
+    if (action === 'start') {
+      const trusted = () => current() && client.trusted === true;
+      if (!trusted()) return client.warn('Trust this board before starting an add-on.');
+      return startNow(id);
+    }
+
+    if (Object.hasOwn(CONFIRMS, action)) {
+      const [question, detail, label] = CONFIRMS[action];
+      const extra = action === 'uninstall' && msg.deleteData === true ? ['--delete-data'] : [];
+      const lines = action === 'uninstall' && msg.deleteData === true
+        ? [id, detail, 'Private add-on data will also be deleted.']
+        : [id, detail];
+      if (!(await client.confirmModal(question, lines, label)) || !current()) return;
+      const data = await read(action, id, ...extra);
+      if (!current()) return;
+      if (postSanitized(client, data)) return;
+      const acked = isPlainObject(data) && (
+        (action === 'stop' && data.stopped === true)
+        || (action === 'purge-data' && typeof data.purged === 'boolean')
+        || (action === 'uninstall' && data.uninstalled === true)
+      );
+      if (acked) return;
+      return report(why || 'The command could not complete this action. Refresh the add-on list.');
+    }
+
+    if (action === 'open-web') {
+      const url = sanitizeLocalWebUrl(msg.url || client.addonBus?.getLiveStatus?.(id)?.web_url);
+      if (!url) return report('No local browser URL is available for this add-on.');
+      const ok = await client.confirmModal(
+        `Open ${id} in your browser?`,
+        [url, 'Only local loopback URLs announced by the running add-on are opened.'],
+        'Open',
+        'info',
+      );
+      if (!ok || !current()) return;
+      if (vscode.env?.openExternal && vscode.Uri?.parse) {
+        await vscode.env.openExternal(vscode.Uri.parse(url));
+      }
+      return;
+    }
+
+    if (action === 'open-panel') {
+      const trusted = () => current() && client.trusted === true;
+      if (!trusted()) return client.warn('Trust this board before opening an add-on panel.');
       let info = await read('status', id);
-      if (!trusted()) return;
-      if (!Array.isArray(info?.requires)) {
+      if (!trusted() || !isPlainObject(info)) return report('Could not load add-on panel details.');
+      if (!Array.isArray(info.panels) || (!info.install_dir && !info.dir && !info.root)) {
         const listed = await read('list');
         if (!trusted()) return;
         const found = Array.isArray(listed?.addons) ? listed.addons.find((a) => a?.id === id) : undefined;
-        if (found) info = { ...(isPlainObject(info) ? info : {}), ...found };
-      }
-      requestedCaps = capList(info?.requires);
-    }
-    const allBoards = msg.allBoards === true;
-    const autoStart = msg.autoStart === true;
-    const retention = RETENTIONS.has(msg.retention) ? msg.retention : undefined;
-    const boardId = allBoards ? undefined : trustedBoardId(root);
-    const detail = [
-      formatCapGroups(requestedCaps),
-      `Board scope: ${allBoards ? 'All trusted boards on this machine' : 'This board only'}`,
-      `Retention: ${retention || 'add-on default'}`,
-      `Auto-start with board: ${autoStart ? 'yes' : 'no'}`,
-    ];
-    if (!(await client.confirmModal(`Enable ${id}?`, detail, 'Enable')) || !trusted()) return;
-    const grantArgs = [
-      ...requestedCaps.flatMap((c) => ['--grant', c]),
-      ...(allBoards ? ['--all-boards'] : boardId ? ['--board', boardId] : []),
-      ...(autoStart ? ['--auto-start'] : []),
-      ...(retention ? ['--keep', retention] : []),
-    ];
-    const data = await read('enable', id, ...grantArgs);
-    if (!trusted()) return;
-    if (!postSanitized(client, data)) return report('Could not enable the add-on. Check its required capabilities and refresh.');
-    if (client.addonBus) {
-      client.addonBus.ensureConnected({ autoStart: true }).catch(() => {});
-    }
-    return;
-  }
-
-  if (action === 'disable') {
-    const data = await read('disable', id);
-    if (!current()) return;
-    if (!postSanitized(client, data)) return report('Could not disable the add-on.');
-    return;
-  }
-
-  if (action === 'start') {
-    const trusted = () => current() && client.trusted === true;
-    if (!trusted()) return client.warn('Trust this board before starting an add-on.');
-    const data = await read('start', id);
-    if (!trusted()) return;
-    if (client.addonBus) {
-      await client.addonBus.connect({ autoStart: false }).catch(() => {});
-    }
-    await syncBusStatusCache(client);
-    if (!postSanitized(client, data)) return report('Could not start the add-on. Ensure it is enabled and installed.');
-    return;
-  }
-
-  if (Object.hasOwn(CONFIRMS, action)) {
-    const [question, detail, label] = CONFIRMS[action];
-    const extra = action === 'uninstall' && msg.deleteData === true ? ['--delete-data'] : [];
-    const lines = action === 'uninstall' && msg.deleteData === true
-      ? [id, detail, 'Private add-on data will also be deleted.']
-      : [id, detail];
-    if (!(await client.confirmModal(question, lines, label)) || !current()) return;
-    const data = await read(action, id, ...extra);
-    if (!current()) return;
-    if (postSanitized(client, data)) return;
-    const acked = isPlainObject(data) && (
-      (action === 'stop' && data.stopped === true)
-      || (action === 'purge-data' && typeof data.purged === 'boolean')
-      || (action === 'uninstall' && data.uninstalled === true)
-    );
-    if (acked) {
-      const list = await read('list');
-      if (!current()) return;
-      if (postSanitized(client, list)) return;
-      client.post({
-        type: 'addonStatus',
-        status: sanitizeAddon({ id, state: action === 'uninstall' ? 'uninstalled' : action === 'stop' ? 'stopped' : 'installed' }),
-      });
-      return;
-    }
-    return report('The command could not complete this action. Refresh the add-on list.');
-  }
-
-  if (action === 'open-web') {
-    const url = sanitizeLocalWebUrl(msg.url || client.addonBus?.getLiveStatus?.(id)?.web_url);
-    if (!url) return report('No local browser URL is available for this add-on.');
-    const ok = await client.confirmModal(
-      `Open ${id} in your browser?`,
-      [url, 'Only local loopback URLs announced by the running add-on are opened.'],
-      'Open',
-      'info',
-    );
-    if (!ok || !current()) return;
-    if (vscode.env?.openExternal && vscode.Uri?.parse) {
-      await vscode.env.openExternal(vscode.Uri.parse(url));
-    }
-    return;
-  }
-
-  if (action === 'open-panel') {
-    const trusted = () => current() && client.trusted === true;
-    if (!trusted()) return client.warn('Trust this board before opening an add-on panel.');
-    let info = await read('status', id);
-    if (!trusted() || !isPlainObject(info)) return report('Could not load add-on panel details.');
-    if (!Array.isArray(info.panels) || (!info.install_dir && !info.dir && !info.root)) {
-      const listed = await read('list');
-      if (!trusted()) return;
-      const found = Array.isArray(listed?.addons) ? listed.addons.find((a) => a?.id === id) : undefined;
-      if (found) {
-        info = {
-          ...found,
-          ...info,
-          panels: Array.isArray(info.panels) ? info.panels : found.panels,
-          install_dir: info.install_dir || info.dir || info.root || found.install_dir || found.dir || found.root,
-        };
-      }
-    }
-    const panels = Array.isArray(info.panels) ? info.panels : [];
-    const chosen = msg.panelId ? panels.find((p) => p?.id === msg.panelId) : panels[0];
-    if (!chosen) return report('This add-on does not declare that panel.');
-    // Ensure bus is connected and enabled add-on is running before opening its panel.
-    if (client.addonBus && info.enabled === true) {
-      const busUp = await client.addonBus.connect({ autoStart: false }).catch(() => false);
-      const liveState = client.addonBus.getLiveStatus?.(id)?.state || info.state;
-      const isRunning = info.running === true || ['running', 'active', 'connecting', 'starting'].includes(liveState);
-      if (!isRunning) {
-        if (busUp) {
-          await client.addonBus.startAddon(id).catch(() => read('start', id).catch(() => {}));
-        } else {
-          await read('start', id).catch(() => {});
-          await client.addonBus.connect({ autoStart: false }).catch(() => {});
+        if (found) {
+          info = {
+            ...found,
+            ...info,
+            panels: Array.isArray(info.panels) ? info.panels : found.panels,
+            install_dir: info.install_dir || info.dir || info.root || found.install_dir || found.dir || found.root,
+          };
         }
       }
+      const panels = Array.isArray(info.panels) ? info.panels : [];
+      const chosen = msg.panelId ? panels.find((p) => p?.id === msg.panelId) : panels[0];
+      if (!chosen) return report('This add-on does not declare that panel.');
+      // Ensure bus is connected and enabled add-on is running before opening its panel.
+      if (client.addonBus && info.enabled === true) {
+        const busUp = await client.addonBus.connect({ autoStart: false }).catch(() => false);
+        const liveState = client.addonBus.getLiveStatus?.(id)?.state || info.state;
+        const isRunning = info.running === true || ['running', 'active', 'connecting', 'starting'].includes(liveState);
+        if (!isRunning) {
+          if (busUp) {
+            await client.addonBus.startAddon(id).catch(() => read('start', id).catch(() => {}));
+          } else {
+            await read('start', id).catch(() => {});
+            await client.addonBus.connect({ autoStart: false }).catch(() => {});
+          }
+        }
+      }
+      try {
+        const themeVars = typeof client.addonThemeVars === 'function' ? client.addonThemeVars() : {};
+        openPanel(client, vscode, info, chosen, themeVars);
+      } catch (err) {
+        return report(safeStr(err?.message, 120) || 'Could not open the add-on panel.');
+      }
+      return;
     }
-    try {
-      const themeVars = typeof client.addonThemeVars === 'function' ? client.addonThemeVars() : {};
-      openPanel(client, vscode, info, chosen, themeVars);
-    } catch (err) {
-      return report(safeStr(err?.message, 120) || 'Could not open the add-on panel.');
-    }
-    return;
-  }
 
-  if (action === 'slot-event') {
-    if (!EVENT_RE.test(msg.event || '')) return report('Invalid slot event.');
-    const rawPayload = isPlainObject(msg.payload) ? msg.payload : {};
-    if (hasProtoPollutionKey(rawPayload)) return report('Slot event payload rejected.');
-    const cleanPayload = sanitizePanelPayload(rawPayload);
-    if (!cleanPayload) return report('Slot event payload rejected.');
-    let serialized = '{}';
-    try { serialized = JSON.stringify(cleanPayload); } catch { return report('Invalid slot event payload.'); }
-    if (Buffer.byteLength(serialized, 'utf8') > SLOT_EVENT_MAX_BYTES) return report('Slot event payload rejected.');
-    if (typeof client?.onAddonSlotEvent === 'function') {
-      client.onAddonSlotEvent({ id, slotId: safeStr(msg.slotId, 64), event: msg.event, payload: cleanPayload });
+    if (action === 'slot-event') {
+      if (!EVENT_RE.test(msg.event || '')) return report('Invalid slot event.');
+      const rawPayload = isPlainObject(msg.payload) ? msg.payload : {};
+      if (hasProtoPollutionKey(rawPayload)) return report('Slot event payload rejected.');
+      const cleanPayload = sanitizePanelPayload(rawPayload);
+      if (!cleanPayload) return report('Slot event payload rejected.');
+      let serialized = '{}';
+      try { serialized = JSON.stringify(cleanPayload); } catch { return report('Invalid slot event payload.'); }
+      if (Buffer.byteLength(serialized, 'utf8') > SLOT_EVENT_MAX_BYTES) return report('Slot event payload rejected.');
+      if (typeof client?.onAddonSlotEvent === 'function') {
+        client.onAddonSlotEvent({ id, slotId: safeStr(msg.slotId, 64), event: msg.event, payload: cleanPayload });
+      }
     }
   }
 }

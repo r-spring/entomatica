@@ -2111,6 +2111,8 @@ test('Add-ons v2 manage list, install, enable, start, stop, revoke, purge-data, 
   const id = 'example.spatial-monitor';
   const send = (msg) => page.tell({ type: 'addon', ...msg });
   const calls = [];
+  // The list is read again after every change.
+  const lastChange = () => { assert.deepEqual(calls.at(-1), ['addons', 'list']); return calls.findLast((c) => c[1] !== 'list'); };
   const sampleAddon = {
     id, name: 'Spatial Monitor', version: '0.2.0', mode: 'hybrid', state: 'installed',
     enabled: false, unsigned: true, requires: ['telemetry.lifecycle'], optional: ['ui.panel'],
@@ -2146,7 +2148,7 @@ test('Add-ons v2 manage list, install, enable, start, stop, revoke, purge-data, 
   // Install picks folder via dialog, shows modal, passes only folder path to CLI.
   s.answers.push([picked]);
   await send({ action: 'install' });
-  assert.deepEqual(calls.at(-1), ['addons', 'install', picked.fsPath]);
+  assert.deepEqual(lastChange(), ['addons', 'install', picked.fsPath]);
   assert.equal(s.shown.info.at(-1), 'Add-on installed.');
 
   // Enable rejects forged capabilities and requires confirmation modal.
@@ -2156,13 +2158,13 @@ test('Add-ons v2 manage list, install, enable, start, stop, revoke, purge-data, 
   s.answers.push(undefined);
   await send({ action: 'enable', id, caps: ['telemetry.lifecycle'] });
   assert.equal(calls.length, beforeEnable);
-  s.answers.push('Enable');
+  s.answers.push('Turn on');
   await send({ action: 'enable', id, caps: ['telemetry.lifecycle', 'ui.panel'], allBoards: true, autoStart: true, retention: '30d' });
-  assert.deepEqual(calls.at(-1), ['addons', 'enable', id, '--grant', 'telemetry.lifecycle', '--grant', 'ui.panel', '--all-boards', '--auto-start', '--keep', '30d']);
+  assert.deepEqual(calls.slice(-3, -1), [['addons', 'enable', id, '--grant', 'telemetry.lifecycle', '--grant', 'ui.panel', '--all-boards', '--auto-start', '--keep', '30d'], ['addons', 'start', id]]);
 
   // Start calls v2 CLI directly without spawning a foreground terminal.
   await send({ action: 'start', id });
-  assert.deepEqual(calls.at(-1), ['addons', 'start', id]);
+  assert.deepEqual(lastChange(), ['addons', 'start', id]);
   assert.equal(s.terminals.length, 0);
 
   // Stop, revoke, purge-data, uninstall require confirmation modals.
@@ -2173,7 +2175,7 @@ test('Add-ons v2 manage list, install, enable, start, stop, revoke, purge-data, 
     assert.equal(calls.length, n, `${action} cancelled`);
     s.answers.push(label);
     await send({ action, id, ...(action === 'uninstall' ? { deleteData: true } : {}) });
-    assert.deepEqual(calls.at(-1), ['addons', action, id, ...(action === 'uninstall' ? ['--delete-data'] : [])]);
+    assert.deepEqual(lastChange(), ['addons', action, id, ...(action === 'uninstall' ? ['--delete-data'] : [])]);
   }
 
   // validateSlotDescriptor: accepts valid pill & advisor, rejects HTML / javascript: / unknown kind / oversize.

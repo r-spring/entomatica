@@ -65,6 +65,22 @@ guardrails.
 
 ## Settings → Add-ons
 
-In VS Code, **Settings → Add-ons** provides the same controls for listing,
-installing, enabling by capability tier, starting, stopping, opening declared
-`ui.panel` views, revoking, deleting private data, and uninstalling.
+In VS Code, **Settings → Add-ons** lists Wyarden, Ento-zon and Battle Royale
+with an **Install** button, and the add-ons you have with a switch.
+
+- **Install** downloads the newest release from the add-on's own repository under
+  `github.com/r-spring`, checks it against the SHA-256 that GitHub lists, installs
+  it, and asks whether to turn it on. That question names everything the add-on
+  may do. If you say no, it stays installed and off. An add-on that cannot run on
+  this computer says so instead.
+- **The switch** turns an add-on on, after the same question, or off. Its files
+  and data stay.
+- **Check for updates** asks GitHub for newer versions. **Update** then installs
+  one, and asks again only if it wants other permissions than before.
+- **More** has the boards it may see, starting by itself, retention, optional
+  permissions, Stop, Revoke, Delete data and Uninstall.
+- **Install one of your own** takes a `.zip` or `.tar.gz` file or an unpacked
+  folder, or links a folder while you develop.
+
+Nothing uses the network until you press Install, Update or Check for updates.
+The list is in `clients/vscode/addon-store.js`.

@@ -117,7 +117,7 @@ No add-on is auto-discovered from a project repository, installed silently, or s
 - **Capability expansion or publisher key change:** Immediately invalidates prior approval, bumps `grant_epoch`, stops delivery if active, and requires fresh user confirmation before re-enabling.
 - **Patch/minor update with identical capabilities and same signer:** Preserves `enabled`, `auto_start`, and `board_scope` automatically when `requires_reapproval` is `false`.
 - **Default board scope on enable:** Passing `--board <id>` binds a single board; omitting `--board` defaults cleanly to all trusted boards (`--all-boards`) when permitted so newly enabled add-ons are immediately usable without silent empty-scope denials.
-- **Optional capabilities default OFF.** A user may enable a subset of optional capabilities without granting the rest. Denying a `requires` capability blocks enabling with a clear explanation.
+- **Optional capabilities default OFF.** For an add-on from the list in Settings, the ones it needs to show anything (`ui.panel`, `ui.slots`) are ticked at first, and the question before it is turned on names them. A user may enable a subset of optional capabilities without granting the rest. Denying a `requires` capability blocks enabling with a clear explanation.
 
 ### Separate user controls (CLI and Settings → Add-ons)
 

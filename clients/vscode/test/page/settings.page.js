@@ -90,3 +90,31 @@ pageTest('Settings → Add-ons opens, with and without an add-on', 'command=0.36
   await page.evaluate(() => window.postMessage({ type: 'addonStatus', list: [{ id: 'a.one', name: 'Alpha', version: '1.0.0', state: 'running', enabled: true }] }, '*'));
   await page.getByText('Alpha').waitFor();
 });
+
+pageTest('add-ons are offered, switched and updated in one list, and news of one leaves the others in it', 'command=0.36.0&settings=1', async (page, { sent }) => {
+  await page.evaluate(() => { state.trusted = true; goSettings('addons'); });
+  const box = page.locator('dialog.settings .set-body'), row = (name) => box.locator('.addon-row', { hasText: name });
+  const tell = (m) => page.evaluate((data) => window.postMessage(data, '*'), m);
+  const offer = (id, name, more) => ({ id, name, about: 'About it.', needs: 'Needs nothing.', from: 'github.com/r-spring/x', extras: ['ui.panel'], ...more });
+  const offers = [offer('a.one', 'Alpha'), offer('a.two', 'Beta'), offer('a.three', 'Gamma', { cannot: 'Runs only on Linux x64.' })];
+  const one = { id: 'a.one', name: 'Alpha', version: '1.0.0', state: 'running', running: true, enabled: true, requires: ['ui.panel'], optional: [], granted: ['ui.panel'], board_scope: 'all' };
+  const own = { id: 'my.own', name: 'Mine', version: '0.1.0', state: 'installed', enabled: false, requires: ['board.tasks'], optional: [], granted: [], board_scope: [] };
+  await tell({ type: 'addonStore', offers, busy: {}, updates: { 'a.one': '1.1.0' }, note: '1 update found.' });
+  await tell({ type: 'addonStatus', list: [one, own], status: one });
+  await row('Beta').getByRole('button', { name: 'Install Beta' }).click();
+  assert.equal(await row('Gamma').getByRole('button').isDisabled(), true);
+  await row('Alpha').getByRole('button', { name: 'Update to 1.1.0' }).click();
+  await row('Mine').getByRole('checkbox').first().click();
+  await row('Alpha').getByRole('checkbox').first().click();
+  assert.deepEqual((await sent('addon')).filter((m) => m.action !== 'list').map(({ action, id, caps }) => [action, id, caps]), [['get', 'a.two', undefined], ['get', 'a.one', undefined], ['enable', 'my.own', ['board.tasks']], ['disable', 'a.one', undefined]]);
+  await row('Alpha').locator('summary').click();
+  await tell({ type: 'addonStatus', status: { id: 'a.one', state: 'stopped', running: false, requires: [], granted: [] } });
+  await row('Alpha').getByRole('button', { name: 'Start' }).waitFor();
+  assert.equal(await row('Alpha').locator('details').evaluate((d) => d.open), true, 'More stays open');
+  assert.match(await row('Alpha').innerText(), /May use · ui\.panel/);
+  await tell({ type: 'addonStatus', error: 'It broke.' });
+  await box.getByText('It broke.').waitFor();
+  assert.equal(await row('Mine').count(), 1, 'an error keeps the list');
+  await page.setViewportSize({ width: 380, height: 700 });
+  assert.ok(await page.evaluate(() => { const d = document.querySelector('dialog.settings'); return d.scrollWidth <= d.clientWidth; }), 'nothing is cut off at the side');
+});

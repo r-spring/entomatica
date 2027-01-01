@@ -114,6 +114,7 @@ test('VSC-3: open-panel reads panels and install_dir from addons status, enable 
     if (sub === 'status') return statusPayload;
     if (sub === 'list') return { v: 2, addons: [statusPayload] };
     if (sub === 'enable') return { id, enabled: true, state: 'enabled', grant_epoch: 1, granted: ['telemetry.lifecycle', 'ui.panel'], board_scope: { kind: 'specific', boards: [boardId] } };
+    if (sub === 'start') return statusPayload;
     if (sub === 'stop') return { id, stopped: true, was_running: true, forced: false };
     if (sub === 'purge-data') return { id, purged: true };
     if (sub === 'uninstall') return { id, uninstalled: true, data_purged: true };
@@ -122,7 +123,7 @@ test('VSC-3: open-panel reads panels and install_dir from addons status, enable 
 
   // 1. enable without explicit caps fetches requires from status and passes --board <boardId> for "This board only".
   await addons.manage(h.client, h.vscode, () => '/usr/bin/entomatica', { action: 'enable', id }, h.webview);
-  assert.deepEqual(h.calls.at(-1), ['addons', 'enable', id, '--grant', 'telemetry.lifecycle', '--grant', 'ui.panel', '--board', boardId]);
+  assert.deepEqual(h.calls.slice(-3), [['addons', 'enable', id, '--grant', 'telemetry.lifecycle', '--grant', 'ui.panel', '--board', boardId], ['addons', 'start', id], ['addons', 'list']]);
   assert.equal(h.errors.length, 0);
   const enabledStatus = h.posted.findLast((m) => m.type === 'addonStatus');
   assert.deepEqual(enabledStatus.status.board_scope, [boardId]);
@@ -235,7 +236,7 @@ test('Settings Add-ons controls treat supervisor state="running" as running (Sto
   };
   vm.runInNewContext(settingsSrc, ctx);
   const blocks = ctx.addonControls();
-  const listEl = blocks.at(-1);
+  const listEl = blocks.at(-2);
   assert.equal(listEl.children.length, 2);
 
   const buttonsOf = (node) => {
@@ -485,8 +486,7 @@ test('Settings Add-ons UI renders web_url, Open panel, Link folder, Enable optio
   };
   vm.runInNewContext(settingsSrc, ctx);
   const blocks = ctx.addonControls();
-  const topRow = blocks[1];
-  const listEl = blocks.at(-1);
+  const listEl = blocks.at(-2);
 
   const buttonsOf = (node) => {
     const out = [];
@@ -500,7 +500,7 @@ test('Settings Add-ons UI renders web_url, Open panel, Link folder, Enable optio
   };
 
   // Top bar has Link folder… button.
-  const linkBtn = buttonsOf(topRow).find((b) => b.text === 'Link folder…');
+  const linkBtn = buttonsOf(blocks.at(-1)).find((b) => b.text === 'Link folder…');
   assert.ok(linkBtn);
   linkBtn.onClick();
   assert.deepEqual(JSON.parse(JSON.stringify(sent.at(-1))), ['addon', { action: 'link' }]);
@@ -520,11 +520,11 @@ test('Settings Add-ons UI renders web_url, Open panel, Link folder, Enable optio
   resetCamBtn.onClick();
   assert.deepEqual(JSON.parse(JSON.stringify(sent.at(-1))), ['addon', { action: 'slot-event', id: 'example.spatial-monitor', slotId: 'prefs', event: 'reset_view', payload: {} }]);
 
-  // Disabled Ento-zon card enables with default allBoards=true, autoStart=true, and required caps.
-  const zonBtns = buttonsOf(listEl.children[1]);
-  const enableBtn = zonBtns.find((b) => b.text === 'Enable');
-  assert.ok(enableBtn);
-  enableBtn.onClick();
+  // The switch of Ento-zon, which is off, enables with default allBoards=true, autoStart=true, and required caps.
+  const box = listEl.children[1].children[0].children[0].children[0];
+  assert.equal(box.checked, false);
+  box.checked = true; box.onchange();
+  assert.equal(box.checked, false, 'it stays off until the add-on is on');
   assert.deepEqual(JSON.parse(JSON.stringify(sent.at(-1))), ['addon', {
     action: 'enable',
     id: 'ento.zon',
@@ -587,7 +587,7 @@ test('openAddonPanel command, open-web confirmation, verdict mapping, and host->
     picked: { scheme: 'file', fsPath: bundle },
   });
   await addons.manage(hLink.client, hLink.vscode, () => '/usr/bin/entomatica', { action: 'link' }, hLink.webview);
-  assert.deepEqual(hLink.calls.at(-1), ['addons', 'link', fs.realpathSync(bundle)]);
+  assert.deepEqual(hLink.calls, [['addons', 'link', fs.realpathSync(bundle)], ['addons', 'list']]);
 });
 
 test('extension.js wires entomatica.openAddonPanel, theme-change push, verdict alignment, and bus ui.host_event forwarding', async (t) => {

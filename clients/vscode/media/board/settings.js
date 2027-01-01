@@ -110,7 +110,7 @@ const SETTINGS_OWN_TEXT = {
   start: "default agent provider model effort permission place opens in worktree account ultracode goal swarm new task",
   finish: "finish sync merge push pull delivery branch rebase conflict check review clean",
   panels: "claude codex grok panel extension relay restart connect disconnect",
-  addons: "addons add-ons packages publisher install enable disable start stop panel access grants revoke delete data purge-data uninstall lifecycle status",
+  addons: "addons add-ons wyarden ento-zon battle royale update packages publisher install enable disable start stop panel access grants revoke delete data purge-data uninstall lifecycle status",
   measure: "measurement measure usage tokens calls readings gaps coverage providers transcripts start pause resume stop inspect fields export summary delete kept measurements retention private status",
   folder: "this folder slots limit capability profiles import entomatical turn off board command",
 };
@@ -180,130 +180,154 @@ function addonSectionRows(addonId) {
   }
   return out;
 }
+const addonPrefs = new Map(), addonMoreOpen = new Set();
 function addonControls() {
-  const listEl = el("div", { cls: "col" }), note = el("p", { cls: "muted" }), errEl = el("p", { role: "status", cls: "muted" });
-  const install = button("Install…", () => addonRequest("install"), "Choose a local add-on folder outside your projects. Installs disabled by default.", "b-sec");
-  const link = button("Link folder…", () => addonRequest("link"), "Link a local development add-on folder without copying. Installs disabled by default.", "b-sec");
+  const listEl = el("div", {}), note = el("p", { cls: "muted" }), errEl = el("p", { role: "status", cls: "muted" }), checked = el("span", { role: "status", cls: "muted" });
+  const file = button("Install from a file…", () => addonRequest("install", { file: true }), "Choose an add-on’s .zip or .tar.gz file on this computer. It stays off until you turn it on.", "b-sec");
+  const install = button("Install from a folder…", () => addonRequest("install"), "Choose an unpacked add-on folder outside your projects. It stays off until you turn it on.", "b-sec");
+  const link = button("Link folder…", () => addonRequest("link"), "For people who make add-ons: use a folder where it is, without copying it. It stays off until you turn it on.", "b-sec");
   const refresh = button("Refresh", () => addonRequest("list"), "Read installed add-ons and their status.", "b-sec");
-  const enablePrefs = new Map();
-  const prefsFor = (a) => {
-    let p = enablePrefs.get(a.id);
+  const check = button("Check for updates", () => addonRequest("check-updates"), "Ask GitHub for newer versions of the add-ons below that you installed.", "b-sec");
+  const prefsFor = (a, extras) => {
+    let p = addonPrefs.get(a.id);
     if (!p) {
-      const grantedSet = new Set(Array.isArray(a.granted) ? a.granted : []);
-      const optChecked = new Set((Array.isArray(a.optional) ? a.optional : []).filter((c) => grantedSet.has(c)));
+      const granted = Array.isArray(a.granted) ? a.granted : [], first = granted.length ? granted : extras;
       p = {
-        allBoards: a.board_scope ? a.board_scope === "all" : true,
+        allBoards: a.board_scope ? a.board_scope === "all" || !a.board_scope.length : true,
         autoStart: a.enabled ? a.auto_start === true : true,
         retention: a.retention || "",
-        optional: optChecked,
+        optional: new Set((Array.isArray(a.optional) ? a.optional : []).filter((c) => first.includes(c))),
       };
-      enablePrefs.set(a.id, p);
+      addonPrefs.set(a.id, p);
     }
     return p;
   };
   const sync = () => {
     const items = Array.isArray(state.addon?.list) ? state.addon.list
       : (state.addon?.status?.id ? [state.addon.status] : []);
-    install.disabled = !state.trusted;
-    link.disabled = !state.trusted;
+    const shop = state.addonStore || {}, offers = Array.isArray(shop.offers) ? shop.offers : [], busy = shop.busy || {}, updates = shop.updates || {};
+    file.disabled = install.disabled = link.disabled = !state.trusted;
+    check.hidden = !items.some((a) => offers.some((o) => o.id === a.id));
+    setText(checked, shop.note || "");
     setText(errEl, state.addon?.error || "");
     setText(note, !state.trusted
-      ? "Trust this board before installing or enabling add-ons."
-      : "Add-ons stay disabled until you review and grant their capabilities.");
-    if (!items.length) {
-      replaceKids(listEl, [el("p", { cls: "muted", text: "No add-ons installed yet. Choose Install… or Link folder… to add a local package." })]);
-      return;
-    }
+      ? "Trust this board before installing or turning on add-ons."
+      : "An add-on stays off until you have seen what it may do and turned it on.");
+    const working = (id) => el("span", { role: "status", cls: "muted", text: busy[id] });
+
+    const offered = offers.filter((o) => !items.some((a) => a.id === o.id)).map((o) => {
+      const get = button("Install", () => addonRequest("get", { id: o.id }), `Download ${o.name} from ${o.from}, check it, and ask you what it may do.`, "b-pri");
+      get.disabled = !state.trusted || !!o.cannot || !!busy[o.id];
+      get.ariaLabel = `Install ${o.name}`;
+      return el("div", { cls: "addon-row" },
+        el("div", { cls: "row" }, el("strong", { text: o.name }), el("span", { cls: "sp" }), busy[o.id] ? working(o.id) : null, get),
+        el("p", { cls: "muted", text: `${o.about} ${o.cannot || o.needs}` }));
+    });
+
     const cards = items.map((a) => {
+      const offer = offers.find((o) => o.id === a.id);
       const running = a.running === true || ["running", "connecting", "active", "paused", "stale", "starting", "stopping"].includes(a.state);
-      const stateLabel = a.state || (running ? "running" : "stopped");
+      const stateLabel = !a.enabled && !running && a.state !== "faulted" ? "off" : a.state || (running ? "running" : "stopped");
       const stateCls = stateLabel === "faulted" ? "chip err" : running ? "chip ok" : "chip";
-      const heading = [a.name || a.id, a.version, a.mode].filter(Boolean).join(" · ");
-      const tiers = Array.isArray(a.tiers) && a.tiers.length ? `Tiers ${a.tiers.join(",")}` : "No grants";
+      const name = a.name || a.id;
       const topics = Array.isArray(a.granted) ? (a.granted.join(", ") || "None") : (a.topics || "None");
       const scopeText = a.board_scope === "all" ? "all boards" : (Array.isArray(a.board_scope) && a.board_scope.length ? `${a.board_scope.length} board${a.board_scope.length === 1 ? "" : "s"}` : "this board");
       const meta = [
-        `${tiers} · ${topics}`,
-        `Scope · ${scopeText} · Auto-start · ${a.auto_start ? "yes" : "no"}${a.retention ? ` · Keep · ${a.retention}` : ""}`,
+        `${a.id}${a.mode ? ` · ${a.mode}` : ""}`,
+        `May use · ${topics}`,
+        `Scope · ${scopeText} · Starts by itself · ${a.auto_start ? "yes" : "no"}${a.retention ? ` · Keep · ${a.retention}` : ""}`,
         `Lag · ${a.lag ?? "unknown"} · Gaps · ${a.gaps ?? "unknown"}`,
-        a.last_error ? `Last error · ${a.last_error}` : (a.last_stop ? `Last stop · ${a.last_stop}` : ""),
+        a.last_stop ? `Last stop · ${a.last_stop}` : "",
       ].filter(Boolean).join("\n");
-      const headRow = el("div", { cls: "row" },
-        el("strong", { text: heading }),
-        el("span", { cls: stateCls, text: stateLabel }),
-        a.linked && el("span", { cls: "chip", text: "linked" }),
-        a.unsigned && el("span", { cls: "chip warn", text: "unsigned" }));
-      const detail = el("p", { cls: "muted", text: meta });
-      detail.style.whiteSpace = "pre-line";
 
-      const p = prefsFor(a);
-      let optsBlock = null;
+      const p = prefsFor(a, offer?.extras || []);
+      const onBox = el("input", {
+        type: "checkbox", checked: a.enabled === true, disabled: !!busy[a.id] || (!a.enabled && !state.trusted), data: { focusKey: `addon:${a.id}` },
+        onchange: () => {
+          const on = onBox.checked; onBox.checked = !on;
+          if (!on) return addonRequest("disable", { id: a.id });
+          const caps = [...new Set([...(Array.isArray(a.requires) ? a.requires : []), ...p.optional])];
+          addonRequest("enable", {
+            id: a.id,
+            ...(caps.length ? { caps } : {}),
+            allBoards: p.allBoards,
+            autoStart: p.autoStart,
+            ...(p.retention ? { retention: p.retention } : {}),
+          });
+        },
+      });
+      const headRow = el("div", { cls: "row" },
+        el("label", { cls: "row", title: a.enabled ? "Turn this add-on off. Its files and data stay." : "See what this add-on may do, and turn it on." }, onBox, el("strong", { text: name })),
+        a.version && el("span", { cls: "muted", text: a.version }),
+        el("span", { cls: stateCls, text: stateLabel }),
+        a.linked && el("span", { cls: "chip", text: "linked", title: "It runs from a folder on this computer." }),
+        a.unsigned && el("span", { cls: "chip warn", text: "unsigned", title: "No publisher’s signature vouches for its files." }));
+
+      const panelBtns = a.enabled && Array.isArray(a.panels)
+        ? a.panels.map((panel) => {
+            const label = a.panels.length === 1 ? "Open panel" : `Open ${panel.title || panel.id}`;
+            const b = button(label, () => addonRequest("open-panel", { id: a.id, panelId: panel.id }), "Open this add-on’s view inside Entomatica.", "b-sec");
+            b.disabled = !state.trusted;
+            return b;
+          })
+        : [];
+      let start = null, update = null;
+      if (a.enabled && !running && a.mode !== "companion") {
+        start = button("Start", () => addonRequest("start", { id: a.id }), "It is on, but it is not running. Start it.", "b-sec");
+        start.disabled = !state.trusted || !!busy[a.id];
+      }
+      if (updates[a.id] && !a.linked) {
+        update = button(`Update to ${updates[a.id]}`, () => addonRequest("get", { id: a.id }), "Download and install the newer version. It asks again only if the new version wants other permissions.", "b-pri");
+        update.disabled = !state.trusted || !!busy[a.id];
+      }
+
+      const options = [];
       if (!a.enabled) {
         const allBox = el("input", { type: "checkbox", checked: p.allBoards, onchange: () => { p.allBoards = allBox.checked; } });
         const autoBox = el("input", { type: "checkbox", checked: p.autoStart, onchange: () => { p.autoStart = autoBox.checked; } });
         const retSel = choose("Retention", ADDON_RETENTIONS, "How long this add-on may retain local data.");
         retSel.value = p.retention;
         retSel.onchange = () => { p.retention = retSel.value; };
-        const optList = Array.isArray(a.optional) ? a.optional : [];
-        const optChecks = optList.map((cap) => {
-          const box = el("input", {
-            type: "checkbox",
-            checked: p.optional.has(cap),
-            onchange: () => { if (box.checked) p.optional.add(cap); else p.optional.delete(cap); },
-          });
+        const optChecks = (Array.isArray(a.optional) ? a.optional : []).map((cap) => {
+          const box = el("input", { type: "checkbox", checked: p.optional.has(cap), onchange: () => { if (box.checked) p.optional.add(cap); else p.optional.delete(cap); } });
           return el("label", { cls: "row" }, box, ` ${cap}`);
         });
-        optsBlock = el("details", { cls: "col" },
-          el("summary", { text: "Enable options (scope, auto-start, optional capabilities)" }),
-          el("label", { cls: "row" }, allBox, " All trusted boards"),
-          el("label", { cls: "row" }, autoBox, " Auto-start with Entomatica"),
+        options.push(
+          el("label", { cls: "row" }, allBox, " Use on all trusted boards"),
+          el("label", { cls: "row" }, autoBox, " Start by itself with Entomatica"),
           el("label", { cls: "row" }, el("span", { text: "Retention" }), retSel),
-          ...(optChecks.length ? [el("p", { cls: "muted", text: "Optional capabilities:" }), ...optChecks] : []));
+          ...(optChecks.length ? [el("p", { cls: "muted", text: "Optional permissions:" }), ...optChecks] : []));
       }
-
-      const panelBtns = Array.isArray(a.panels) && a.panels.length > 0
-        ? a.panels.map((panel) => {
-            const label = a.panels.length === 1 ? "Open panel" : `Open ${panel.title || panel.id}`;
-            const b = button(label, () => addonRequest("open-panel", { id: a.id, panelId: panel.id }), "Open this add-on’s view inside Entomatica.", "b-sec");
-            b.disabled = !state.trusted || !a.enabled;
-            return b;
-          })
-        : [];
-      const webBtn = a.web_url
-        ? button("Open in browser", () => addonRequest("open-web", { id: a.id, url: a.web_url }), `Open ${a.web_url} in your browser (asks first).`, "b-sec")
-        : null;
-      const enableBtn = a.enabled
-        ? button("Disable", () => addonRequest("disable", { id: a.id }), "Temporarily suspend this add-on without deleting data.", "b-sec")
-        : button("Enable", () => {
-            const req = Array.isArray(a.requires) ? a.requires : [];
-            const caps = [...new Set([...req, ...p.optional])];
-            addonRequest("enable", {
-              id: a.id,
-              ...(caps.length ? { caps } : {}),
-              allBoards: p.allBoards,
-              autoStart: p.autoStart,
-              ...(p.retention ? { retention: p.retention } : {}),
-            });
-          }, "Review and grant capabilities for this add-on.", "b-sec");
-      enableBtn.disabled = !a.enabled && !state.trusted;
-      const runBtn = running
-        ? button("Stop", () => addonRequest("stop", { id: a.id }), "Stop this running add-on.", "b-sec")
-        : button("Start", () => addonRequest("start", { id: a.id }), "Start this enabled add-on.", "b-sec");
-      runBtn.disabled = !running && (!state.trusted || !a.enabled);
-      const sectionRows = addonSectionRows(a.id);
-      return el("div", { cls: "col" }, headRow, detail, optsBlock,
-        ...(sectionRows.length ? [el("div", { cls: "col" }, ...sectionRows)] : []),
-        el("div", { cls: "row" }, enableBtn, runBtn, ...panelBtns, webBtn,
-          button("Revoke…", () => addonRequest("revoke", { id: a.id }), "Withdraw access, bump grant epoch, and stop delivery.", "b-sec"),
+      const detail = el("p", { cls: "muted", text: meta });
+      detail.style.whiteSpace = "pre-line";
+      const more = el("details", { open: addonMoreOpen.has(a.id), ontoggle: () => { if (more.open) addonMoreOpen.add(a.id); else addonMoreOpen.delete(a.id); } },
+        el("summary", { text: a.enabled ? "More" : "More and options" }), ...options, detail,
+        el("div", { cls: "row" },
+          a.web_url ? button("Open in browser", () => addonRequest("open-web", { id: a.id, url: a.web_url }), `Open ${a.web_url} in your browser (asks first).`, "b-sec") : null,
+          running ? button("Stop", () => addonRequest("stop", { id: a.id }), "Stop it for now. It stays on, and may start again by itself.", "b-sec") : null,
+          button("Revoke…", () => addonRequest("revoke", { id: a.id }), "Take back everything you allowed it, and stop it.", "b-sec"),
           button("Delete data…", () => addonRequest("purge-data", { id: a.id }), "Remove this add-on’s private data folder.", "b-sec"),
-          button("Uninstall…", () => addonRequest("uninstall", { id: a.id }), "Remove the installed bundle and registry entry.", "b-sec")));
+          button("Uninstall…", () => addonRequest("uninstall", { id: a.id }), "Remove this add-on. Its data stays unless you delete that first.", "b-sec")));
+      const sectionRows = addonSectionRows(a.id);
+      return el("div", { cls: "addon-row" }, headRow,
+        a.description ? el("p", { cls: "muted", text: a.description }) : null,
+        a.last_error ? el("p", { cls: "err", text: `Last error: ${a.last_error}` }) : null,
+        ...(sectionRows.length ? [el("div", {}, ...sectionRows)] : []),
+        el("div", { cls: "row" }, ...panelBtns, start, update, busy[a.id] ? working(a.id) : null),
+        more);
     });
-    replaceKids(listEl, cards);
+    replaceKids(listEl, [
+      ...cards,
+      offered.length ? el("h4", { text: "Get more" }) : null,
+      ...offered,
+      !cards.length && !offered.length ? el("p", { cls: "muted", text: "No add-ons installed yet." }) : null,
+    ]);
   };
   sync(); settingsLive.push(sync);
   return [el("h3", { text: "Add-ons" }),
-    el("div", { cls: "row" }, refresh, install, link),
-    errEl, note, listEl];
+    el("div", { cls: "row" }, refresh, check, checked),
+    errEl, note, listEl,
+    el("details", { cls: "addon-row" }, el("summary", { text: "Install one of your own" }), el("div", { cls: "row" }, file, install, link))];
 }
 
 // ---- Measurement --------------------------------------------------------------------------------
@@ -331,7 +355,7 @@ function measureControls() {
       s.stored.days === 0 ? "Kept · none" : `Kept · days ${known(s.stored.days)} · ${measureSize(s.stored.bytes)} · Oldest · ${s.stored.oldest || "unknown"}`,
       `Last stop · ${s.last_stop || "none"}`,
     ].filter(Boolean).join("\n") : "");
-    setText(note, `${state.trusted ? "" : "Trust this board before starting measurement. "}Measurement is off by default and private to this computer. It calls no model, and no add-on receives it yet.`);
+    setText(note, `${state.trusted ? "" : "Trust this board before starting measurement. "}Measurement is off by default and private to this computer. It calls no model. An add-on receives it only if you allowed that.`);
   };
   detail.style.whiteSpace = "pre-line";
   sync(); settingsLive.push(sync);

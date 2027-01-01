@@ -147,7 +147,7 @@ function pruneDeletedTasks(ids) {
   if (typeof BoardTime === "object") BoardTime.prune(ids);
 }
 function clearBoardRuntime() {
-  state.addon = null; state.addonSlots = []; state.addonSlotsSig = ""; state.addonSlotsRev = (state.addonSlotsRev || 0) + 1; state.measure = null;
+  state.addon = null; state.addonStore = null; state.addonSlots = []; state.addonSlotsSig = ""; state.addonSlotsRev = (state.addonSlotsRev || 0) + 1; state.measure = null;
   snapshotReady = false; bumpBoardTasksRev(); indexedBoardRev = -1; indexedAgentsRunRev = -1; renderRunningWhy = new Map();
   for (const c of [timelines, adapted, changesAsked, delegationSeen, delegationAsked, detailRevs, changesRevs, openPrompts, showAll, detailOpen, briefOpen, turnsAll, openTimelines, openDelegationLogs, typeof openLoose !== "undefined" ? openLoose : null, partsOpen, cardTermFellBack, typeDrafts, typeSent, signInOpen, dailySignIns]) c?.clear?.();
   if (typeof delegationRevs !== "undefined") delegationRevs.clear();
@@ -208,8 +208,17 @@ const RENDER_MSG = {
     state = { ...state, goals: next };
   }),
 };
+const ADDON_LIVE = ["state", "running", "connected", "lag", "gaps", "last_stop", "last_error", "web_url"];
 const DIRECT_MSG = {
-  addonStatus: ifBoard((m) => { state = { ...state, addon: m }; if (typeof syncSettings === "function") syncSettings(); }),
+  addonStatus: ifBoard((m) => {
+    // Without a list this is news of one add-on, or an error. The others stay in the list.
+    const was = state.addon || {}, news = m.list ? null : m.status;
+    const live = news ? Object.fromEntries(ADDON_LIVE.filter((k) => Object.hasOwn(news, k)).map((k) => [k, news[k]])) : {};
+    const list = m.list || was.list?.map((a) => (news && a.id === news.id ? { ...a, ...live } : a));
+    state = { ...state, addon: { ...m, ...(list ? { list } : {}), error: m.error || (news ? was.error : "") } };
+    if (typeof syncSettings === "function") syncSettings();
+  }),
+  addonStore: ifBoard((m) => { state = { ...state, addonStore: m }; if (typeof syncSettings === "function") syncSettings(); }),
   addonList: ifBoard((m) => { state = { ...state, addon: { ...(state.addon || {}), list: Array.isArray(m.addons) ? m.addons : [] } }; if (typeof syncSettings === "function") syncSettings(); }),
   measureStatus: ifBoard((m) => { state = { ...state, measure: m }; if (typeof syncSettings === "function") syncSettings(); }),
   vscodeSettings: (m) => { if (typeof takeEditorSettings === "function") takeEditorSettings(m.settings); else pendingEditorSettings = m.settings; }, promptBuilt: ifBoard((m) => promptBuilt(m)),

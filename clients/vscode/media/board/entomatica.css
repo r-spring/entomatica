@@ -112,3 +112,5 @@ dialog.vs.theme-menu {
 .addon-advisor-rows { display: flex; flex-direction: column; gap: 2px; }
 .addon-advisor-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .addon-advisor-acts { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
+/* ---- Settings: add-ons ---- */
+.addon-row { padding: 6px 0; border-top: 1px solid var(--line); .row { margin: 4px 0; } p { margin: 2px 0; } p.err { color: var(--err); } summary { cursor: pointer; } }

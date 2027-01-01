@@ -292,4 +292,4 @@ function settingsFor(setup, folder, { ownModel, system } = {}) {
   return { provider, parakeetPath: program, parakeetModelPath: model, parakeetUseGpu: gpu, parakeetThreads: gpu ? 4 : Math.max(1, Math.min(8, Math.floor(threads / 2))) };
 }
 
-module.exports = { TAG, PROGRAMS, MODELS, readSystem, describeSystem, freeSpace, setupsFor, defaultFolder, knownFolder, folderIn, installedIn, needs, download, install, settingsFor, resolveTar };
+module.exports = { TAG, PROGRAMS, MODELS, readSystem, describeSystem, freeSpace, setupsFor, defaultFolder, knownFolder, folderIn, installedIn, needs, openUrl, download, install, settingsFor, resolveTar };
