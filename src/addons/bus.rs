@@ -1637,6 +1637,13 @@ fn dispatch_control_method(state: &Arc<BusState>, id: &Value, method: &str, para
             state.notify_grants_changed(addon_id, 0, "stop");
             match state.supervisor.stop_addon(addon_id) {
                 Ok(val) => {
+                    // Its process is gone, but each connection's thread notices that a little later, and
+                    // status counts an open connection as running.
+                    if val["was_running"] == true {
+                        if let Ok(list) = state.clients.lock() {
+                            list.iter().filter(|c| c.addon_id == addon_id).for_each(|c| c.close());
+                        }
+                    }
                     state.clear_addon_slots(addon_id);
                     state.broadcast_addon_status(addon_id);
                     (reply_ok(id, val), false)
@@ -3896,6 +3903,66 @@ mod tests {
         assert!(t1.elapsed() < Duration::from_secs(2), "revoke/shutdown deadlocked on stalled client");
         drop(stalled);
         drop(healthy);
+        Ok(())
+    }
+
+    #[test]
+    fn a_stopped_addon_is_not_running_while_its_connection_lingers() -> Result<()> {
+        if crate::program::find(std::ffi::OsStr::new("node")).is_err() {
+            return Ok(());
+        }
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = RestoreHome(std::env::var_os("ENTOMATICA_HOME"));
+        let _restore_task = RestoreTask(std::env::var_os("ENTOMATICA_TASK"));
+        let tmp = tempfile::tempdir()?;
+        let root = crate::util::path::plain_path(&tmp.path().canonicalize()?);
+        let home = root.join("home");
+        std::fs::create_dir_all(&home)?;
+        std::env::set_var("ENTOMATICA_HOME", &home);
+        std::env::remove_var("ENTOMATICA_TASK");
+
+        let id = "example.stop-probe";
+        let addon_dir = root.join("addon");
+        std::fs::create_dir_all(&addon_dir)?;
+        std::fs::write(addon_dir.join("addon.js"), "setInterval(() => {}, 1000);\n")?;
+        std::fs::write(
+            addon_dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&json!({
+                "schema": 2,
+                "id": id,
+                "name": "Stop Probe",
+                "version": "0.1.0",
+                "description": "Stop test",
+                "publisher": { "name": "Test", "ed25519": null },
+                "mode": "hybrid",
+                "entry": { "node": "addon.js" },
+                "requires": ["board.tasks"],
+                "optional": [],
+                "storage": { "requested": false, "retention_options": ["volatile"], "default_retention": "volatile" }
+            }))?,
+        )?;
+        registry::link(&addon_dir)?;
+        registry::enable(id, &["board.tasks".into()], false, None, false, Some("volatile"))?;
+
+        let ep = make_endpoint()?;
+        let mut server = BusServer::start(Endpoint { name: ep.name.clone(), token: ep.token.clone() })?;
+        let call = |method: &str| dispatch_control_method(&server.state, &json!("c"), method, &json!({ "addon_id": id })).0;
+        assert_eq!(call("control.start_addon")["result"]["state"], "running");
+        // The test holds the add-on's connection, so it outlives the process that the stop ends.
+        let stream = wire::connect(&ep)?;
+        let _ = stream.set_recv_timeout(Some(Duration::from_secs(5)));
+        let mut held = Link::new(stream);
+        send_rpc(&mut held, &json!({
+            "id": "h1", "method": "hello",
+            "params": { "protocol": 2, "token": ep.token, "addon_id": id, "version": "0.1.0", "mode": "hybrid", "nonce": "n1" }
+        }))?;
+        assert_eq!(call("control.status")["result"]["connected"], true);
+
+        assert_eq!(call("control.stop_addon")["result"]["was_running"], true);
+        let after = call("control.status");
+        assert_eq!(after["result"]["running"], false);
+        assert_eq!(after["result"]["state"], "stopped");
+        server.shutdown();
         Ok(())
     }
 
