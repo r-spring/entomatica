@@ -190,8 +190,9 @@ mod tests {
     #[test]
     fn board_records_and_clears_exit_signal() {
         let dir = tempfile::tempdir().unwrap();
-        Board::init(dir.path(), 4).unwrap();
-        let mut db = Board::open(dir.path()).unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        Board::init(&root, 4).unwrap();
+        let mut db = Board::open(&root).unwrap();
         let id = db.add(Some("Killed task"), true, false, &Fields::default()).unwrap();
         let claim = db.claim(Some(id)).unwrap();
         db.ended_with_signal(&claim, None, Some("SIGKILL (9)"), None).unwrap();
