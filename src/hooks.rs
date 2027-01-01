@@ -488,12 +488,12 @@ pub(crate) fn delegation_brief(db: &Board, task: u32) -> Option<String> {
          queued and has never run with  delete ID. Limits: {} open at once, \
          {} in all ({} opened so far), {} level{} deep, {} running at once. When a task you opened ends \
          its turn, asks a question or ends, you are left a message (receive). Everything you do to \
-         another task is recorded on both tasks, where the user reads it. Do not act on tasks you did \
-         not open. To ask a model of any provider, when the user wants one consulted, run  consult \
-         --provider {} --prompt-file FILE  (and --model, --effort): it opens a subtask that the user \
+         another task is recorded on both tasks, where the user reads it.{} To ask a model \
+         of any provider, when the user wants one consulted, run  consult --provider {} --prompt-file FILE  (and --model, --effort): it opens a subtask that the user \
          can watch, waits and prints the answer, or says how to go on waiting. Prefer it to running \
          another provider's program yourself.",
         n("open"), n("total"), grant["used"]["total"].as_u64().unwrap_or(0), n("depth"), if n("depth") == 1 { "" } else { "s" }, n("running"),
+        if auto_delegate_enabled(db) { "" } else { " Do not act on tasks you did not open." },
         provider::PROVIDERS.join("|"),
     ))
 }
@@ -506,6 +506,17 @@ pub(crate) fn brief(db: &Board, task: u32, isolated: Option<&str>) -> String {
          only by a fast-forward: commit here, then run  git merge --ff-only  there. Other \
          git commands that change that folder are refused."
     ));
+    let others = if crate::board::delegation::auto_delegate_enabled(db) {
+        "When the user asks for it, act on any other task yourself, on this board or another, whoever \
+         opened it: type ID --text T --enter, stop ID, start ID, edit ID, requeue ID, continue ID, done ID, \
+         close ID, check ID, finish ID, merge ID, discard ID, delete ID. Put the task's number right after \
+         the command. boards lists every board on this computer with its open tasks, and --project DIR \
+         before a command names the board it works on. Each act is recorded on both tasks. Trusting a \
+         board is the user's alone."
+    } else {
+        "Typing into, stopping and trusting are the user's alone, and starting and deleting tasks are the \
+         user's decisions unless they tell you otherwise."
+    };
     let base = format!(
         "This session is task #{task} on an Entomatica board. The board's command is {command}{ps_hint} \
          (run it with no arguments for help). From this session you may: list the board (list), \
@@ -513,9 +524,7 @@ pub(crate) fn brief(db: &Board, task: u32, isolated: Option<&str>) -> String {
          this one (add --parent self --prompt-file FILE \"Title\"), leave a message for another \
          task (send ID --text ...), read messages left for you (receive), wait for tasks \
          (wait --ids A,B), list the project's handoff docs (handoffs), and read the board's \
-         record of a finished task (reference ID). Typing into, stopping and trusting are the \
-         user's alone, and starting and deleting tasks are the user's decisions unless they tell \
-         you otherwise.{fenced}"
+         record of a finished task (reference ID). {others}{fenced}"
     );
     match delegation_brief(db, task) { Some(more) => format!("{base} {more}"), None => base }
 }

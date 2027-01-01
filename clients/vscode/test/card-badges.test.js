@@ -305,7 +305,10 @@ test('Activity says how a session ended in words, and tells one step once', () =
   const exit = (data) => eventWord({ kind: 'exit', data });
   assert.equal(exit('exit 1'), 'Ended with exit code 1');
   assert.equal(exit('no exit code'), 'Ended without an exit code');
+  assert.equal(exit('killed by SIGKILL (9)'), 'Killed by SIGKILL (9)');
   assert.equal(exit('the editor closed the conversation'), 'Ended: the editor closed the conversation');
+  const { noticeOf } = require('../host/helpers');
+  assert.deepEqual(noticeOf({ kind: 'exit', data: 'killed by SIGKILL (9)' }, { before: 'idle' }), { text: 'failed.', warn: true, kind: 'error' });
   // The board and the session's hook both tell of the end of one turn.
   const stop = JSON.stringify({ event: 'Stop' });
   takeEvents([{ id: 1, task: 7, at: 100, kind: 'attention', data: 'idle' }, { id: 2, task: 7, at: 100, kind: 'hook', data: stop }]);

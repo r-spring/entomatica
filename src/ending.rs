@@ -1,7 +1,7 @@
 //! Waits on a session child in a foreground terminal (`session::run`) or Claude panel (`wrap`),
 //! polling the board for `stop ID` requests and watching for terminal close.
 use crate::{board::{Board, Claim}, program};
-use std::{io, process::Child, thread, time::{Duration, Instant}};
+use std::{io, process::{Child, ExitStatus}, thread, time::{Duration, Instant}};
 
 const LOOK: Duration = Duration::from_millis(500);
 const TICK: Duration = Duration::from_millis(100);
@@ -11,25 +11,70 @@ pub(crate) const CLOSED: &str = "Its terminal was closed, so its program and wha
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
 pub(crate) enum End { Exited, Asked, Closed }
 
+#[derive(PartialEq, Eq, Clone, Debug, Default)]
+pub(crate) struct Exit {
+    pub code: Option<i32>,
+    pub signal: Option<String>,
+}
+
+#[cfg(unix)]
+pub(crate) fn signal_name(sig: i32) -> String {
+    let name = match sig {
+        libc::SIGHUP => Some("SIGHUP"),
+        libc::SIGINT => Some("SIGINT"),
+        libc::SIGQUIT => Some("SIGQUIT"),
+        libc::SIGILL => Some("SIGILL"),
+        libc::SIGABRT => Some("SIGABRT"),
+        libc::SIGFPE => Some("SIGFPE"),
+        libc::SIGKILL => Some("SIGKILL"),
+        libc::SIGBUS => Some("SIGBUS"),
+        libc::SIGSEGV => Some("SIGSEGV"),
+        libc::SIGPIPE => Some("SIGPIPE"),
+        libc::SIGTERM => Some("SIGTERM"),
+        _ => None,
+    };
+    match name {
+        Some(n) => format!("{n} ({sig})"),
+        None => format!("signal {sig}"),
+    }
+}
+
+pub(crate) fn from_status(status: ExitStatus) -> Exit {
+    let code = status.code();
+    #[cfg(unix)]
+    let signal = if code.is_none() {
+        use std::os::unix::process::ExitStatusExt;
+        status.signal().map(signal_name)
+    } else {
+        None
+    };
+    #[cfg(not(unix))]
+    let signal = None;
+    Exit { code, signal }
+}
+
 fn patience(_end: End) -> Duration {
     if cfg!(windows) { Duration::from_secs(1) } else { Duration::from_secs(2) }
 }
 
-pub(crate) fn wait(db: &Board, claim: &Claim, child: &mut Child, terminal: bool, mut each: impl FnMut(&Board)) -> io::Result<(Option<i32>, End)> {
+pub(crate) fn wait(db: &Board, claim: &Claim, child: &mut Child, terminal: bool, mut each: impl FnMut(&Board)) -> io::Result<(Exit, End)> {
     let mut looked: Option<Instant> = None;
     loop {
         if let Some(status) = child.try_wait()? {
+            let exit = from_status(status);
             if terminal && !status.success() {
                 thread::sleep(Duration::from_millis(200));
-                if closing::closed() { return Ok((status.code(), End::Closed)); }
+                if closing::closed() { return Ok((exit, End::Closed)); }
             }
-            return Ok((status.code(), End::Exited));
+            return Ok((exit, End::Exited));
         }
-        if terminal && closing::closed() { return Ok((program::end_patiently(child, patience(End::Closed)), End::Closed)); }
+        if terminal && closing::closed() {
+            return Ok((Exit { code: program::end_patiently(child, patience(End::Closed)), signal: None }, End::Closed));
+        }
         if looked.is_none_or(|at| at.elapsed() >= LOOK) {
             looked = Some(Instant::now());
             if db.stop_asked(claim.id, claim.attempt).unwrap_or(false) {
-                return Ok((program::end_patiently(child, patience(End::Asked)), End::Asked));
+                return Ok((Exit { code: program::end_patiently(child, patience(End::Asked)), signal: None }, End::Asked));
             }
             each(db);
         }
@@ -120,5 +165,51 @@ pub(crate) mod closing {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::board::Fields;
+
+    #[cfg(unix)]
+    #[test]
+    fn from_status_captures_unix_signal_and_names_sigkill() {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(signal_name(libc::SIGKILL), "SIGKILL (9)");
+        assert_eq!(signal_name(libc::SIGTERM), "SIGTERM (15)");
+        let killed = ExitStatus::from_raw(libc::SIGKILL);
+        let out = from_status(killed);
+        assert_eq!(out.code, None);
+        assert_eq!(out.signal.as_deref(), Some("SIGKILL (9)"));
+        let exited = ExitStatus::from_raw(2 << 8);
+        assert_eq!(from_status(exited), Exit { code: Some(2), signal: None });
+    }
+
+    #[test]
+    fn board_records_and_clears_exit_signal() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        Board::init(&root, 4).unwrap();
+        let mut db = Board::open(&root).unwrap();
+        let id = db.add(Some("Killed task"), true, false, &Fields::default()).unwrap();
+        let claim = db.claim(Some(id)).unwrap();
+        db.ended_with_signal(&claim, None, Some("SIGKILL (9)"), None).unwrap();
+        drop(claim);
+
+        let snap = db.snapshot().unwrap();
+        let t = snap.tasks.iter().find(|t| t.id == id).unwrap();
+        assert_eq!(t.state, "failed");
+        assert_eq!(t.exit_code, None);
+        assert_eq!(t.exit_signal.as_deref(), Some("SIGKILL (9)"));
+        let events = db.events(Some(id), 0, 20).unwrap();
+        assert!(events.iter().any(|e| e.kind == "exit" && e.data == "killed by SIGKILL (9)"));
+
+        db.change(id, "requeue").unwrap();
+        let snap2 = db.snapshot().unwrap();
+        let t2 = snap2.tasks.iter().find(|t| t.id == id).unwrap();
+        assert_eq!(t2.state, "queued");
+        assert_eq!(t2.exit_signal, None);
     }
 }

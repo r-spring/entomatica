@@ -43,7 +43,27 @@ body {
     .srow.s-needs:hover, &[data-look="table"] .tb tr.r.s-needs:hover > td { background: var(--sec); }
     .srow.s-needs.on, &[data-look="table"] .tb tr.r.s-needs.on > td { background: var(--selbg); }
   }
-  &[data-tile-lines] .vs .tile .tt { -webkit-line-clamp: var(--tile-lines); }
+  &[data-tile-lines] .vs {
+    :is(.tile, .cd-head, .st-heading, .row-t) .tt { -webkit-line-clamp: var(--tile-lines); }
+    /* Let a subtask title use its lines before its actions take all the space. */
+    .cd-kid { flex-wrap: wrap; justify-content: flex-end; }
+    .cd-kid-btn { flex: 1 1 18em; flex-wrap: wrap; }
+    .cd-kid-title { flex: 1 1 9em; white-space: normal; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: var(--tile-lines); }
+    /* Inbox can have a narrow task list even in a wide tab. Stack age and Peek, and let Stop wrap. */
+    &[data-look="inbox"] .ib-groups .srow {
+      flex-wrap: wrap;
+      > .row-m { flex: 1 1 min(18em, 70%); }
+      > .b-danger { margin-inline-start: auto; }
+      .row-t:not(.d-row) { grid-template-columns: minmax(0, 1fr) auto; row-gap: 0; > .tt { grid-row: span 2; } > .age { width: auto; } }
+      .ag-open { flex-wrap: wrap; justify-content: flex-end; row-gap: 2px; }
+      .ag-main { flex-basis: min(8.5em, 70%); }
+      .ag-facts { max-width: 60%; }
+      .ag-main > :is(.ag-t, .ag-doing) { white-space: normal; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+    }
+  }
+  &[data-board-theme] .vs .card .quote.reply { white-space: pre-wrap; }
+  /* Make room for the full agent and terminal choices in Starter's guided form. */
+  &[data-board-theme] .vs[data-look="starter"] .cmp-grid { grid-template-columns: repeat(auto-fit, minmax(min(14em, 100%), 1fr)); }
   &[data-drawer] .vs[data-mode="wide"] .drawer:not(.dr-sized) { max-width: min(var(--drawer-w), 100%); &:has(.card-terminal) { width: min(var(--drawer-w), 100%); } }
   &[data-composer] .vs { .cmp-pop { width: min(var(--composer-w), calc(100% - 2 * var(--cmp-gap, 12px))); } .modal { width: min(var(--composer-w), calc(100% - 2 * var(--modal-gap, 12px))); } .dock-panel { max-width: var(--composer-w); } }
   &[data-inbox-list] .vs[data-look="inbox"] .ib { grid-template-columns: 208px min(var(--inbox-list-w), 50%) minmax(0, 1fr); }
@@ -86,6 +106,15 @@ body {
 /* The base input rules use editor colors. A full theme also owns native form controls. */
 body[data-board-theme]:not(.vscode-high-contrast, .vscode-high-contrast-light) {
   --code: color-mix(in srgb, var(--fg) 8%, var(--editor)); --track: color-mix(in srgb, var(--fg) 14%, transparent);
+  /* A light board can be open in a dark editor and vice versa. */
+  &[data-error] { --bypass: var(--err); --meter-hot: var(--err); }
+  .vs .card .goal-mark {
+    white-space: normal; flex-wrap: wrap; --c: var(--fg); color: var(--c); border-color: currentColor;
+    &[data-phase="active"] { --c: var(--running); }
+    &:is([data-phase="paused"], [data-phase="blocked"], [data-phase="stalled"]) { --c: var(--needs); }
+    &[data-phase="complete"] { --c: var(--done); }
+    &[data-exceeded="true"] { --c: var(--err); }
+  }
   .vs :is(input:not([type=checkbox], [type=radio], [type=range], [type=color]), textarea, select) {
     color: var(--fg); caret-color: var(--fg); background-color: var(--input); border-color: var(--inb);
     &::placeholder { color: var(--muted); opacity: 1; }

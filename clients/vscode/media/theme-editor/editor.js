@@ -5,7 +5,9 @@
   const vscode = acquireVsCodeApi(), send = (type, extra) => vscode.postMessage({ type, ...extra }), nonce = document.currentScript?.nonce || "";
   const Design = BoardDesign, $ = (sel) => document.querySelector(sel);
   let model = null, canvas = null, Theme = null, frameDoc = null, drawing = 0, tab = "part", chosen = null, stateOf = "", hovered = null, drag = null, sources = null;
-  const show = { layout: "control", view: "board", width: 1180, fill: false, zoom: 0, trying: false };
+  const show = { layout: "control", view: "board", width: 1180, fill: false, sized: false, zoom: 0, trying: false };
+  const templates = new Map();
+  let template = null;
 
   // ---- Making nodes ---------------------------------------------------------------------------------
   function h(tag, props = {}, ...kids) {
@@ -32,8 +34,8 @@
   // ---- The bar --------------------------------------------------------------------------------------
   const themePick = h("select", { id: "te-theme", title: "The theme you are changing, or a new one that starts from a built-in one", onchange: () => { const to = themePick.value; themePick.value = "now"; leave(() => begin(to)); } });
   const nameBox = h("input", { id: "te-name", type: "text", title: "The theme’s name", "aria-label": "Theme name", oninput: () => model.rename(nameBox.value), onchange: () => model.settle() });
-  const copyBtn = btn("Duplicate", () => leave(() => { model.adopt({ ...model.draft, name: model.draft.name || "My theme" }); say("A copy. Save it to keep it."); }), "Make a new theme that starts as this one is");
-  const deleteBtn = btn("Delete", () => ask(`Delete “${model.draft.name}”? A board that uses it goes back to VS Code’s colors.`, [["Delete", () => { const look = model.remove(); if (look) send("look", { look }); pick(null); say("Deleted."); }], ["Keep", null]]), "Delete this saved theme");
+  const copyBtn = btn("Duplicate", () => leave(() => { selectTemplate(null); model.adopt({ ...model.draft, name: model.draft.name || "My theme" }); say("A copy. Save it to keep it."); }), "Make a new theme that starts as this one is");
+  const deleteBtn = btn("Delete", () => ask(`Delete “${model.draft.name}”? A board that uses it goes back to VS Code’s colors.`, [["Delete", () => { selectTemplate(null); const look = model.remove(); if (look) send("look", { look }); pick(null); say("Deleted."); }], ["Keep", null]]), "Delete this saved theme");
   const importBtn = btn("Import", () => leave(() => send("importTheme")), "Open a theme from a file");
   const exportBtn = btn("Export", () => attempt(() => { const { name, text } = model.file(); send("exportTheme", { name, text }); }), "Save this theme to a file, to share it or to keep it");
   const undoBtn = iconBtn("undo", () => model.undo(), "Undo (Ctrl+Z)"), redoBtn = iconBtn("redo", () => model.redo(), "Redo (Ctrl+Y)");
@@ -46,6 +48,7 @@
   const sizePick = h("select", { id: "te-size", title: "How wide the board is", onchange: () => { show.fill = sizePick.value === "fill"; if (!show.fill && sizePick.value !== "own") show.width = Number(sizePick.value); fit(); } });
   const widthBox = h("input", { id: "te-width", type: "number", min: "240", max: "3000", step: "10", title: "Width in pixels", "aria-label": "Width in pixels", onchange: () => { const n = Number(widthBox.value); if (n) { show.fill = false; show.width = Math.max(240, Math.min(3000, Math.round(n))); } fit(); } });
   const zoomPick = h("select", { id: "te-zoom", title: "How large it is drawn here", onchange: () => { show.zoom = Number(zoomPick.value); fit(); } });
+  for (const input of [sizePick, widthBox, zoomPick]) input.addEventListener("change", () => { show.sized = true; });
   options(zoomPick, [["0", "Fit"], ["50", "50%"], ["75", "75%"], ["100", "100%"], ["125", "125%"], ["150", "150%"]], "0");
   const editBtn = btn("Edit", () => tryIt(false), "Click a part to change it"), tryBtn = btn("Try it", () => tryIt(true), "Use the sample board: open a card, point at a button. Nothing here reaches your tasks.");
   const status = h("span", { cls: "te-status", role: "status" }), asking = h("div", { cls: "te-ask", hidden: true, role: "alert" });
@@ -65,7 +68,20 @@
     if (!model.dirty()) return next();
     return ask(`“${model.draft.name}” has changes that are not saved.`, [["Save it first", () => { if (save()) next(); }], ["Discard them", next], ["Go back", null]]);
   }
-  function begin(choice) { model.start(choice === "editor" ? "" : choice); pick(null); say(""); }
+  function selectTemplate(next) {
+    if (template || next) layoutToo.checked = !!next;
+    template = next;
+  }
+  function begin(choice) {
+    selectTemplate(templates.get(choice));
+    if (template) {
+      show.layout = template.layout; show.view = template.view || "board";
+      // Readable at actual size, unless the person previewing has already chosen a particular width or zoom.
+      if (!show.sized) { show.fill = true; fit(); }
+      model.adopt(template.theme, { template: true });
+    } else model.start(choice === "editor" ? "" : choice);
+    pick(null); say("");
+  }
   function save() {
     return attempt(() => { const look = model.save(layoutToo.checked ? show.layout : ""); send("look", { look }); say("Saved, and on your boards."); return true; });
   }
@@ -115,6 +131,7 @@
         // Its own layout, else the first that has it. One that no layout shows now leaves the board as it was.
         const was = [show.layout, show.view], here = (l) => { [show.layout, show.view] = [l, "board"]; canvas.draw(model.preview(l), { view: "board" }); invalidateSeen(); return seen(id).length > 0; };
         if (![...new Set([layout, show.layout, "control", "lanes", ...[...layoutPick.options].map((o) => o.value)])].filter(Boolean).some(here)) [show.layout, show.view] = was;
+        if (template && show.layout !== was[0]) layoutToo.checked = false;
         drawNow();
       }
     }
@@ -142,7 +159,7 @@
   }
   function fit() {
     invalidateSeen();
-    const room = stage.clientWidth - 24;
+    const room = Math.max(1, stage.clientWidth - 24);
     if (show.fill) show.width = Math.max(240, room);
     scale = show.zoom ? show.zoom / 100 : Math.min(1, room / show.width);
     const height = Math.max(480, Math.floor((stage.clientHeight - 24) / scale));
@@ -185,7 +202,12 @@
   function refresh() {
     if (chosen) chosen.node = nodeOf(chosen);
     const lib = Theme.readThemes(model.look), now = model.draft;
-    options(themePick, [["now", now.id ? now.name || "No name" : `${now.name || "No name"} (new)`], ["Your themes", lib.filter((r) => r.id !== now.id).map((r) => ["theme:" + r.id, r.theme.name])], ["New theme from", Theme.PALETTES.map(([id, name]) => [id, id === "editor" ? "VS Code’s colors" : name])]].filter(([, l]) => l.length), "now");
+    options(themePick, [
+      ["now", now.id ? now.name || "No name" : `${now.name || "No name"} (new)`],
+      ["Your themes", lib.filter((r) => r.id !== now.id).map((r) => ["theme:" + r.id, r.theme.name])],
+      ["Beginner themes", Array.from(templates, ([key, t]) => [key, t.theme.name])],
+      ["New theme from", Theme.PALETTES.map(([id, name]) => [id, id === "editor" ? "VS Code’s colors" : name])],
+    ].filter(([, l]) => l.length), "now");
     if (document.activeElement !== nameBox) nameBox.value = now.name;
     deleteBtn.hidden = !now.id; undoBtn.disabled = !model.canUndo; redoBtn.disabled = !model.canRedo;
     saveBtn.textContent = model.dirty() || !now.id ? "Save and use" : "Use"; if (now.id && !model.dirty() && model.look.palette === "theme:" + now.id) saveBtn.textContent = "Saved";
@@ -550,8 +572,31 @@
     const control = spec.kind === "int" ? intInput(spec, set, drawn) : spec.kind === "color" ? colorInput(set, drawn) : spec.kind === "pick" ? pickInput(spec.choices, set) : spec.kind === "flag" ? flagInput(set, undefined) : spec.kind === "font" ? fontInput(set, drawn) : shadowInput(set);
     return add(field(spec.title, control, () => model.value(id, prop, state), set, prop === "lines" ? "0 shows all of it" : undefined));
   }
+  function gallery() {
+    const cards = Array.from(templates, ([key, t]) => {
+      const swatch = h("span", { cls: "te-swatch", "aria-hidden": "true" });
+      for (const color of ["boardBackground", "accent", "needsYou", "review"]) {
+        const stripe = h("i"); stripe.style.backgroundColor = t.theme.properties[color]; swatch.append(stripe);
+      }
+      const hint = h("span", { text: t.description, "aria-live": "polite" });
+      const card = h("button", { type: "button", cls: "te-template", onclick: () => leave(() => begin(key)) },
+        swatch, h("strong", { text: t.theme.name }), h("span", { cls: "te-hint", text: t.layoutName }), hint);
+      syncs.push(() => {
+        const current = template === t && !model.draft.id;
+        card.setAttribute("aria-current", String(current));
+        const text = current && show.layout === t.layout && show.view === (t.view || "board") ? t.practice : t.description;
+        if (hint.textContent !== text) hint.textContent = text;
+      });
+      return card;
+    });
+    return section("Beginner themes", ...cards, h("p", { cls: "te-hint", text: "Practice on sample tasks. No agent runs here. “Save and use” keeps a copy. Clear “Use this layout too” to keep your current layout." }), ...contrast());
+  }
   function partPage() {
-    if (!chosen) return [h("p", { cls: "te-hint", text: "Click a part of the board to change it." }), h("ul", { cls: "te-hint" }, ["Drag a part to where you want it.", "Drag the squares on its edge to resize it. The one at the corner changes its text.", "Hold Shift or Alt and drag to nudge it out of its place.", "Delete hides it, and the eye on the left brings it back.", "Esc picks what it is in."].map((text) => h("li", { text })))];
+    if (!chosen) return [
+      ...(templates.size ? [gallery()] : []),
+      h("p", { cls: "te-hint", text: "Click a part of the board to change it." }),
+      h("ul", { cls: "te-hint" }, ["Drag a part to where you want it.", "Drag the squares on its edge to resize it. The one at the corner changes its text.", "Hold Shift or Alt and drag to nudge it out of its place.", "Delete hides it, and the eye on the left brings it back.", "Esc picks what it is in."].map((text) => h("li", { text }))),
+    ];
     const { id, node } = chosen, e = Design.get(id), out = [], up = node ? pathFrom(node).slice(1).reverse() : [];
     if (up.length) out.push(h("nav", { cls: "te-crumbs", "aria-label": "What it is in" }, up.map((p) => btn(Design.get(p.id).title, () => pick(p.id, p.node), "Pick this instead"))));
     const eye = btn("", () => toggle(id), ""), clear = btn("Reset", () => model.reset(id), "Take away all this theme says about this part, other than where it is");
@@ -617,6 +662,11 @@
   function startWith(m) {
     const look = m.look || {}, layouts = canvas.layouts(), known = (l) => layouts.some(([id]) => id === l);
     options(layoutPick, layouts);
+    for (const t of sources.templates || []) {
+      const layoutName = layouts.find(([id]) => id === t.layout)?.[1];
+      const theme = layoutName && attempt(() => Theme.readFile(t.text));
+      if (theme) templates.set("template:" + t.id, { ...t, layoutName, theme });
+    }
     show.layout = [m.draft?.layout, m.layout, look.layout].find(known) || "control";
     model = createThemeModel({ Design, Theme, list: canvas.PART_LIST, changed: () => { draw(); if (model) keepDraft(); } });
     model.takeLook(look);
@@ -637,7 +687,7 @@
     if (m?.type === "look" && model) model.takeLook(m.look);
     if (m?.type === "importedTheme" && model) {
       if (m.error) say(String(m.error), true);
-      else attempt(() => { const { dropped, hidden, ...theme } = Theme.readFile(m.text); model.adopt(theme); pick(null); drawNow(); say(["Imported. Save it to keep it.", hidden.length ? `It hides ${hidden.length} ${hidden.length === 1 ? "part" : "parts"}.` : "", dropped ? `${dropped} ${dropped === 1 ? "setting" : "settings"} this version cannot draw were left out.` : ""].filter(Boolean).join(" ")); });
+      else attempt(() => { const { dropped, hidden, ...theme } = Theme.readFile(m.text); selectTemplate(null); model.adopt(theme); pick(null); drawNow(); say(["Imported. Save it to keep it.", hidden.length ? `It hides ${hidden.length} ${hidden.length === 1 ? "part" : "parts"}.` : "", dropped ? `${dropped} ${dropped === 1 ? "setting" : "settings"} this version cannot draw were left out.` : ""].filter(Boolean).join(" ")); });
     }
   });
   send("ready");

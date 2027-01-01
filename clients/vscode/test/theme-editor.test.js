@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const { test } = require('node:test');
-const { createThemeEditor } = require('../theme-editor.js');
+const { createThemeEditor, readSources } = require('../theme-editor.js');
 const { build } = require('../media/theme-editor/canvas.js');
 
 function opened({ look = { layout: 'lanes' }, kept } = {}) {
@@ -33,6 +33,27 @@ test('the theme editor opens one tab, and gives it the look, the board’s files
   const names = start.sources.scripts.map(([name]) => name);
   assert.deepEqual([names[0], names.at(-1)], ['theme-editor/sample.js', 'theme-editor/bridge.js']);
   assert.ok(names.includes('board.js') && start.sources.styles.length > 20 && JSON.parse(start.sources.parts).parts.length);
+});
+
+test('beginner themes keep text, providers, status and actions legible across normal and selected surfaces', async () => {
+  const { templates } = await readSources(path.join(__dirname, '..', 'media'));
+  const luminance = (hex) => hex.slice(1).match(/../g).reduce((y, byte, i) => {
+    const c = parseInt(byte, 16) / 255;
+    return y + [0.2126, 0.7152, 0.0722][i] * (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+  }, 0);
+  for (const { text } of templates) {
+    const { name, properties: p } = JSON.parse(text);
+    const contrast = (fg, bg, min = 4.5) => {
+      const a = luminance(p[fg]), b = luminance(p[bg]), ratio = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+      assert.ok(ratio >= min, `${name} ${fg} on ${bg} is ${ratio.toFixed(2)} to 1`);
+    };
+    for (const bg of ['boardBackground', 'columnBackground', 'cardBackground', 'inputBackground', 'popupBackground', 'hoverBackground', 'selectionBackground']) {
+      for (const fg of ['text', 'mutedText', 'titleText', 'link', 'error', 'needsYou', 'review', 'running', 'queued', 'done', 'claude', 'codex', 'grok', 'antigravity']) contrast(fg, bg);
+      contrast('focus', bg, 3);
+    }
+    contrast('accentText', 'accent');
+    contrast('accentText', 'accentHover');
+  }
 });
 
 test('a theme is saved through the board’s own look, and a look that was refused is told back', async () => {

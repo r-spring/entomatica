@@ -111,7 +111,7 @@ const BoardDesign = (() => {
     ["bar.logo", "Logo", ".vs .ws-emblem", "i", { own: true, part: "bar.logo" }],
     ["bar.name", "Entomatica", ":is(.ea-bar, .ws-brand) > strong", "tfbrp", { part: "bar.name" }],
     ["bar.counts", "Counts", ".ea-bar > .ea-counts", "tfbrp", { part: "bar.counts" }],
-    ...[["back", "Back"], ["undo", "Undo clear"], ["finishClean", "Finish clean"], ["horizon", "Long Horizon"], ["bell", "Notifications"], ["chat", "Chat"], ["prs", "Pull requests"], ["search", "Search"], ["theme", "Themes"], ["settings", "Settings"]]
+    ...[["undo", "Undo clear"], ["finishClean", "Finish clean"], ["horizon", "Long Horizon"], ["bell", "Notifications"], ["chat", "Chat"], ["prs", "Pull requests"], ["search", "Search"], ["theme", "Themes"], ["settings", "Settings"]]
       .map(([part, title]) => [`bar.${part}`, title, `.vs ${tagged(`bar.${part}`)}`, "tfbrspgiz", { ...button, of: "bar.button", ...(part === "settings" ? { keep: "It is the way back to every part you hide." } : { part: `bar.${part}` }) }]),
 
     ["Agents and starting work"],
@@ -148,7 +148,7 @@ const BoardDesign = (() => {
     ["decision", "Question", ".cd-dec-row", "Tfbrspg", { keep: ASKS, box: true, edged: true, vars: ["--card"], soft: true, states: ["hover"] }],
     ["decision.main", "What it asks", ".cd-dec-main", "g", { keep: ASKS }],
     ["decision.title", "Question’s task", ".cd-dec-top .tt", "tl", { keep: ASKS }],
-    ["decision.text", "Question text", ".cd-dec-q", "tfbrpl", { keep: ASKS }],
+    ["decision.text", "Question text", ".cd-dec-q", "tfbrpl", { keep: ASKS, scrollLines: true }],
     ["decision.buttons", "Its buttons", ".cd-dec-acts", "fbrpg", { keep: ASKS }],
 
     ["Columns and lists"],
@@ -178,7 +178,7 @@ const BoardDesign = (() => {
     ["card.id", "Task number", `:is(:is(.cd-head, .cd-dec-top, .cd-kid-btn) > .cd-id, .op-id, .t-m > ${tagged("card.number")})`, "tfbrp", { part: "card.number" }],
     ["card.title", "Card title", ":is(.cd-head, .t-h > h3, .row-t, .c-task > div, .st-heading, .op-identity) > .tt", "ta", { links: { lines: "card.titleLines" }, keep: "It is what the task is called." }],
     ["card.age", "Age", `${ANY} .age`, "tfbrp", { part: "card.age" }],
-    ["card.agent", "Agent and model", `${ANY} :is(.cd-agent, .agent-tag, .op-provider, .op-model, .st-meta > ${tagged("card.agent")})`, "tfbrpg", { part: "card.agent", kids: ":is(.provider-name, .provider-model)" }],
+    ["card.agent", "Agent and model", `:is(${ANY}, .cd-dec-row) :is(.cd-agent, .agent-tag, .op-provider, .op-model, .st-meta > ${tagged("card.agent")})`, "tfbrpg", { part: "card.agent", kids: ":is(.provider-name, .provider-model)" }],
     ["card.badge", "Agent badge", `${ANY} .pb`, "tfbrz", { edged: true, part: "card.agentBadge" }],
     ["card.dot", "Agent dot", ":is(.cd-agent, .cd-dec-top, .cd-kid-btn) > .cd-dot", "fri", { own: true }],
     ["card.effort", "Effort bars", ":is(.cd-meta, .cd-dec-top, .cd-kid-btn) > .cd-effort", "z", { part: "card.effort" }],
@@ -189,7 +189,7 @@ const BoardDesign = (() => {
     ["card.chip", "Card labels", `${ANY} .chip`, "tfbrp", { edged: true, grow: true, calm: LOUD, hide: `:not(${LOUD})`, warn: "Warnings and errors are still shown." }],
     ["card.family", "Parent task", ".op-family", "tfbrp", { part: "operator.family" }],
     ["card.line", "What it is doing", `:is(.cd-line, .op-line, ${ANY} .ln)`, "tfbrpl", { calm: LOUD, part: "card.line", kids: "span:last-child", warn: "Warnings and errors are still shown." }],
-    ["card.step", "Next step", ".st-step", "tfbrpl", { calm: LOUD, keep: "It says what to do next." }],
+    ["card.step", "Next step", ".st-step", "tfbrpl", { calm: LOUD, keep: "It says what to do next.", scrollLines: true }],
     ["card.said", "Its last words", `${ANY} .said`, "tfbrpl", { part: "card.said" }],
     ["card.agents", "Subtasks", `${ANY} .ag-strip`, "Tfbrpz", { keep: AGENTS, box: true, kids: ":is(.ag-head, .ag-open)" }],
     ["card.progress", "Subtask bar", ".cd-pod-bar", "fbrpgz", {}],
@@ -200,7 +200,7 @@ const BoardDesign = (() => {
     ["card.main", "Action buttons", `${ACTS} > .b:not(${PEEK}, ${MORE}, [data-card-action="stop"])`, "tfbrspgiz", { ...button, of: "card.button", part: "card.buttons", warn: "Start, and the way to its session, stay." }],
     ["card.peek", "Peek", `:is(${ANY}, .cd-kid) ${PEEK}`, "tfbrspgiz", { ...button, of: "card.button", part: "card.peek" }],
     ["card.more", "More", `:is(${ANY}, .cd-kid, .cd-dec-row) ${MORE}`, "tfbrsiz", { ...button, of: "card.button", keep: "It holds every other button." }],
-    ["card.stop", "Stop", `:is(${ANY}, .cd-kid) [data-card-action="stop"]`, "tfbrspgiz", { ...button, of: "card.button", keep: "It stops a running session." }],
+    ["card.stop", "Stop", `:is(${ANY}, .cd-kid, .cd-dec-row) [data-card-action="stop"]`, "tfbrspgiz", { ...button, of: "card.button", keep: "It stops a running session." }],
     ["card.end", "More and Stop", ":is(.cd-acts-end, .tile .acts-end, .c-act .acts-end)", "gz", { keep: "It holds Stop." }],
     ["card.kids", "Subtasks", ".cd-pod-kids", "fbrpg", { keep: "Subtasks are tasks too." }],
     ["subtask", "Subtask row", ".cd-kid", "Tfbrspgz", { keep: "Subtasks are tasks too.", still: true, box: true, edged: true, quiet: ".on", states: CARD_STATES }],
@@ -381,7 +381,7 @@ const BoardDesign = (() => {
   // An item is [id, how it is found inside the box, …more that goes with it].
   const parts = (home, list) => list.map(([id, sel]) => [id, home, sel]);
   const PLACES = {
-    bar: { title: "Top bar", kind: "order", box: ".ea-bar", space: ".sp", items: [["bar.logo", ".ws-emblem"], ["bar.name", "strong"], ["bar.theme", tagged("bar.theme")], ["bar.back", tagged("bar.back")], ["bar.counts", ".ea-counts"], ["bar.undo", tagged("bar.undo")], ["bar.finishClean", tagged("bar.finishClean")],
+    bar: { title: "Top bar", kind: "order", box: ".ea-bar", space: ".sp", items: [["bar.logo", ".ws-emblem"], ["bar.name", "strong"], ["bar.theme", tagged("bar.theme")], ["bar.counts", ".ea-counts"], ["bar.undo", tagged("bar.undo")], ["bar.finishClean", tagged("bar.finishClean")],
       ["|"], ...["bar.horizon", "bar.bell", "bar.chat", "bar.prs", "bar.search", "bar.settings"].map((id) => [id, tagged(id)])] },
     agents: { title: "Agent strip", kind: "order", box: ".cd-fleet", push: true, items: [["agent.claude", '[data-provider="claude"]'], ["agent.codex", '[data-provider="codex"]'], ["agent.grok", '[data-provider="grok"]'],
       ["agent.antigravity", '[data-provider="antigravity"]'], ["|"], ["tools", ".cd-fleet-ctl"]] },
@@ -657,7 +657,9 @@ const BoardDesign = (() => {
     if (p.gap !== undefined) out.push(rule(e.gapAt ? e.gapAt.replaceAll("&", `:is(${sel})`) : sel, [["gap", `${p.gap}px`]]));
     // A panel is as wide as the side bar there, whatever its width in a tab.
     if (p.width && e.w === "panel") out.push(rule(`.vs[data-mode="wide"] :is(${sel})`, [["width", `min(${p.width}px, 100%)`], ["min-width", "0"], ["max-width", "100%"]]));
-    if (p.lines !== undefined) out.push(rule(sel, p.lines ? [["display", "-webkit-box"], ["-webkit-box-orient", "vertical"], ["-webkit-line-clamp", p.lines], ["overflow", "hidden"], ["white-space", "normal"]] : [["-webkit-line-clamp", "none"], ["white-space", "normal"], ["overflow", "visible"]]));
+    // A question may list answer choices. Keep its line breaks and let the reader reach every line.
+    if (p.lines !== undefined && e.scrollLines) out.push(rule(sel, [["display", "block"], ["white-space", "pre-wrap"], ["max-height", p.lines ? `${p.lines}lh` : "none"], ["overflow", p.lines ? "auto" : "visible"]]));
+    else if (p.lines !== undefined) out.push(rule(sel, p.lines ? [["display", "-webkit-box"], ["-webkit-box-orient", "vertical"], ["-webkit-line-clamp", p.lines], ["overflow", "hidden"], ["white-space", "normal"]] : [["-webkit-line-clamp", "none"], ["white-space", "normal"], ["overflow", "visible"]]));
     if (p.lines !== undefined && e.kids) out.push(rule(`:is(${sel}) > ${e.kids}`, [["white-space", "normal"], ["display", "inline"], ["-webkit-line-clamp", "none"]]));
     if (p.icon && !e.own) out.push(rule(`:is(${sel}) .ic`, [["width", `${p.icon}px`], ["height", `${p.icon}px`]]));
     return out;

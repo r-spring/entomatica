@@ -600,20 +600,20 @@ pub fn run(db: &mut Board, chosen: Option<u32>, program: Program) -> Result<u8> 
     record_pid_start(db, claim.id, claim.attempt, child.id());
     let watching = crate::procs::watch(db, claim.id, claim.attempt, child.id(), false);
     let follower = heard.map(|p| p.with_pid(child.id()).follow(&db.project, claim.id, claim.attempt));
-    let (code, end) = ending::wait(db, &claim, &mut child, true, |_| ())
+    let (exit, end) = ending::wait(db, &claim, &mut child, true, |_| ())
         .map_err(|e| anyhow::anyhow!("Cannot confirm that the program stopped. Inspect task #{} before resolving it. {e}", claim.id))?;
     drop(follower);
     drop(watching);
     match end {
-        ending::End::Exited => db.finished(&claim, code)?,
+        ending::End::Exited => db.ended_with_signal(&claim, exit.code, exit.signal.as_deref(), None)?,
         ending::End::Asked => {
             let _ = db.stepped(claim.id, claim.attempt, &Step { text: ending::STOPPED.to_owned(), fold: None });
-            db.ended(&claim, code, Some("stopped: you asked with entomatica stop"))?;
+            db.ended(&claim, exit.code, Some("stopped: you asked with entomatica stop"))?;
         }
         ending::End::Closed => {
             db.stopping_as(&claim, "its terminal was closed")?;
             let _ = db.stepped(claim.id, claim.attempt, &Step { text: ending::CLOSED.to_owned(), fold: None });
-            db.ended(&claim, code, Some("closed: its terminal was closed"))?;
+            db.ended(&claim, exit.code, Some("closed: its terminal was closed"))?;
         }
     }
     if let Some(session) = session { db.forget_failed(claim.id, &session)?; }
@@ -625,14 +625,18 @@ pub fn run(db: &mut Board, chosen: Option<u32>, program: Program) -> Result<u8> 
             if let Some(kept) = kept { kept.restore(); }
             tell(&format!("Task #{id} was stopped: you asked with  entomatica stop. Its program and what it started were ended. It is in Review. No changes were committed or merged."));
         }
-        ending::End::Exited if code == Some(0) => tell(&format!("Task #{id} ready for review. No changes were committed or merged.")),
+        ending::End::Exited if exit.code == Some(0) => tell(&format!("Task #{id} ready for review. No changes were committed or merged.")),
         ending::End::Exited => {
             if let Some(kept) = kept { kept.restore(); }
-            let how = code.map_or_else(|| "with no exit code".into(), |n| format!("with exit code {n}"));
+            let how = match (exit.code, exit.signal.as_deref()) {
+                (Some(n), _) => format!("with exit code {n}"),
+                (None, Some(sig)) => format!("after being killed by {sig}"),
+                (None, None) => "with no exit code".into(),
+            };
             tell(&format!("Task #{id} exited {how}. Use requeue to retry explicitly."));
         }
     }
-    Ok(code.and_then(|n| u8::try_from(n).ok()).unwrap_or(1))
+    Ok(exit.code.and_then(|n| u8::try_from(n).ok()).unwrap_or(1))
 }
 
 pub fn start(db: &mut Board, mut spec: Spec, detach: bool) -> Result<u8> {

@@ -36,6 +36,150 @@ function editorTest(name, start, run, size = { width: 1500, height: 950 }) {
 const choose = async (page, id) => { await page.locator(`.te-item[data-id="${id}"]`).evaluate((n) => { n.closest('details').open = true; }); await page.click(`.te-item[data-id="${id}"] .te-part`); await page.waitForTimeout(100); };
 const draftOf = async (page, asked) => { await page.waitForTimeout(550); return (await asked('themeDraft')).at(-1)?.draft; };
 
+const previewTheme = async (page, name) => {
+  await page.locator('.te-template').filter({ hasText: name }).click();
+  await page.waitForFunction((n) => document.querySelector('#te-name').value === n, name);
+};
+
+editorTest('beginner themes preview without saving and round-trip as portable editor exports', { look: { layout: 'lanes' } }, async (page, { board, asked }) => {
+  const { templates } = await readSources(media);
+  const names = ['First Steps', 'Team View', 'Catch Up'];
+  assert.deepEqual(await page.locator('.te-template strong').allTextContents(), names);
+  assert.deepEqual(await page.locator('#te-theme optgroup[label="Beginner themes"] option').allTextContents(), names);
+  for (const { text, layout, view } of templates) {
+    const { name } = JSON.parse(text);
+    await previewTheme(page, name);
+    assert.deepEqual([await page.inputValue('#te-layout'), await page.inputValue('#te-view'), await page.isChecked('#te-layout-too')], [layout, view || 'board', true]);
+    assert.equal(await page.isVisible('.te-ask'), false);
+    const read = await board.evaluate((file) => BoardTheme.readFile(file), text);
+    assert.deepEqual([read.dropped, read.hidden], [0, []]);
+    await page.click('text="Export"');
+    assert.equal((await asked('exportTheme')).at(-1).text, text);
+  }
+  assert.equal(await page.inputValue('#te-size'), 'fill');
+  await board.locator('.card .goal-mark').waitFor();
+  const order = await board.evaluate(() => ['goal', 'reply', 'checks', 'work', 'todos', 'timeline'].map((k) => document.querySelector(`.card [data-sec="${k}"]`).getBoundingClientRect().top));
+  assert.ok(order.every((n, i) => !i || n > order[i - 1]), String(order));
+  assert.equal(await board.locator('.card .quote.reply').evaluate((n) => getComputedStyle(n).whiteSpace), 'pre-wrap');
+  assert.match(await board.locator('.card .goal-mark').innerText(), /Goal paused/);
+  assert.equal((await asked('look')).length, 0);
+  assert.equal(await draftOf(page, asked), null);
+});
+
+editorTest('the practice prompts lead to answers on the sample board without reaching the host', { look: {} }, async (page, { board }) => {
+  const prompt = page.locator('.te-template[aria-current="true"]');
+  await page.selectOption('#te-size', '340');
+  await previewTheme(page, 'First Steps');
+  assert.match(await prompt.innerText(), /Try it.*New task/);
+  await page.click('text="Try it"');
+  await board.getByRole('button', { name: 'New task', exact: true }).click();
+  assert.match(await board.locator('.st-help').innerText(), /Queue task saves it for later/);
+  assert.ok(await board.getByRole('button', { name: 'Queue task', exact: true }).isVisible());
+
+  await previewTheme(page, 'Team View');
+  assert.match(await prompt.innerText(), /#1 under Claude/);
+  await board.locator('.cd-dock[data-provider="claude"] .cd-live-dot').filter({ hasText: '#1' }).click();
+  const subtasks = board.locator('.card[data-task="1"] [data-sec="run"]');
+  await subtasks.waitFor();
+  assert.match(await subtasks.innerText(), /3 subtasks · 2 running/);
+
+  await previewTheme(page, 'Catch Up');
+  assert.match(await prompt.innerText(), /Reply.*Checks.*#3/);
+  const task = board.locator('.card[data-task="3"]');
+  await task.locator('.quote.reply').waitFor();
+  assert.match(await task.locator('.quote.reply').innerText(), /Review task #10 before finishing/);
+  assert.match(await task.locator('[data-sec="checks"]').innerText(), /Every check passed/);
+  await page.selectOption('#te-view', 'board');
+  await task.waitFor({ state: 'hidden' });
+  assert.doesNotMatch(await prompt.innerText(), /#3/);
+  assert.deepEqual(await page.evaluate(() => window.asked.filter((m) => !['ready', 'themeDraft'].includes(m.type))), []);
+});
+
+editorTest('picking a template protects edits, saved names and the separate tab layout', { look: {
+  layout: 'lanes', palette: 'editor', parts: { 'layout.tab': 'table', 'card.said': false },
+  themes: [{ id: 'a', theme: { version: 1, name: 'Team View', properties: { cornerRadius: 9 } } }],
+} }, async (page, { asked }) => {
+  await previewTheme(page, 'First Steps');
+  await page.fill('#te-name', 'My start');
+  await page.locator('.te-template').filter({ hasText: 'Team View' }).click();
+  await page.click('.te-ask >> text="Go back"');
+  assert.equal(await page.inputValue('#te-name'), 'My start');
+  assert.deepEqual(await asked('look'), []);
+  await page.selectOption('#te-theme', 'template:team-view');
+  await page.click('.te-ask >> text="Discard them"');
+  await page.waitForFunction(() => document.querySelector('#te-name').value === 'Team View 2');
+  await page.click('text="Save and use"');
+  const { look } = (await asked('look')).at(-1), id = look.palette.slice(6);
+  assert.notEqual(id, 'a');
+  assert.deepEqual(look.themes.map((r) => r.theme.name), ['Team View', 'Team View 2']);
+  assert.deepEqual([look.layout, look.parts], ['control', { 'layout.tab': 'table', 'card.said': false }]);
+  assert.ok(look.designs[id].place.card);
+  await previewTheme(page, 'Catch Up');
+  await page.uncheck('#te-layout-too');
+  await page.click('text="Save and use"');
+  assert.equal((await asked('look')).at(-1).look.layout, 'control');
+  await page.selectOption('#te-theme', 'theme:' + id);
+  await page.waitForFunction(() => document.querySelector('#te-name').value === 'Team View 2');
+  await page.click('text="Export"');
+  assert.deepEqual(JSON.parse((await asked('exportTheme')).at(-1).text).place, look.designs[id].place);
+});
+
+editorTest('a side bar keeps the question, provider, subtask warnings and Stop readable', { look: { layout: 'lanes' } }, async (page, { board, asked }) => {
+  const checkQuestion = async (card, selector) => {
+    const text = card.locator(selector);
+    assert.ok(await text.evaluate((n) => n.scrollHeight <= n.clientHeight && n.innerText.includes('\n- 2026-12-26')));
+    // A long explanation leaves the actions nearby, with even the last answer still reachable.
+    assert.ok(await text.evaluate((n) => {
+      n.textContent = 'More context about these dates.\n'.repeat(80) + n.textContent;
+      n.scrollTop = n.scrollHeight;
+      return getComputedStyle(n).overflowY === 'auto' && n.scrollTop > 0 && n.clientHeight <= 10 * parseFloat(getComputedStyle(n).lineHeight) + 1
+        && Math.abs(n.scrollHeight - n.clientHeight - n.scrollTop) < 2;
+    }));
+    assert.ok(await card.locator('[data-card-action="stop"]').isVisible());
+  };
+  await page.selectOption('#te-size', '340');
+  await previewTheme(page, 'First Steps');
+  const first = board.locator('.st-task').first();
+  assert.match(await first.innerText(), /Reply in Terminal/);
+  await checkQuestion(first, '.st-step');
+  assert.equal(await first.locator('.tt').evaluate((n) => getComputedStyle(n).webkitLineClamp), '4');
+  await page.selectOption('#te-view', 'form');
+  await board.locator('.cmp-box').waitFor();
+  assert.ok(await board.locator('.cmp-grid select:visible').first().evaluate((n) => n.offsetWidth > 200));
+  await previewTheme(page, 'Team View');
+  assert.equal(await page.inputValue('#te-size'), '340');
+  const question = board.locator('.cd-dec-row').first();
+  assert.equal(await question.locator('.cd-agent').innerText(), 'Codex');
+  await checkQuestion(question, '.cd-dec-q');
+  assert.match(await board.locator('.cd-kid[data-id="10"]').innerText(), /Checks failed/);
+  assert.match(await board.locator('.cd-card[data-id="4"]').innerText(), /Waits for #3/);
+  for (const width of [340, 860, 1180]) {
+    await page.fill('#te-width', String(width)); await page.press('#te-width', 'Enter');
+    await board.waitForFunction((w) => innerWidth === w, width);
+    const clipped = await board.locator('.cd-dock-name, .cd-dock-room, .cd-live-dot, .cd-kid-title').evaluateAll((nodes) => nodes.filter((n) => n.scrollWidth > n.clientWidth + 1).map((n) => n.textContent));
+    assert.deepEqual(clipped, [], String(width));
+  }
+  await previewTheme(page, 'Catch Up');
+  assert.ok(await board.locator('.srow .agent-tag > [title]').last().evaluate((n) => n.scrollWidth <= n.clientWidth + 1));
+  await page.selectOption('#te-size', '340');
+  await page.selectOption('#te-view', 'board');
+  await board.locator('.srow .agent-tag .vh').first().waitFor();
+  assert.ok(await board.locator('.srow .agent-tag .vh').first().evaluate((n) => n.offsetWidth > 1));
+  // The middle column of Inbox in a tab can be as narrow as a side bar.
+  for (const width of [240, 746, 1180]) {
+    await page.fill('#te-width', String(width)); await page.press('#te-width', 'Enter');
+    await board.waitForFunction((w) => innerWidth === w && boardRoot.dataset.mode === (w < narrowBelow() ? 'narrow' : 'wide'), width);
+    const parent = board.locator('.srow[data-id="1"]');
+    await parent.scrollIntoViewIfNeeded();
+    const names = board.locator('.srow:is([data-id="1"], [data-id="9"]) .tt, .srow[data-id="1"] .ag-t');
+    assert.ok(await names.count() >= 3);
+    const clipped = await names.evaluateAll((nodes) => nodes.filter((n) => !n.clientWidth || n.scrollWidth > n.clientWidth + 1 || n.scrollHeight > n.clientHeight + 1).map((n) => n.textContent));
+    assert.deepEqual(clipped, [], String(width));
+    assert.ok(await parent.locator('[data-card-action="stop"]').isVisible());
+  }
+  assert.deepEqual(await asked('look'), []);
+}, { width: 1220, height: 930 });
+
 editorTest('a part is picked, restyled, resized, hidden and saved, and Settings gives way where the theme says so', { look: { layout: 'control', palette: 'editor', parts: { 'card.age': false, 'card.said': false } } }, async (page, { board, asked, spot, drag }) => {
   await page.mouse.click(...await spot('.cd-card .tt'));
   assert.equal(await page.textContent('.te-head h2'), 'Card title');

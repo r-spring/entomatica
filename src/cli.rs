@@ -51,7 +51,7 @@ Entomatica   |   a board of interactive agent sessions that needs no editor
 
 Board
   init [LIMIT] | setup [DIR] [--remote URL] [--no-board] [--json] | trust | limit N
-  list [--json] | watch | follow [--events N] | doctor [--json] | report [--json]
+  list [--json] | boards [--json] | watch | follow [--events N] | doctor [--json] | report [--json]
   addons describe | addons inspect < manifest.json | addons list | addons install DIR | addons link DIR
   addons enable ID [--grant CAP]... [--all-boards | --board BOARD_ID] [--auto-start] [--keep RETENTION]
   addons disable ID | start ID | stop ID | grants [ID] | status [ID] | revoke ID | purge-data ID | uninstall ID [--delete-data] | bus
@@ -432,14 +432,14 @@ fn delegated_start_task(db: &mut Board, me: u32, task: &Task) -> Result<u8> {
     let id = task.id;
     db.acting(me, id, "starts a task")?;
     ensure!(task.state == "queued", "Task #{id} is {}. Only a queued task can start", task.state);
-    let holder = db.under_grant(me)?.unwrap_or(me);
-    db.may_run(holder)?;
+    // The limits of a grant count the cards opened under it, and no other.
+    let holder = if db.below(me, id)? { let h = db.under_grant(me)?.unwrap_or(me); db.may_run(h)?; Some(h) } else { None };
     horizon::observe_started_warn(db, id);
     let res = if task.place == "panel" { home::require(db).and_then(|()| session::ticket(db, id)) } else {
         (|| -> Result<u8> {
             // Plan with ENTOMATICA_TASK intact so home::require enforces RC-01 trust checks.
             let (p, a) = planned_task(db, task.clone(), Shown::Held, None)?;
-            let spec = hold::Spec { id: Some(id), attempt: Some(a), delegation_holder: Some(holder), program: p.program.to_str().context("The program's path must be text")?.to_owned(), args: p.args, env: p.env, unset: p.unset, session: p.session, ..hold::Spec::default() };
+            let spec = hold::Spec { id: Some(id), attempt: Some(a), delegation_holder: holder, program: p.program.to_str().context("The program's path must be text")?.to_owned(), args: p.args, env: p.env, unset: p.unset, session: p.session, ..hold::Spec::default() };
             // Clear ENTOMATICA_TASK only while spawning the trusted __hold subprocess so direct __hold invocations stay blocked.
             let _clear = clear_task_env();
             session::start(db, spec, true)
@@ -448,7 +448,7 @@ fn delegated_start_task(db: &mut Board, me: u32, task: &Task) -> Result<u8> {
     let outcome = started(db, Some(id), res);
     if outcome.is_ok() {
         let at = if task.place == "panel" { "for its provider's panel" } else { "held" };
-        db.acted(me, id, &format!("Started #{id}, {at}"), &format!("Started by #{me} under its delegation, {at}"))?;
+        db.acted(me, id, &format!("Started #{id}, {at}"), &format!("Started by #{me}{}, {at}", if holder.is_some() { " under its delegation" } else { "" }))?;
     }
     outcome
 }
@@ -2189,6 +2189,7 @@ fn command() -> Result<u8> {
     match cmd {
         "account" => return cmd_account(args),
         "addons" => return cmd_addons(args),
+        "boards" => { cmd_boards(args)?; return Ok(0); }
         "measure" => return cmd_measure(args, named),
         "models" => return cmd_models(args),
         "look" => { cmd_look(args)?; return Ok(0); }
@@ -2229,6 +2230,94 @@ fn command() -> Result<u8> {
         _ => {}
     }
 
+    on_any_card(proj, cmd, args)
+}
+
+/// What a session may run on any card but its own, on any board that is the user's, as the user
+/// would, and how the records of both cards call it. The card's number comes right after the command.
+const ON_CARDS: [(&str, &str); 15] = [
+    ("type", "Typed into"), ("stop", "Stopped"), ("edit", "Changed"), ("done", "Marked done"), ("requeue", "Requeued"),
+    ("resolve", "Resolved"), ("close", "Closed"), ("delete", "Deleted"), ("continue", "Continued"), ("schedule", "Scheduled"),
+    ("check", "Checked"), ("deliver", "Delivered"), ("finish", "Finished"), ("merge", "Merged"), ("discard", "Discarded"),
+];
+
+/// Runs a command for the user, or for a session that acts on its own card, on another one or on a
+/// card of another board. Turned off with the preference ui.auto_delegate, on either board.
+fn on_any_card(proj: PathBuf, cmd: &str, args: &[OsString]) -> Result<u8> {
+    let Some(me) = own_checked()? else { return on_board(&proj, cmd, args) };
+    let own = project(None, false).unwrap_or_else(|_| proj.clone());
+    let (away, id) = (own != proj, args.first().and_then(|a| a.to_str()).and_then(|a| a.parse::<u32>().ok()));
+    let verb = ON_CARDS.iter().find(|(c, _)| *c == cmd).map(|(_, v)| *v)
+        .or_else(|| away.then_some(match cmd { "start" => "Started", "send" => "Left a message for", "add" => "Queued a card", _ => "" }).filter(|v| !v.is_empty()));
+    if away && matches!(cmd, "receive" | "consult") { bail!("{cmd} works on this session's own board. Leave out --project"); }
+    let Some(verb) = verb else { return on_board(&proj, cmd, args) };
+    if cmd != "add" && (id.is_none() || (!away && id == Some(me))) { return on_board(&proj, cmd, args); }
+    let mut db = Board::open(&proj)?;
+    let mut mine = if away { Board::open(&own)? } else { Board::open(&proj)? };
+    if !(delegation::auto_delegate_enabled(&db) && delegation::auto_delegate_enabled(&mine)) {
+        ensure!(!away, "The user has turned off sessions acting on other cards (ui.auto_delegate). Nothing was changed");
+        return on_board(&proj, cmd, args);
+    }
+    home::require(&db)?;
+    let title = id.map(|id| db.task(id).map(|t| t.title)).transpose()?.unwrap_or_default();
+    let (here, there) = (board_name(&own), board_name(&proj));
+    let mut args = args.to_vec();
+    match cmd {
+        // Nobody sits at a session's terminal, so what it starts is held or opens in its panel.
+        "start" => args.insert(1, "--detach".into()),
+        "add" => away_permission(&mut mine, me, &mut args)?,
+        "send" => {
+            let o = Opts::parse(&args[1..], &["text", "text-file"], &[])?;
+            let text = o.text("text")?.context("Use --text or --text-file")?;
+            args = vec![args[0].clone(), "--text".into(), format!("From task #{me} on the {here} board ({}):\n{text}", own.display()).into()];
+        }
+        _ => {}
+    }
+    let code = { let _as_the_user = clear_task_env(); on_board(&proj, cmd, &args)? };
+    let card = id.map(|id| format!(" #{id}")).unwrap_or_default();
+    let (place, by) = if away { (format!(" on the {there} board"), format!("#{me} on the {here} board")) } else { (String::new(), format!("#{me}")) };
+    mine.noted(me, Some(me), if away { me } else { id.unwrap_or(me) }, &format!("{verb}{card} \"{title}\"{place}").replace(" \"\"", ""))?;
+    // A deleted card has no record left, and a new one has its own.
+    if let Some(id) = id.filter(|_| cmd != "delete") { db.noted(id, (!away).then_some(me), id, &format!("{verb} by {by}"))?; }
+    Ok(code)
+}
+
+fn board_name(project: &Path) -> String { project.file_name().map_or_else(|| project.display().to_string(), |n| n.to_string_lossy().into_owned()) }
+
+/// A card that a session queues on another board has no wider permission than the session's own, as on its own board.
+fn away_permission(mine: &mut Board, me: u32, args: &mut Vec<OsString>) -> Result<()> {
+    ensure!(!args.iter().any(|a| a == "--start"), "Queue it first, then run  entomatica --project DIR start ID");
+    let own = mine.task(me)?.permission;
+    let asked = args.iter().enumerate().find_map(|(n, a)| {
+        let a = a.to_str()?;
+        if a == "--permission" { args.get(n + 1)?.to_str().map(str::to_owned) } else { a.strip_prefix("--permission=").map(str::to_owned) }
+    });
+    match asked {
+        Some(p) => ensure!(!delegation::widens(&p, &own), "Only the user can give a task a wider permission than this session's own task has, which is {}", if own.is_empty() { "the provider's own default" } else { &own }),
+        None if !own.is_empty() => args.splice(0..0, ["--permission".into(), own.into()]).for_each(drop),
+        None => {}
+    }
+    Ok(())
+}
+
+/// Every board that is the user's on this computer, with its cards that are not done.
+fn cmd_boards(args: &[OsString]) -> Result<()> {
+    let o = Opts::parse_empty(args, &[], &["json"], "boards [--json]")?;
+    let mut all = Vec::new();
+    for (_, dir) in home::list_trusted_boards()? {
+        let Ok(db) = Board::open_readonly(&dir) else { continue };
+        let Ok(snap) = db.snapshot_readonly() else { continue };
+        let open: Vec<Value> = snap.tasks.iter().filter(|t| t.state != "done")
+            .map(|t| json!({ "id": t.id, "state": t.state, "attention": t.attention, "provider": t.provider, "title": t.title })).collect();
+        all.push(json!({ "project": dir, "open": open }));
+    }
+    emit(o.has("json"), &all, || all.iter().map(|b| {
+        let cards = b["open"].as_array().into_iter().flatten().map(|t| format!("\n  #{:<5} {:<12} {:<12} {}", t["id"], jstr(t, "state"), jstr(t, "provider"), view::clean(jstr(t, "title"))));
+        format!("{}{}", jstr(b, "project"), cards.collect::<String>())
+    }).collect::<Vec<_>>().join("\n"))
+}
+
+fn on_board(proj: &Path, cmd: &str, args: &[OsString]) -> Result<u8> {
     let has_flag_before_dd = |flags: &[&str]| {
         args.iter().take_while(|a| *a != "--").any(|a| {
             a.to_str().is_some_and(|s| flags.iter().any(|f| s == *f || s.strip_prefix(f).is_some_and(|r| r.starts_with('='))))
@@ -2240,7 +2329,7 @@ fn command() -> Result<u8> {
         "pref" => !has_flag_before_dd(&["--value", "--value-file", "--clear"]),
         _ => false,
     };
-    let mut db = if read_only { Board::open_readonly(&proj)? } else { Board::open(&proj)? };
+    let mut db = if read_only { Board::open_readonly(proj)? } else { Board::open(proj)? };
     match cmd {
         "trust" => { ensure!(own_checked()?.is_none(), "Only the user can say a board is theirs"); home::trust(&db)?; println!("This board's tasks can now start their providers from this computer."); }
         "add" => return cmd_add(&mut db, args),

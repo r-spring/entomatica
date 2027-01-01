@@ -319,7 +319,7 @@ function eventWord(e) {
   const data = typeof e.data === "string" ? e.data : "";
   switch (e.kind) {
     case "state": return STATE_WORDS[data] || data;
-    case "exit": { const c = /^(?:exit )?(-?\d+)$/.exec(data); return c ? "Ended with exit code " + c[1] : data === "no exit code" ? "Ended without an exit code" : data ? "Ended: " + data : "Ended"; }
+    case "exit": { const c = /^(?:exit )?(-?\d+)$/.exec(data); if (c) return "Ended with exit code " + c[1]; if (data === "no exit code") return "Ended without an exit code"; const k = /^killed by (.+)$/i.exec(data); return k ? "Killed by " + k[1] : data ? "Ended: " + data : "Ended"; }
     case "attention": return ATTN_WORDS[data] || "";
     case "background": return backgroundEventWord(data);
     case "note": return data;
@@ -458,7 +458,7 @@ function adaptTask(raw) {
     ultracode: raw.ultracode === "on" || raw.ultracode === "off" ? raw.ultracode : "",
     place: raw.place || "terminal", held: !!raw.held, ticket: !!raw.ticket, isolated: !!raw.isolated,
     parentId: raw.parent ? String(raw.parent) : "", prompt: raw.prompt || "", sessionId: raw.session || "", line,
-    attempt: raw.attempt || 1, pid: raw.pid || 0, exitCode: raw.exit_code ?? null, stopped: !!raw.stopped, unread: raw.unread || 0,
+    attempt: raw.attempt || 1, pid: raw.pid || 0, exitCode: raw.exit_code ?? null, exitSignal: typeof raw.exit_signal === "string" && raw.exit_signal ? raw.exit_signal : null, stopped: !!raw.stopped, unread: raw.unread || 0,
     updatedAt: updated, statusAt: status === "needs-input" && running && raw.attention === "asked" && turned ? turned : updated,
     createdAt: toMs(raw.created) || updated, turnedAt: turned, beganAt: toMs(raw.began),
     flag: typeof raw.flag === "string" ? raw.flag : "", needs: Array.isArray(raw.needs) ? raw.needs.filter((n) => posInt(n)) : [],

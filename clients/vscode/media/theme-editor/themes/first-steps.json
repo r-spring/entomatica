@@ -1,0 +1,259 @@
+{
+  "version": 2,
+  "name": "First Steps",
+  "properties": {
+    "boardBackground": "#F0F6F3",
+    "columnBackground": "#EDF4F1",
+    "cardBackground": "#FFFFFF",
+    "popupBackground": "#FFFFFF",
+    "inputBackground": "#FBFEFD",
+    "text": "#254039",
+    "mutedText": "#456157",
+    "titleText": "#122F29",
+    "link": "#005E71",
+    "border": "#9BB7AD",
+    "accent": "#006951",
+    "accentText": "#FFFFFF",
+    "accentHover": "#00523F",
+    "hoverBackground": "#E4F2EC",
+    "selectionBackground": "#D2ECE3",
+    "focus": "#5740B4",
+    "error": "#AC2038",
+    "needsYou": "#854300",
+    "review": "#68449D",
+    "running": "#155A96",
+    "queued": "#4D5E6D",
+    "done": "#3B6456",
+    "claude": "#954324",
+    "codex": "#185B8C",
+    "grok": "#17634A",
+    "antigravity": "#664593",
+    "fontFamily": "\"Segoe UI\", system-ui, sans-serif",
+    "scale": 100,
+    "density": "comfortable",
+    "statusStripeWidth": 4,
+    "providerEdgeWidth": 0,
+    "needsYouTint": 5,
+    "borderWidth": 1,
+    "cornerRadius": 10,
+    "part.open.activity": "collapsed",
+    "part.open.turns": "collapsed",
+    "part.card.titleLines": 4
+  },
+  "elements": {
+    "bar": {
+      "fill": "@card",
+      "border": "@line/45"
+    },
+    "card.agent": {
+      "text": "@agent",
+      "weight": 600,
+      "size": 13
+    },
+    "card.age": {
+      "text": "@muted",
+      "size": 12,
+      "weight": 500
+    },
+    "card.chip": {
+      "size": 12,
+      "weight": 500
+    },
+    "card.agents": {
+      "fill": "@running/5",
+      "padX": 6,
+      "padY": 4,
+      "radius": 5
+    },
+    "card.stop": {
+      "weight": 500,
+      "padX": 4
+    },
+    "open.title": {
+      "size": 18,
+      "weight": 700,
+      "leading": 135
+    },
+    "open.agent": {
+      "size": 13,
+      "weight": 600
+    },
+    "open.heading": {
+      "size": 13,
+      "weight": 700,
+      "text": "@title"
+    },
+    "open.quote": {
+      "size": 14,
+      "leading": 150,
+      "fill": "@input",
+      "border": "@line/35",
+      "radius": 6
+    },
+    "open.code": {
+      "size": 13,
+      "leading": 145
+    },
+    "open.goal": {
+      "fill": "@running/6",
+      "radius": 6,
+      "padX": 9,
+      "padY": 7
+    },
+    "open.now": {
+      "fill": "@needs/7",
+      "radius": 6,
+      "padX": 9,
+      "padY": 7
+    },
+    "open.checks": {
+      "border": "@review/35",
+      "radius": 6,
+      "padX": 9,
+      "padY": 7
+    },
+    "form.run": {
+      "size": 14,
+      "weight": 600,
+      "leading": 145,
+      "fill": "@running/7",
+      "radius": 4
+    },
+    "form.field": {
+      "size": 14,
+      "height": 32
+    },
+    "newtask": {
+      "size": 14,
+      "weight": 650,
+      "padX": 11,
+      "padY": 6
+    },
+    "role.guide": {
+      "size": 14,
+      "leading": 142
+    },
+    "content": {
+      "padX": 12,
+      "padY": 12,
+      "gap": 12
+    },
+    "group": {
+      "size": 15,
+      "weight": 700,
+      "text": "@title",
+      "icon": 17
+    },
+    "card": {
+      "padX": 12,
+      "padY": 11,
+      "gap": 7,
+      "border": "@line/55"
+    },
+    "card:needs": {
+      "border": "@needs/53",
+      "fill": "#FFFAEF"
+    },
+    "card:hover": {
+      "fill": "#EEF8F4",
+      "border": "@accent/70"
+    },
+    "card:selected": {
+      "fill": "#DEF3E9",
+      "border": "@focus"
+    },
+    "card.title": {
+      "size": 16,
+      "weight": 700,
+      "leading": 136
+    },
+    "card.step": {
+      "size": 14,
+      "leading": 146,
+      "lines": 10
+    },
+    "card.place": {
+      "size": 12
+    },
+    "card.worktree": {
+      "size": 12
+    },
+    "card.buttons": {
+      "gap": 4
+    },
+    "card.button": {
+      "size": 13,
+      "padX": 4
+    },
+    "form.title": {
+      "size": 17,
+      "weight": 700
+    },
+    "form.prompt": {
+      "border": "@accent",
+      "radius": 8
+    },
+    "form.options": {
+      "padY": 4
+    },
+    "open.buttons": {
+      "gap": 6
+    }
+  },
+  "place": {
+    "open.head": [
+      "open.top",
+      "open.title",
+      "open.session",
+      "open.meta"
+    ],
+    "role.tools": [
+      "newtask",
+      "role.filters",
+      "accounts",
+      "role.find"
+    ],
+    "starter": [
+      [
+        "card.title",
+        "card.age"
+      ],
+      [
+        "card.step"
+      ],
+      [
+        "card.agent",
+        "card.place",
+        "card.worktree",
+        "card.chip"
+      ],
+      [
+        "card.main",
+        "card.peek",
+        "card.stop",
+        "card.more"
+      ],
+      [
+        "card.agents"
+      ]
+    ],
+    "open.body": [
+      "open.now",
+      "open.goal",
+      "open.reply",
+      "open.checks",
+      "open.work",
+      "open.run",
+      "open.activityStrip",
+      "open.terminal",
+      "open.pr",
+      "open.todos",
+      "open.turns",
+      "open.prompts",
+      "open.activity",
+      "open.timeline",
+      "open.delegation",
+      "open.details"
+    ]
+  }
+}

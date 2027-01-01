@@ -625,7 +625,7 @@ fn ultracode_reaches_a_claude_start_as_the_user_set_it() {
         (&["add", "--provider", "codex", "--ultracode", "on", "Codex"][..], &[][..], "Claude Code's own"),
         (&["add", "--provider", "claude", "--ultracode", "max", "Word"][..], &[][..], "one of: on, off"),
         (&["add", "--provider", "claude", "--ultracode", "on", "Subtask"][..], &session[..], "Only the user"),
-        (&["edit", "1", "--ultracode", "on"][..], &session[..], "Only the user"),
+        (&["edit", "3", "--ultracode", "on"][..], &session[..], "this session's own task"),
     ] {
         let stderr = err_with(&dir, args, env);
         assert!(stderr.contains(why), "{args:?} stderr: {stderr}");

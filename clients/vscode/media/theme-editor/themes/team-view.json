@@ -1,0 +1,351 @@
+{
+  "version": 2,
+  "name": "Team View",
+  "properties": {
+    "boardBackground": "#101629",
+    "columnBackground": "#111A30",
+    "cardBackground": "#1B2540",
+    "popupBackground": "#202C49",
+    "inputBackground": "#101A30",
+    "text": "#E0E8FC",
+    "mutedText": "#B2C1DE",
+    "titleText": "#FAFCFF",
+    "link": "#90D6FF",
+    "border": "#516482",
+    "accent": "#79E4D0",
+    "accentText": "#062C2C",
+    "accentHover": "#ACF2E1",
+    "hoverBackground": "#283958",
+    "selectionBackground": "#2F4367",
+    "focus": "#FFDF7C",
+    "error": "#FFA9AF",
+    "needsYou": "#FFCB77",
+    "review": "#D6B6FF",
+    "running": "#84D1FF",
+    "queued": "#B9C9E6",
+    "done": "#97D5BC",
+    "claude": "#FFB99B",
+    "codex": "#9CD6FF",
+    "grok": "#A3E4BC",
+    "antigravity": "#D1BCFF",
+    "fontFamily": "\"Segoe UI\", system-ui, sans-serif",
+    "scale": 100,
+    "density": "comfortable",
+    "statusStripeWidth": 4,
+    "providerEdgeWidth": 0,
+    "needsYouTint": 5,
+    "borderWidth": 1,
+    "cornerRadius": 7,
+    "part.control.decisionsMost": 2,
+    "part.card.titleLines": 3
+  },
+  "elements": {
+    "bar": {
+      "fill": "@card",
+      "border": "@line/45"
+    },
+    "card.agent": {
+      "text": "@agent",
+      "weight": 600,
+      "size": 13
+    },
+    "card.age": {
+      "text": "@muted",
+      "size": 12,
+      "weight": 500
+    },
+    "card.chip": {
+      "size": 12,
+      "weight": 500
+    },
+    "card.agents": {
+      "fill": "@running/5",
+      "padX": 6,
+      "padY": 4,
+      "radius": 5
+    },
+    "card.stop": {
+      "weight": 600,
+      "padX": 4
+    },
+    "open.title": {
+      "size": 18,
+      "weight": 700,
+      "leading": 135
+    },
+    "open.agent": {
+      "size": 13,
+      "weight": 600
+    },
+    "open.heading": {
+      "size": 13,
+      "weight": 700,
+      "text": "@title"
+    },
+    "open.quote": {
+      "size": 14,
+      "leading": 150,
+      "fill": "@input",
+      "border": "@line/35",
+      "radius": 6
+    },
+    "open.code": {
+      "size": 13,
+      "leading": 145
+    },
+    "open.goal": {
+      "fill": "@running/6",
+      "radius": 6,
+      "padX": 9,
+      "padY": 7
+    },
+    "open.now": {
+      "fill": "@needs/7",
+      "radius": 6,
+      "padX": 9,
+      "padY": 7
+    },
+    "open.checks": {
+      "border": "@review/35",
+      "radius": 6,
+      "padX": 9,
+      "padY": 7
+    },
+    "form.run": {
+      "size": 14,
+      "weight": 600,
+      "leading": 145,
+      "fill": "@running/7",
+      "radius": 4
+    },
+    "form.field": {
+      "size": 13,
+      "height": 30
+    },
+    "newtask": {
+      "size": 14,
+      "weight": 650,
+      "padX": 11,
+      "padY": 6
+    },
+    "agent": {
+      "padX": 5,
+      "padY": 6,
+      "gap": 4,
+      "border": "@agent/50"
+    },
+    "agent.head": {
+      "gap": 3
+    },
+    "agent.name": {
+      "size": 12,
+      "weight": 650,
+      "text": "@agent"
+    },
+    "agent.room": {
+      "size": 11,
+      "weight": 500
+    },
+    "agent.live": {
+      "size": 11,
+      "weight": 650,
+      "padX": 4,
+      "padY": 1
+    },
+    "agent.meter": {
+      "height": 5
+    },
+    "decisions": {
+      "padX": 8,
+      "padY": 8,
+      "gap": 6,
+      "fill": "@needs/7",
+      "border": "@needs/42"
+    },
+    "decisions.title": {
+      "size": 14,
+      "weight": 650
+    },
+    "decision": {
+      "padX": 8,
+      "padY": 8,
+      "border": "@needs/25"
+    },
+    "decision.buttons": {
+      "gap": 3
+    },
+    "card.button": {
+      "size": 12,
+      "padX": 4
+    },
+    "decision.title": {
+      "size": 14,
+      "weight": 650
+    },
+    "decision.text": {
+      "size": 14,
+      "leading": 145,
+      "lines": 10
+    },
+    "column.title": {
+      "size": 14,
+      "weight": 650,
+      "icon": 17
+    },
+    "col.active": {
+      "share": 118
+    },
+    "col.review": {
+      "share": 102
+    },
+    "col.queued": {
+      "share": 88
+    },
+    "card": {
+      "gap": 6,
+      "padX": 10,
+      "padY": 9,
+      "border": "@line/60",
+      "shadow": {
+        "x": 3,
+        "y": 0,
+        "blur": 0,
+        "spread": 0,
+        "inset": true,
+        "color": "@status"
+      }
+    },
+    "card:hover": {
+      "border": "@status"
+    },
+    "card:selected": {
+      "border": "@focus"
+    },
+    "card.title": {
+      "size": 15,
+      "weight": 650,
+      "leading": 135
+    },
+    "card.id": {
+      "size": 12,
+      "text": "@muted"
+    },
+    "card.perm": {
+      "size": 12,
+      "weight": 600
+    },
+    "card.account": {
+      "size": 12,
+      "text": "@muted"
+    },
+    "card.line": {
+      "size": 13,
+      "leading": 140,
+      "text": "@text"
+    },
+    "card.said": {
+      "size": 13,
+      "leading": 142
+    },
+    "card.track": {
+      "height": 6
+    },
+    "card.kids": {
+      "gap": 6
+    },
+    "subtask": {
+      "padX": 4,
+      "padY": 5,
+      "gap": 4
+    },
+    "open.run": {
+      "fill": "@running/6",
+      "radius": 6,
+      "padX": 7,
+      "padY": 7
+    },
+    "open.delegation": {
+      "border": "@line/45",
+      "radius": 6,
+      "padX": 7,
+      "padY": 6
+    },
+    "bar.counts": {
+      "weight": 600
+    }
+  },
+  "place": {
+    "open.head": [
+      "open.top",
+      "open.title",
+      "open.session",
+      "open.meta"
+    ],
+    "page.control": {
+      "top": [
+        "agents",
+        "decisions"
+      ],
+      "left": [],
+      "right": [],
+      "bottom": [
+        "recipes"
+      ]
+    },
+    "card": [
+      [
+        "card.status",
+        "card.id",
+        "card.title",
+        "card.age"
+      ],
+      [
+        "card.agent",
+        "card.effort",
+        "card.perm",
+        "card.account",
+        "card.worktree",
+        "card.chip"
+      ],
+      [
+        "card.line"
+      ],
+      [
+        "card.said"
+      ],
+      [
+        "card.progress"
+      ],
+      [
+        "card.peek",
+        "card.main",
+        "|",
+        "card.end"
+      ],
+      [
+        "card.agents"
+      ],
+      [
+        "card.kids"
+      ]
+    ],
+    "open.body": [
+      "open.now",
+      "open.goal",
+      "open.run",
+      "open.delegation",
+      "open.activityStrip",
+      "open.reply",
+      "open.checks",
+      "open.terminal",
+      "open.work",
+      "open.pr",
+      "open.todos",
+      "open.turns",
+      "open.prompts",
+      "open.activity",
+      "open.timeline",
+      "open.details"
+    ]
+  }
+}

@@ -508,7 +508,7 @@
           "default": true,
           "scope": "machine",
           "restricted": true,
-          "description": "Every task's session can open, start and stop subtasks of its own. Turn this off to keep that to yourself."
+          "description": "Every task's session can open subtasks of its own, and can type into, start, stop, change, finish and delete any other card when you ask it to, on this board and on your other boards. Turn this off to keep that to yourself."
         },
         "entomatica.checks.timeoutSeconds": {
           "type": "integer",

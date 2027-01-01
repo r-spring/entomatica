@@ -162,6 +162,7 @@ fn inspector(db: &Board, t: &Task, desk: &Desk) -> Result<Vec<Line<'static>>> {
     ];
     for opt in [
         t.pid.map(|n| format!("Process {n}")),
+        t.exit_signal.as_ref().map(|sig| format!("Killed by {sig}")),
         t.exit_code.map(|n| format!("Exit {n}")),
         (!t.account.is_empty()).then(|| format!("Account  {}", clean(&t.account))),
         t.has_checks.then(|| format!("Checks  {}", if t.checks.is_empty() { "pending" } else { &t.checks })),
