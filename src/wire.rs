@@ -3,7 +3,9 @@ use crate::{board::Endpoint, util::{hash::random_hex, redact::zeroize_string}};
 use anyhow::{bail, ensure, Context, Result};
 #[cfg(unix)]
 use interprocess::local_socket::GenericFilePath;
-use interprocess::local_socket::{prelude::*, GenericNamespaced, Listener, ListenerOptions, Stream};
+use interprocess::local_socket::{prelude::*, ConnectOptions, GenericNamespaced, Listener, ListenerOptions, Stream};
+#[cfg(windows)]
+use interprocess::ConnectWaitMode;
 use serde::{Deserialize, Serialize};
 use std::{io::{self, BufRead, BufReader, Read, Write}, sync::Arc, time::Duration};
 
@@ -373,7 +375,11 @@ pub(crate) fn connect(endpoint: &Endpoint) -> Result<Stream> {
         return Stream::connect(name).context("The session is not answering. If its owner has gone, entomatica list shows it as interrupted");
     }
     let name = endpoint.name.as_str().to_ns_name::<GenericNamespaced>().context("Invalid session pipe name")?;
-    Stream::connect(name).context("The session is not answering. If its owner has gone, entomatica list shows it as interrupted")
+    let options = ConnectOptions::new().name(name);
+    // Without a limit, Windows waits forever for a pipe that still has open ends but no listener.
+    #[cfg(windows)]
+    let options = options.wait_mode(ConnectWaitMode::Timeout(Duration::from_secs(5)));
+    options.connect_sync().context("The session is not answering. If its owner has gone, entomatica list shows it as interrupted")
 }
 
 pub fn ask(endpoint: &Endpoint, mut request: Request) -> Result<(Link, Reply)> {

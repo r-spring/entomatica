@@ -571,7 +571,7 @@ impl BusState {
     }
 
     fn stop_all(&self) {
-        self.running.store(false, Ordering::Release);
+        let first = self.running.swap(false, Ordering::AcqRel);
         let client_snapshot: Vec<Arc<ClientSession>> = self
             .clients
             .lock()
@@ -593,7 +593,10 @@ impl BusState {
             u.close_with_json(&shutdown);
         }
         self.supervisor.stop_all();
-        self.wake_accept();
+        // One wake ends the accept loop. After that there is no listener to connect to.
+        if first {
+            self.wake_accept();
+        }
     }
 
     fn trusted_boards(&self) -> Result<Vec<(String, PathBuf)>> {
@@ -3980,6 +3983,34 @@ mod tests {
         assert!(!valid_loopback_web_url("http://127.0.0.1:0/"));
         assert!(!valid_loopback_web_url("http://127.0.0.1:8080/bad\nline"));
         assert!(!valid_loopback_web_url("javascript:alert(1)"));
+    }
+
+    /// A Windows connect waits for a pipe that has open ends but no listener, and a client that
+    /// never reads keeps its end open. Every caller of `shutdown` must still return.
+    #[test]
+    fn a_second_shutdown_returns_while_a_client_holds_its_pipe() -> Result<()> {
+        let ep = make_endpoint()?;
+        let mut server = BusServer::start(Endpoint { name: ep.name.clone(), token: ep.token.clone() })?;
+        let mut ui = Link::new(wire::connect(&ep)?);
+        let hello = send_rpc(
+            &mut ui,
+            &json!({
+                "id": "h1",
+                "method": "hello",
+                "params": { "protocol": 2, "token": ep.token, "addon_id": UI_HOST_ID, "role": "ui_host", "version": "1", "nonce": "n1" }
+            }),
+        )?;
+        assert_eq!(hello["result"]["ui_host"], true);
+        let (done, finished) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            server.shutdown();
+            server.shutdown();
+            let _ = done.send(());
+        });
+        let returned = finished.recv_timeout(Duration::from_secs(20));
+        drop(ui);
+        assert!(returned.is_ok(), "the second shutdown waited for a listener that had gone");
+        Ok(())
     }
 
     #[test]
