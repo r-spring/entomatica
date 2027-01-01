@@ -744,22 +744,47 @@ fn a_run_that_cannot_be_right_queues_nothing() {
     assert!(queued(&project).is_empty());
 }
 
-// They never held a task back, so they are gone. A plan that still has them runs, and says so.
 #[test]
-fn a_plan_with_the_old_limits_still_runs_and_is_told_they_do_nothing() {
+fn resource_and_plan_limits_reach_the_queue() {
     let (_temp, project) = board_with(&json!({
-        "v": 1, "name": "Ship it", "review": "model", "provider": "claude", "max_running": 1, "resources": { "gpu": 1 },
+        "v": 1, "name": "Ship it", "review": "model", "provider": "claude",
+        "max_running": 2, "resources": { "gpu": 1 },
+        "memory": {"reserve_mib":4096,"per_task_mib":1024},
         "steps": [
-            { "id": "one", "title": "One", "goal": "Begin", "resources": ["gpu"] },
-            { "id": "two", "title": "Two", "goal": "Go on", "resources": ["gpu"] }
+            { "id":"one", "title":"One", "goal":"Begin", "resources":["gpu"] },
+            { "id":"two", "title":"Two", "goal":"Continue", "resources":["gpu"] },
+            { "id":"three", "title":"Three", "goal":"Finish" }
         ]
     }));
-    let shown = said(&project, &["plans", "preview", "ship.plan.json"]);
-    assert!(shown.contains("\"max_running\" and \"resources\" do nothing"), "{shown}");
     let plan: serde_json::Value = serde_json::from_str(&said(&project, &["plans", "preview", "ship.plan.json", "--json"])).unwrap();
-    assert_eq!(plan["waves"], json!([["one", "two"]]));
+    assert_eq!(plan["waves"], json!([["one"], ["two","three"]]));
     said(&project, &["plans", "run", &approved(&project, &[])]);
-    assert_eq!(queued(&project).len(), 2);
+    let tasks = queued(&project);
+    assert_eq!(tasks.len(),3);
+    assert_eq!(tasks[1][6],"1");
+    assert_eq!(tasks[2][6],"1");
+    let db = rusqlite::Connection::open(project.join(".entomatica/board.sqlite3")).unwrap();
+    let n: u32 = db.query_row("SELECT count(*) FROM facts WHERE key='plan.memory' AND json_extract(value,'$.per_task_mib')=1024", [], |r| r.get(0)).unwrap();
+    assert_eq!(n,3);
+}
+
+#[test]
+fn large_inputs_and_expansion() {
+    let paths = (0..110).map(|i| format!("src/item-{i}")).collect::<Vec<_>>();
+    let mut steps = (0..50).map(|i| json!({"id":format!("s{i}"),"title":"Task","goal":"Work"})).collect::<Vec<_>>();
+    steps[0]["reads"] = json!(paths);
+    let mut raw = json!({"v":2,"name":"Large","review":"model","permission":"edits",
+                         "reusable":true,"inputs":{},"steps":steps});
+    assert!(parse(&raw.to_string()).is_ok());
+    raw["memory"] = json!({"reserve_mib": 1,"per_task_mib": 0});
+    assert!(parse(&raw.to_string()).is_err());
+    let (_temp, project) = board_with(&json!({
+        "v":1,"name":"Batch","review":"model","max_running":1,
+        "vars":{"items":(0..110).map(|n|n.to_string()).collect::<Vec<_>>().join(",")},
+        "steps":[{"id":"work","title":"Work {{item}}","goal":"Handle {{item}}","each":"items"}]
+    }));
+    let result: serde_json::Value = serde_json::from_str(&said(&project, &["plans","preview","ship.plan.json","--json"])).unwrap();
+    assert_eq!(result["waves"].as_array().unwrap().len(),110);
 }
 
 #[test]

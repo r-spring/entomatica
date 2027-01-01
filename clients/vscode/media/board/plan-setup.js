@@ -9,7 +9,7 @@
   const NOTHING = { provider: 'Choose an agent', account: 'This computer’s sign-in', model: 'Its own default', effort: 'Its own default', permission: 'Its own default' };
   const OWN = '\u0001own';
   const STEP_ID_RE = /^[a-z0-9][a-z0-9-]{0,29}$/, CONTROL_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/, NEWLINE_RE = /[\r\n]/;
-  const VAR_CAP = 2000, MAX_EACH = 20;
+  const VAR_CAP = 2000, MAX_EACH = 128;
   const DELEGATION_MAX = { open: 32, total: 1000, depth: 8, running: 32 };
   const DEFAULT_DELEGATION = Object.freeze({ open: 4, total: 100, depth: 4, running: 4 });
   const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
@@ -550,6 +550,13 @@
       const order = Array.isArray(previewData?.order) ? previewData.order : specs.map((s) => s.key);
       const byKey = new Map(specs.map((s) => [s.key, s])), tasks = order.map((k) => byKey.get(k)).filter(Boolean), kids = [];
       if (tasks.length) {
+        const plan = previewData.plan || {};
+        if (plan.max_running || Object.keys(plan.resources || {}).length) {
+          kids.push(h('p', { text: 'The task list includes concurrency and resource dependencies. The board slot limit also applies.' }));
+        }
+        if (plan.memory) {
+          kids.push(h('p', { text: `Before each start, keep ${plan.memory.reserve_mib} MiB free plus ${plan.memory.per_task_mib} MiB per task. Running processes can still grow.` }));
+        }
         kids.push(h('h3', { text: `${plural(tasks.length, 'task')} it adds` }), h('ol', { cls: 'plan-setup-tasks' }, tasks.map((s) => {
           const waits = (s.after || []).map((k) => byKey.get(k)?.title || k);
           return h('li', {}, h('details', {},

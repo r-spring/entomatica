@@ -324,7 +324,9 @@ A plan is one JSON file that lists steps, each a task of its own. Plans are kept
 
 - Each task is checked as `add` checks one, and its account must be on `account list`. When one cannot be added, or has no agent, none is.
 - A version 2 plan with `"reusable": false` moves to `.entomatica/plans/archive/` when the last of its tasks is done. Every other plan stays on the list for another run.
-- A `max_running` or `resources` that an older plan has does nothing: how many tasks run at once is the board's own number of slots, and `after` keeps one step from running beside another.
+- A plan may have 256 steps and expand into 1,024 cards. Each list input accepts 128 items. Each step accepts 512 paths per reads, files or avoid list. The plan file must still fit within 1 MiB.
+- Use `"max_running": 4` to limit a run to four concurrent cards. Declare named capacities at the top, for example `"resources": {"gpu": 1}`, then request them on steps with `"resources": ["gpu"]`. The preview and queued cards use the same extra dependencies. A blocked predecessor can leave a slot idle. Pools apply within a run. The board slot limit still applies across runs.
+- Set `"memory": {"reserve_mib": 8192, "per_task_mib": 2048}` to check memory before each start. Admission requires available memory for the largest reserve plus the allowances of all starting and running budgeted tasks on this board and the new task. Windows checks RAM and commit headroom. Linux checks available RAM, strict commit limits and applicable cgroup v2 limits. An unavailable reading holds the start. Retry when memory is available. Existing processes can still grow. The check does not impose an operating system memory limit.
 
 ## Saved prompts
 

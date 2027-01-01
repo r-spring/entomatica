@@ -40,3 +40,6 @@ id_ed25519
 
 # Tool output from browser checks
 .playwright-mcp/
+
+# Local editor workspace
+/[Ee]ntomatica.code-workspace
