@@ -396,11 +396,6 @@ pub fn validate(raw: &Value) -> Result<Plan, Vec<String>> {
     let known: Vec<&str> = vars.keys().chain(inputs.keys()).map(String::as_str).collect();
     let mut steps = Vec::with_capacity(raw_steps.len());
     for (i, raw_s) in raw_steps.iter().enumerate() { if let Some(step) = validate_step(i, raw_s, v, review, &known, &steps, &mut e) { steps.push(step); } }
-    for step in &steps {
-        for key in &step.resources {
-            if !resources.contains_key(key) { e.push(format!("Step {} uses undeclared resource {key:?}.",step.id)); }
-        }
-    }
     if e.0.is_empty() {
         let tasks: Vec<dag::Task> = steps.iter().map(|s| dag::Task { id: s.id.clone(), after: s.after.clone() }).collect();
         if let Err(err) = dag::Dag::new(&tasks) { e.push(err.to_string()); }
@@ -537,7 +532,7 @@ fn expand(plan: &Plan, values: &Values) -> Result<Vec<Card>, Vec<String>> {
         for id in graph.order() {
             let card = &mut cards[positions[id]];
             let global = plan.max_running.map(|n| ("",n));
-            let pools = plan.steps[card.step].resources.iter().map(|key| (key.as_str(),plan.resources[key]));
+            let pools = plan.steps[card.step].resources.iter().filter_map(|key| Some((key.as_str(),*plan.resources.get(key)?)));
             for (key,n) in global.into_iter().chain(pools) {
                 let history = uses.entry(key).or_default();
                 if let Some(prev) = history.len().checked_sub(n).and_then(|i| history.get(i)) {
@@ -897,6 +892,11 @@ impl Preview {
         let _ = writeln!(out, "The steps of one wave can run side by side. The board runs as many as it has free slots.");
         if p.max_running.is_some() || !p.resources.is_empty() {
             let _ = writeln!(out, "Concurrency and resource limits are included in the dependencies.");
+        }
+        // Older plans name resources on their steps only, as the plan-first instructions once showed.
+        let undeclared: std::collections::BTreeSet<&str> = p.steps.iter().flat_map(|s| &s.resources).filter(|k| !p.resources.contains_key(*k)).map(String::as_str).collect();
+        if !undeclared.is_empty() {
+            let _ = writeln!(out, "No limit for: {}. Steps name it, but the plan's own \"resources\" gives it no capacity.", undeclared.into_iter().collect::<Vec<_>>().join(", "));
         }
         if let Some(m) = p.memory {
             let _ = writeln!(out, "Memory admission: keep {} MiB free plus {} MiB per active plan task. This is checked at launch, not a process memory cap.",m.reserve_mib,m.per_task_mib);

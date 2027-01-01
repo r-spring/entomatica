@@ -768,6 +768,25 @@ fn resource_and_plan_limits_reach_the_queue() {
     assert_eq!(n,3);
 }
 
+// The plan-first instructions once showed steps with resources that the plan did not declare.
+#[test]
+fn an_undeclared_resource_limits_nothing_and_the_preview_says_so() {
+    let (_temp, project) = board_with(&json!({
+        "v": 1, "name": "Ship it", "review": "model", "provider": "claude", "resources": { "disk": 1 },
+        "steps": [
+            { "id": "one", "title": "One", "goal": "Begin", "resources": ["gpu", "disk"] },
+            { "id": "two", "title": "Two", "goal": "Go on", "resources": ["gpu"] },
+            { "id": "three", "title": "Three", "goal": "Finish", "resources": ["disk"] }
+        ]
+    }));
+    let shown = said(&project, &["plans", "preview", "ship.plan.json"]);
+    assert!(shown.contains("No limit for: gpu."), "{shown}");
+    let plan: serde_json::Value = serde_json::from_str(&said(&project, &["plans", "preview", "ship.plan.json", "--json"])).unwrap();
+    assert_eq!(plan["waves"], json!([["one", "two"], ["three"]]));
+    said(&project, &["plans", "run", &approved(&project, &[])]);
+    assert_eq!(queued(&project).len(), 3);
+}
+
 #[test]
 fn large_inputs_and_expansion() {
     let paths = (0..110).map(|i| format!("src/item-{i}")).collect::<Vec<_>>();
