@@ -709,6 +709,12 @@ fn lose_runs(tx: &Connection, id: u32) -> Result<()> {
 enum TicketReset<'a> { Delete, Issue(&'a str), ClaimedEmpty }
 
 fn reset_for_attempt(tx: &Connection, id: u32, attempt: u32, event: &str, ticket: TicketReset<'_>) -> Result<()> {
+    if let Some(raw) = fact(tx, id, "plan.memory")? {
+        let policy = serde_json::from_str(&raw).context("Invalid plan memory budget")?;
+        let active = query_vec(tx, "SELECT f.value FROM facts f JOIN tasks t ON t.id=f.task WHERE f.key='plan.memory' AND t.state IN ('starting','running') AND t.id<>?1", [id], |r| r.get::<_,String>(0))?;
+        let budgets = active.iter().map(|s| serde_json::from_str(s)).collect::<serde_json::Result<Vec<_>>>()?;
+        crate::plan_memory::admit(policy, &budgets)?;
+    }
     tx.execute(&format!("UPDATE tasks SET state='starting',attempt=?1,updated=unixepoch(),pid=NULL,exit_code=NULL,attention='',line='',stopped=0,{FRESH} WHERE id=?2"), params![attempt, id])?;
     tx.execute("DELETE FROM endpoints WHERE task=?1", [id])?;
     match ticket {
@@ -1195,6 +1201,11 @@ impl Board {
     }
 
     pub fn add(&mut self, title: Option<&str>, named: bool, isolated: bool, f: &Fields) -> Result<u32> {
+        self.add_with_memory(title, named, isolated, f, None)
+    }
+
+    pub(crate) fn add_with_memory(&mut self, title: Option<&str>, named: bool, isolated: bool, f: &Fields,
+        memory: Option<crate::plans::MemoryBudget>) -> Result<u32> {
         let named = named && title.is_some();
         let title = match title { Some(t) => one_line(t, "title")?, None => prompt_title(f.prompt.as_deref().unwrap_or_default()) };
         ensure!(!title.is_empty(), "Supply a one-line title");
@@ -1231,6 +1242,7 @@ impl Board {
             if let Some(orch) = &agy_orch { set_fact(tx, id, "agy.orchestrator", &orch.to_string())?; }
             if let Some(checks) = f.checks.as_ref().filter(|c| !c.is_empty()) { set_fact_json(tx, id, "checks", checks)?; }
             if let Some(src) = &f.source { set_fact(tx, id, "source", src)?; }
+            if let Some(policy) = memory { set_fact_json(tx, id, "plan.memory", &policy)?; }
             if !ultracode.is_empty() { set_fact(tx, id, "ultracode", &ultracode)?; }
             if !named { set_fact(tx, id, "untitled", "1")?; }
             let deliver = every(tx)?;

@@ -13,9 +13,9 @@ pub type HashFn = fn(&[u8]) -> String;
 pub type Values = BTreeMap<String, InputValue>;
 pub type Checks = BTreeMap<String, Check>;
 
-pub const MAX_STEPS: usize = 40;
-pub const MAX_CARDS: usize = 100;
-pub const MAX_EACH: usize = 20;
+pub const MAX_STEPS: usize = 256;
+pub const MAX_CARDS: usize = 1024;
+pub const MAX_EACH: usize = 128;
 pub const VAR_CAP: usize = 2000;
 pub const MAX_PLAN_BYTES: u64 = 1 << 20;
 pub const MAX_INPUT_BYTES: u64 = 50 << 20;
@@ -25,8 +25,7 @@ pub const MOST_DEPTH: u32 = 8;
 pub const MOST_RUNNING: u32 = 32;
 pub const DEFAULT_DELEGATION: Delegation = Delegation { open: 4, total: 100, depth: 4, running: 4 };
 pub const DEFAULT_REPLY: &str = "the commit id, what changed, and anything left undone";
-// "resources" and "max_running" are what older plans have: they never held a task back, and are passed over.
-const TOP: &[&str] = &["v", "name", "about", "review", "provider", "account", "model", "effort", "permission", "vars", "inputs", "reusable", "resources", "max_running", "steps"];
+const TOP: &[&str] = &["v", "name", "about", "review", "provider", "account", "model", "effort", "permission", "vars", "inputs", "reusable", "resources", "max_running", "memory", "steps"];
 const STEP: &[&str] = &["id", "title", "goal", "source", "files", "avoid", "checks", "reply", "after", "each", "as", "provider", "account", "model", "effort", "permission", "resources", "reads", "may_open", "delegation"];
 const LIMITS: &[&str] = &["open", "total", "depth", "running"];
 const SUBDIRS: [&str; 2] = ["shared", "private"];
@@ -53,6 +52,7 @@ fn no(b: &bool) -> bool { !*b }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Step {
     pub id: String, pub title: String, pub goal: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")] pub resources: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")] pub source: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")] pub files: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")] pub avoid: Vec<String>,
@@ -84,9 +84,17 @@ pub struct Plan {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")] pub vars: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")] pub inputs: BTreeMap<String, Input>,
     #[serde(skip_serializing_if = "Option::is_none")] pub reusable: Option<bool>,
-    /// It has "resources" or "max_running", which do nothing.
-    #[serde(skip)] pub old_limits: bool,
+    #[serde(skip_serializing_if = "Option::is_none")] pub max_running: Option<usize>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")] pub resources: BTreeMap<String, usize>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub memory: Option<MemoryBudget>,
     pub steps: Vec<Step>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryBudget {
+    pub reserve_mib: u32,
+    pub per_task_mib: u32,
 }
 
 impl Plan {
@@ -286,9 +294,10 @@ impl<'a> Obj<'a> {
     }
     fn list(&self, e: &mut Errs, k: &str) -> Vec<String> {
         let Some(v) = self.map.get(k) else { return Vec::new() };
-        match v.as_array().filter(|a| a.len() <= 20 && a.iter().all(|x| x.as_str().is_some_and(|s| !s.trim().is_empty() && s.len() <= 200 && !control(s, true)))) {
+        let limit = match k { "reads" | "files" | "avoid" => 512, "after" => MAX_STEPS, _ => 20 };
+        match v.as_array().filter(|a| a.len() <= limit && a.iter().all(|x| x.as_str().is_some_and(|s| !s.trim().is_empty() && s.len() <= 200 && !control(s, true)))) {
             Some(a) => a.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
-            None => { e.push(format!("{} must be a list of up to 20 names or paths, each one line.", self.label(k))); Vec::new() }
+            None => { e.push(format!("{} must be a list of up to {limit} names or paths, each one line.", self.label(k))); Vec::new() }
         }
     }
     fn flag(&self, e: &mut Errs, k: &str) -> Option<bool> {
@@ -348,7 +357,7 @@ pub fn validate(raw: &Value) -> Result<Plan, Vec<String>> {
                 };
                 let default = def.get("default").and_then(|x| {
                     let ok = input_value(x).filter(|val| value_ok(kind, val));
-                    if ok.is_none() { e.push(format!("Input \"{k}\" has a default that is not a valid {}.", if kind == InputKind::List { "list of up to 20 nonblank texts" } else { "text" })); }
+                    if ok.is_none() { e.push(format!("Input \"{k}\" has a default that is not a valid {}.", if kind == InputKind::List { "list of up to 128 nonblank texts" } else { "text" })); }
                     ok
                 });
                 inputs.insert(k.clone(), Input { kind, required, default });
@@ -361,20 +370,43 @@ pub fn validate(raw: &Value) -> Result<Plan, Vec<String>> {
         if reusable.is_none() && !r.contains_key("reusable") { e.push("v2 requires an explicit \"reusable\": true or false."); }
         if !r.contains_key("permission") { e.push("v2 requires an explicit worker \"permission\"."); }
     }
-    let old_limits = r.contains_key("resources") || r.contains_key("max_running")
-        || r.get("steps").and_then(Value::as_array).is_some_and(|steps| steps.iter().any(|s| s.get("resources").is_some()));
+    let max_running = r.get("max_running").and_then(|v| v.as_u64()).and_then(|n| usize::try_from(n).ok())
+        .filter(|n| (1..=MAX_CARDS).contains(n));
+    if r.contains_key("max_running") && max_running.is_none() {
+        e.push(format!("max_running must be an integer from 1 to {MAX_CARDS}."));
+    }
+    let mut resources = BTreeMap::new();
+    if let Some(value) = r.get("resources") {
+        let map = value.as_object().ok_or_else(|| vec!["resources must map names to capacities.".to_owned()])?;
+        for (key, count) in map {
+            let cap = count.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|n| (1..=MAX_CARDS).contains(n));
+            if let Some(n) = cap.filter(|_| !key.trim().is_empty() && key.len() <= 200 && !control(key, true)) {
+                resources.insert(key.clone(), n);
+            } else { e.push(format!("Invalid resource name or capacity for {key:?}.")); }
+        }
+    }
+    let memory = r.get("memory").and_then(|v| serde_json::from_value::<MemoryBudget>(v.clone()).ok())
+        .filter(|m| m.per_task_mib > 0 && m.reserve_mib > 0);
+    if r.contains_key("memory") && memory.is_none() {
+        e.push("memory requires positive integer reserve_mib and per_task_mib.".to_owned());
+    }
     let Some(raw_steps) = r.get("steps").and_then(Value::as_array).filter(|a| !a.is_empty() && a.len() <= MAX_STEPS) else {
         e.push(format!("\"steps\" must be a list of 1 to {MAX_STEPS} steps.")); return Err(e.0);
     };
     let known: Vec<&str> = vars.keys().chain(inputs.keys()).map(String::as_str).collect();
     let mut steps = Vec::with_capacity(raw_steps.len());
     for (i, raw_s) in raw_steps.iter().enumerate() { if let Some(step) = validate_step(i, raw_s, v, review, &known, &steps, &mut e) { steps.push(step); } }
+    for step in &steps {
+        for key in &step.resources {
+            if !resources.contains_key(key) { e.push(format!("Step {} uses undeclared resource {key:?}.",step.id)); }
+        }
+    }
     if e.0.is_empty() {
         let tasks: Vec<dag::Task> = steps.iter().map(|s| dag::Task { id: s.id.clone(), after: s.after.clone() }).collect();
         if let Err(err) = dag::Dag::new(&tasks) { e.push(err.to_string()); }
     }
     if !e.0.is_empty() { return Err(e.0); }
-    Ok(Plan { v, name, about, review, provider, account, model, effort, permission, vars, inputs, reusable, old_limits, steps })
+    Ok(Plan { v, name, about, review, provider, account, model, effort, permission, vars, inputs, reusable, max_running, resources, memory, steps })
 }
 fn validate_step(i: usize, raw_s: &Value, v: u8, review: Review, known: &[&str], seen: &[Step], e: &mut Errs) -> Option<Step> {
     let Some(s) = raw_s.as_object() else { e.push(format!("Step {} must be an object.", i + 1)); return None; };
@@ -409,7 +441,10 @@ fn validate_step(i: usize, raw_s: &Value, v: u8, review: Review, known: &[&str],
     let iname = each.as_deref().map(|x| item_name(x, as_name.as_deref()));
     for n in used.into_iter().filter(|n| !known.contains(&n.as_str()) && iname != Some(n.as_str()) && !(each.is_some() && n == "item")) { e.push(format!("{at}: unknown variable {{{{{n}}}}}.")); }
     let (provider, [account, model, effort, permission]) = (so.agent(e), so.settings(e));
-    Some(Step { id: id.to_owned(), title, goal, source, files, avoid, checks, reply, after, each, as_name, provider, account, model, effort, permission, reads, may_open, delegation })
+    let mut resources = so.list(e, "resources");
+    resources.sort();
+    resources.dedup();
+    Some(Step { resources, id: id.to_owned(), title, goal, source, files, avoid, checks, reply, after, each, as_name, provider, account, model, effort, permission, reads, may_open, delegation })
 }
 fn validate_delegation(raw: Option<&Value>, may_open: bool, at: &str, e: &mut Errs) -> Option<Delegation> {
     let Some(val) = raw else { return may_open.then_some(DEFAULT_DELEGATION); };
@@ -447,7 +482,7 @@ fn effective_values(plan: &Plan, given: &Values, e: &mut Errs) -> Values {
         let x = given.get(k).or(def.default.as_ref()).cloned().unwrap_or(match def.kind { InputKind::Text => InputValue::Text(String::new()), InputKind::List => InputValue::List(Vec::new()) });
         let x = match (def.kind, x) { (InputKind::List, InputValue::Text(t)) => InputValue::List(items(&t).into_iter().map(str::to_owned).collect()), (_, x) => x };
         let empty = match &x { InputValue::Text(s) => s.trim().is_empty(), InputValue::List(l) => l.is_empty() };
-        if !value_ok(def.kind, &x) { e.push(format!("Input \"{k}\" must be {}.", if def.kind == InputKind::List { "a list of up to 20 nonblank texts" } else { "text of up to 2000 characters" })); }
+        if !value_ok(def.kind, &x) { e.push(format!("Input \"{k}\" must be {}.", if def.kind == InputKind::List { "a list of up to 128 nonblank texts" } else { "text of up to 2000 characters" })); }
         else if def.required && empty { e.push(format!("Required input \"{k}\" is empty.")); }
         else { out.insert(k.clone(), x); }
     }
@@ -468,6 +503,9 @@ fn expand(plan: &Plan, values: &Values) -> Result<Vec<Card>, Vec<String>> {
         };
         if entries.is_empty() { e.push(format!("Step \"{}\": its each list is empty.", s.id)); continue; }
         if entries.len() > MAX_EACH { e.push(format!("Step \"{}\": its each list has {} items; at most {MAX_EACH}.", s.id, entries.len())); continue; }
+        if entries.len() > MAX_CARDS - cards.len() {
+            return Err(vec![format!("A run may have at most {MAX_CARDS} cards.")]);
+        }
         let (iname, mut keys) = (s.each.as_deref().map(|x| item_name(x, s.as_name.as_deref())), Vec::with_capacity(entries.len()));
         for (i, item) in entries.into_iter().enumerate() {
             let (pair, mut misuse) = (iname.zip(item), None);
@@ -486,9 +524,29 @@ fn expand(plan: &Plan, values: &Values) -> Result<Vec<Card>, Vec<String>> {
         }
         keys_of.insert(s.id.as_str(), keys);
     }
-    if cards.len() > MAX_CARDS { e.push(format!("This plan makes {} cards; a run may have at most {MAX_CARDS}.", cards.len())); }
     if !e.0.is_empty() { return Err(e.0); }
     for c in &mut cards { c.after = plan.steps[c.step].after.iter().flat_map(|a| keys_of.get(a.as_str()).cloned().unwrap_or_default()).collect(); }
+    if plan.max_running.is_some() || !plan.resources.is_empty() {
+        // Follow the original DAG even for forward references. Each pool
+        // becomes N dependency chains shared by preview and actual launches.
+        let graph = dag::Dag::new(&cards.iter().map(|c| dag::Task {
+            id: c.key.clone(), after: c.after.clone(),
+        }).collect::<Vec<_>>()).map_err(|err| vec![err.to_string()])?;
+        let positions: HashMap<String,usize> = cards.iter().enumerate().map(|(i,c)| (c.key.clone(),i)).collect();
+        let mut uses = HashMap::<&str,Vec<String>>::new();
+        for id in graph.order() {
+            let card = &mut cards[positions[id]];
+            let global = plan.max_running.map(|n| ("",n));
+            let pools = plan.steps[card.step].resources.iter().map(|key| (key.as_str(),plan.resources[key]));
+            for (key,n) in global.into_iter().chain(pools) {
+                let history = uses.entry(key).or_default();
+                if let Some(prev) = history.len().checked_sub(n).and_then(|i| history.get(i)) {
+                    if !card.after.contains(prev) { card.after.push(prev.clone()); }
+                }
+                history.push(card.key.clone());
+            }
+        }
+    }
     Ok(cards)
 }
 
@@ -745,7 +803,7 @@ pub fn plan_first_instructions(plan_name: &str, main_plans_dir: &Path) -> String
     format!(
         "Plan first. Do not do this task yet: do not change project files, run builds or commit. Your job is to write a plan that the user reads, approves and runs later.\n\n\
          Write exactly one new plan file:\n  {}\nIt goes in the main checkout's plans folder even when you work in a worktree, so the board lists it at once. Never replace an existing plan; if that name is taken, add -2 to it.\n\n\
-         The file is one JSON object:\n{{ \"v\": 1, \"name\": \"{name}\", \"about\": \"one line\", \"review\": \"checks\",\n  \"steps\": [ {{ \"id\": \"lowercase-id\", \"title\": \"short title\", \"goal\": \"what done looks like\", \"files\": [\"paths it works in\"], \"avoid\": [\"paths it must not touch\"], \"checks\": [\"check names\"], \"after\": [\"ids it waits for\"], \"resources\": [\"gpu\"] }} ] }}\n\n\
+         The file is one JSON object:\n{{ \"v\": 1, \"name\": \"{name}\", \"about\": \"one line\", \"review\": \"checks\",\n  \"resources\": {{ \"gpu\": 1 }}, \"steps\": [ {{ \"id\": \"lowercase-id\", \"title\": \"short title\", \"goal\": \"what done looks like\", \"files\": [\"paths it works in\"], \"avoid\": [\"paths it must not touch\"], \"checks\": [\"check names\"], \"after\": [\"ids it waits for\"], \"resources\": [\"gpu\"] }} ] }}\n\n\
          Rules:\n- Ids are lowercase letters, digits and -, up to 30 characters. At most {MAX_STEPS} steps, each small enough for one session.\n\
          - \"after\" names steps that must finish first. Steps must never wait for each other in a circle.\n\
          - \"checks\" are names from .entomatica/checks.json. With \"review\": \"checks\" every step needs at least one; use \"review\": \"model\" when a reviewer model should read each step instead.\n\
@@ -837,7 +895,12 @@ impl Preview {
         let _ = writeln!(out, "Review: {}", match p.review { Review::Checks => "the board accepts a step when its checks pass.", Review::Model => "a reviewer model reads each finished step before it is merged." });
         if let Some(r) = p.reusable { let _ = writeln!(out, "Reusable: {r}."); }
         let _ = writeln!(out, "The steps of one wave can run side by side. The board runs as many as it has free slots.");
-        if p.old_limits { let _ = writeln!(out, "Its \"max_running\" and \"resources\" do nothing. To keep one step from running beside another, let it wait with \"after\"."); }
+        if p.max_running.is_some() || !p.resources.is_empty() {
+            let _ = writeln!(out, "Concurrency and resource limits are included in the dependencies.");
+        }
+        if let Some(m) = p.memory {
+            let _ = writeln!(out, "Memory admission: keep {} MiB free plus {} MiB per active plan task. This is checked at launch, not a process memory cap.",m.reserve_mib,m.per_task_mib);
+        }
         if !self.values.is_empty() {
             let shown = self.values.iter().map(|(k, x)| match x { InputValue::Text(t) => format!("{k} = {t}"), InputValue::List(l) => format!("{k} = [{}]", l.join(", ")) }).collect::<Vec<_>>().join("; ");
             let _ = writeln!(out, "Values: {shown}");
@@ -972,6 +1035,7 @@ pub struct Run {
     pub plan: String, pub name: String, pub digest: String, pub snapshot: PathBuf, pub inputs: Vec<InputCheck>,
     pub specs: Vec<LaunchSpec>, pub order: Vec<String>, pub waves: Vec<Vec<String>>,
     pub once: bool,
+    pub memory: Option<MemoryBudget>,
 }
 pub fn run_plan(project: &Path, snapshot: &Path, catalogue: &Checks, hash: HashFn) -> Result<Run> {
     let (approval, inputs) = verify_snapshot(project, snapshot, hash)?;
@@ -987,7 +1051,7 @@ pub fn run_plan(project: &Path, snapshot: &Path, catalogue: &Checks, hash: HashF
     let real = fs::canonicalize(snapshot)?;
     let copies = (plan.v == 2).then(|| real.join("inputs"));
     let (_, _, specs, order, waves) = prepare_run(&rel, &mut plan, &approval.values, approval.setup.as_ref(), |_| Ok(approval.checks.clone()), copies.as_deref())?;
-    Ok(Run { plan: rel, name: plan.name.clone(), digest: approval.digest, snapshot: real, inputs, order, waves, once: plan.reusable == Some(false), specs })
+    Ok(Run { memory: plan.memory, plan: rel, name: plan.name.clone(), digest: approval.digest, snapshot: real, inputs, order, waves, once: plan.reusable == Some(false), specs })
 }
 // --- archive ---
 #[derive(Clone, Debug, Serialize)]

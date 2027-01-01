@@ -40,6 +40,7 @@ mod look;
 mod measurement;
 mod models;
 mod panel;
+mod plan_memory;
 pub mod plans;
 pub mod pr;
 pub mod profiles;

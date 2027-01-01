@@ -2011,7 +2011,7 @@ fn cmd_plans(db: &mut Board, args: &[OsString]) -> Result<()> {
             for (spec, mut fields) in tasks {
                 let after: Vec<u32> = spec.after.iter().filter_map(|k| created.get(k).copied()).collect();
                 if !after.is_empty() { fields.after = Some(after); }
-                let id = db.add(Some(&spec.title), true, true, &fields)?;
+                let id = db.add_with_memory(Some(&spec.title), true, true, &fields, prun.memory)?;
                 db.set_fact(id, "plan.run", &prun.digest)?;
                 if prun.once { db.set_fact(id, "plan.file", &prun.plan)?; }
                 if let (true, Some(d)) = (spec.may_open, spec.delegation) {
