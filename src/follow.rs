@@ -183,6 +183,8 @@ impl Tracked<Value> {
 
 pub fn follow(db: &mut Board, backlog: u32) -> Result<u8> {
     let requests = listen();
+    // A board that cannot be marked as open is still followed.
+    let _window = db.hold_window().ok();
     let mut feed = Feed::spawn_stdout();
     let _ = run(db, backlog, &requests, &mut feed);
     Ok(0)

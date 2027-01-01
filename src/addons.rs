@@ -291,6 +291,34 @@ mod tests {
             assert_eq!(boards["result"]["boards"].as_array().map(Vec::len), Some(1));
             assert_eq!(boards["result"]["boards"][0]["board_id"], board_id);
 
+            // `active` is true only while a window holds the board or a task is really running on it.
+            let mut active = || -> Result<Value> {
+                let r = send_rpc(&mut link, &json!({ "id": "b2", "method": "boards.list", "params": {} }))?;
+                Ok(r["result"]["boards"][0]["active"].clone())
+            };
+            assert_eq!(active()?, false, "a running row whose program is gone is not work");
+            let (one, two) = (board.hold_window()?, board.hold_window()?);
+            assert_eq!(active()?, true);
+            drop(one);
+            assert_eq!(active()?, true, "a second window still shows it");
+            drop(two);
+            assert_eq!(active()?, false);
+            let session = std::fs::File::create(proj_dir.join(".entomatica").join("task-1.lock"))?;
+            session.lock()?;
+            assert_eq!(active()?, true, "a session runs on without a window");
+            drop(session);
+            board.conn().execute("UPDATE tasks SET provider='antigravity' WHERE id=1", [])?;
+            assert_eq!(board.snapshot_readonly()?.occupied, 1);
+            assert_eq!(active()?, false, "an interrupted task keeps its slot, and nothing runs");
+            board.conn().execute("UPDATE tasks SET provider='claude' WHERE id=1", [])?;
+            let format: i64 = board.conn().query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            board.conn().execute_batch("PRAGMA user_version=1")?;
+            assert_eq!(active()?, false, "a closed board in an older format is still closed");
+            let window = board.hold_window()?;
+            assert_eq!(active()?, true);
+            drop(window);
+            board.conn().execute_batch(&format!("PRAGMA user_version={format}"))?;
+
             // 5. Subscribe rejects ungranted Tier-2 topic, accepts Tier-1 topic.
             let denied = send_rpc(
                 &mut link,

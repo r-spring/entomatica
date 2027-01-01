@@ -756,19 +756,22 @@ fn settle(tx: &Connection, state: &Path, id: u32) -> Result<bool> {
     Ok(true)
 }
 
-fn probe_lock(dir: &Path, id: u32, create: bool) -> Result<Option<File>> {
-    let path = dir.join(format!("task-{id}.lock"));
+fn open_lock(path: &Path, create: bool) -> Result<Option<File>> {
     match path.symlink_metadata() {
-        Ok(m) => ensure!(m.is_file() && path.canonicalize()? == path, "Invalid session lock"),
+        Ok(m) => ensure!(m.is_file() && path.canonicalize()? == path, "Invalid lock file"),
         Err(e) if !create && e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) if !create => return Err(e.into()),
         Err(_) => {}
     }
-    let file = match OpenOptions::new().read(true).write(true).create(create).truncate(false).open(&path) {
-        Ok(f) => f,
-        Err(e) if !create && e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
-    };
+    match OpenOptions::new().read(true).write(true).create(create).truncate(false).open(path) {
+        Ok(f) => Ok(Some(f)),
+        Err(e) if !create && e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn probe_lock(dir: &Path, id: u32, create: bool) -> Result<Option<File>> {
+    let Some(file) = open_lock(&dir.join(format!("task-{id}.lock")), create)? else { return Ok(None) };
     match file.try_lock() { Ok(()) => Ok(Some(file)), Err(TryLockError::WouldBlock) => Ok(None), Err(TryLockError::Error(e)) => Err(e.into()) }
 }
 
@@ -1469,6 +1472,35 @@ impl Board {
     pub fn snapshot_readonly_with_trust(&self, trusted: bool) -> Result<Snapshot> {
         Ok(Self::snapshot_inner(&self.project, &self.state, &self.db, true, trusted)?.0)
     }
+
+    /// Mark this board as open in a window for as long as the file is kept. The system lets go of it however the process ends.
+    pub(crate) fn hold_window(&self) -> Result<File> {
+        let file = open_lock(&self.state.join("window.lock"), true)?.context("No window lock")?;
+        file.lock_shared()?;
+        Ok(file)
+    }
+
+    /// Whether a window shows the project's board. It is asked of the lock alone, so a board this version cannot read has an answer too.
+    pub(crate) fn window_open(project: &Path) -> Result<bool> {
+        // One look at a time: two at once would each take the other's lock for a window.
+        static LOOK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = LOOK.lock().unwrap_or_else(|e| e.into_inner());
+        match open_lock(&project.join(".entomatica").join("window.lock"), false)?.map(|f| f.try_lock()) {
+            Some(Err(TryLockError::Error(e))) => Err(e.into()),
+            Some(Err(TryLockError::WouldBlock)) => Ok(true),
+            Some(Ok(())) | None => Ok(false),
+        }
+    }
+
+    /// Whether a program is at work on this board. An interrupted task keeps its slot until the user settles it, so slots do not tell.
+    pub(crate) fn working(&self) -> Result<bool> {
+        Ok(self.snapshot_readonly()?.tasks.iter().any(|t| match t.state.as_str() {
+            "starting" | "running" => true,
+            "interrupted" => pid_alive_verified(t.pid, None),
+            _ => t.group == "running",
+        }))
+    }
+
     pub fn snapshot_readonly(&self) -> Result<Snapshot> {
         self.snapshot_readonly_with_trust(trusted_conn(&self.project, &self.db))
     }
