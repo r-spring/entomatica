@@ -380,7 +380,6 @@ struct ClientSession {
     grant: Mutex<CachedGrant>,
     router: Mutex<Router>,
     transport: Arc<PeerTransport>,
-    salts: Mutex<HashMap<String, [u8; 16]>>,
     web_url: Mutex<Option<String>>,
     accepted: AtomicU64,
     last_error: Mutex<Option<String>>,
@@ -482,19 +481,6 @@ impl ClientSession {
             g.checked_at = Instant::now();
         }
     }
-
-    fn salt_for(&self, board_id: &str) -> [u8; 16] {
-        if let Ok(mut map) = self.salts.lock() {
-            if let Some(&s) = map.get(board_id) {
-                return s;
-            }
-            let mut salt = [0u8; 16];
-            let _ = getrandom::fill(&mut salt);
-            map.insert(board_id.to_owned(), salt);
-            return salt;
-        }
-        [0u8; 16]
-    }
 }
 
 struct UiHostSession {
@@ -562,10 +548,25 @@ struct BusState {
     cached_clashes: Mutex<HashMap<String, Vec<Value>>>,
     board_cache: Mutex<TrustedBoardsCache>,
     replay: Mutex<BusReplayRing>,
+    salts: Mutex<HashMap<String, [u8; 16]>>,
     supervisor: DaemonSupervisor,
 }
 
 impl BusState {
+    /// One salt per board, so that a record has the same identity in a snapshot and in live events.
+    fn salt_for(&self, board_id: &str) -> [u8; 16] {
+        if let Ok(mut map) = self.salts.lock() {
+            if let Some(&s) = map.get(board_id) {
+                return s;
+            }
+            let mut salt = [0u8; 16];
+            let _ = getrandom::fill(&mut salt);
+            map.insert(board_id.to_owned(), salt);
+            return salt;
+        }
+        [0u8; 16]
+    }
+
     fn wake_accept(&self) {
         let _ = wire::connect(&self.endpoint);
     }
@@ -961,9 +962,6 @@ impl BusState {
             if let Ok(mut router) = client.router.lock() {
                 router.bump_epoch(new_epoch);
             }
-            if let Ok(mut salts) = client.salts.lock() {
-                salts.clear();
-            }
             let (effective, scope) = match &fresh_opt {
                 Some(g) if reason != "revoked" && g.enabled => {
                     client.set_cached_grant(g.clone());
@@ -1048,6 +1046,7 @@ impl BusServer {
             cached_clashes: Mutex::new(HashMap::new()),
             board_cache: Mutex::new(TrustedBoardsCache::default()),
             replay: Mutex::new(BusReplayRing::default()),
+            salts: Mutex::new(HashMap::new()),
             supervisor: DaemonSupervisor::new(),
         });
         let accept_state = Arc::clone(&state);
@@ -1441,7 +1440,6 @@ fn handle_connection(state: Arc<BusState>, stream: interprocess::local_socket::S
         }),
         router: Mutex::new(Router::new(epoch)),
         transport: Arc::clone(&transport),
-        salts: Mutex::new(HashMap::new()),
         web_url: Mutex::new(None),
         accepted: AtomicU64::new(0),
         last_error: Mutex::new(None),
@@ -1804,11 +1802,7 @@ fn dispatch_rpc(
     let grant = client.refresh_grant();
     let active_epoch = client.router.lock().map(|r| r.grant_epoch()).unwrap_or(0);
 
-    // Clear per-epoch mapper salts whenever the grant epoch moves forward.
     if grant.grant_epoch != active_epoch {
-        if let Ok(mut salts) = client.salts.lock() {
-            salts.clear();
-        }
         state.notify_grants_changed(
             &client.addon_id,
             grant.grant_epoch,
@@ -2006,7 +2000,7 @@ fn dispatch_rpc(
                 };
                 let mut all_rows = Vec::new();
                 for (bid, project_path) in boards {
-                    let mapper = ScopeMapper::new(client.salt_for(&bid));
+                    let mapper = ScopeMapper::new(state.salt_for(&bid));
                     let cached_clashes = state.board_clashes(&bid);
                     if let Ok(mut b_rows) = collect_snapshot_rows(&bid, &project_path, topic, &mapper, &cached_clashes) {
                         all_rows.append(&mut b_rows);
@@ -2020,7 +2014,7 @@ fn dispatch_rpc(
                 if !grants::check_grant(&grant, &client.manifest, active_epoch, topic, Some(board_id), true) {
                     return Some(reply_err(id, "denied", false, "Topic or board not granted"));
                 }
-                let mapper = ScopeMapper::new(client.salt_for(board_id));
+                let mapper = ScopeMapper::new(state.salt_for(board_id));
                 let cached_clashes = state.board_clashes(board_id);
                 match collect_snapshot_rows(board_id, &project_path, topic, &mapper, &cached_clashes) {
                     Ok(r) => r,
@@ -2848,13 +2842,10 @@ struct BoardPumpState {
     last_agents_at: Option<Instant>,
     last_radar_at: Option<Instant>,
     telemetry_seen: HashSet<String>,
-    telemetry_salt: [u8; 16],
 }
 
 impl Default for BoardPumpState {
     fn default() -> Self {
-        let mut salt = [0u8; 16];
-        let _ = getrandom::fill(&mut salt);
         Self {
             board: None,
             cached_snap: None,
@@ -2881,7 +2872,6 @@ impl Default for BoardPumpState {
             last_agents_at: None,
             last_radar_at: None,
             telemetry_seen: HashSet::new(),
-            telemetry_salt: salt,
         }
     }
 }
@@ -3489,7 +3479,7 @@ impl LivePump {
 
         // 4. Tier-1 telemetry.{lifecycle,shape,model,usage,outcome} (only when DB changed)
         if want_telemetry && db_changed {
-            let mapper = ScopeMapper::new(st.telemetry_salt);
+            let mapper = ScopeMapper::new(server.state.salt_for(board_id));
             if let Ok(records) = measurement::export_board_records(board) {
                 for raw in records {
                     if let Ok(Some((cap, rec))) =
@@ -3906,6 +3896,75 @@ mod tests {
         assert!(t1.elapsed() < Duration::from_secs(2), "revoke/shutdown deadlocked on stalled client");
         drop(stalled);
         drop(healthy);
+        Ok(())
+    }
+
+    #[test]
+    fn a_record_has_one_identity_live_and_in_snapshots() -> Result<()> {
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = RestoreHome(std::env::var_os("ENTOMATICA_HOME"));
+        let _restore_task = RestoreTask(std::env::var_os("ENTOMATICA_TASK"));
+        let tmp = tempfile::tempdir()?;
+        let home = tmp.path().canonicalize()?;
+        std::env::set_var("ENTOMATICA_HOME", &home);
+        std::env::remove_var("ENTOMATICA_TASK");
+
+        let proj = tempfile::tempdir()?;
+        let proj_dir = proj.path().canonicalize()?;
+        Board::init(&proj_dir, 2)?;
+        let board = Board::open(&proj_dir)?;
+        home::trust(&board)?;
+        let board_id = board.pref("board")?.expect("board id");
+        let kept = home.join("measurement").join(&board_id).join("kept");
+        std::fs::create_dir_all(&kept)?;
+        let record = json!({
+            "task_id": "task-1", "event_id": "event-1", "revision": 1, "root_id": "task-1", "worker_id": "worker-1",
+            "source": "example", "body": { "topic": "task.lifecycle", "record": { "state": "running", "elapsed_ms": 5 } }
+        });
+        std::fs::write(kept.join(format!("m-{}-30.jsonl", time::now_u64() / 86_400)), format!("{record}\n"))?;
+
+        let bundle = tempfile::tempdir()?;
+        std::fs::write(
+            bundle.path().join("manifest.json"),
+            serde_json::to_vec_pretty(&json!({
+                "schema": 2,
+                "id": "example.identity-probe",
+                "name": "Identity Probe",
+                "version": "0.1.0",
+                "description": "Stable identity test",
+                "publisher": { "name": "Test", "ed25519": null },
+                "mode": "companion",
+                "requires": ["telemetry.lifecycle"],
+                "optional": [],
+                "storage": { "requested": false, "retention_options": ["volatile"], "default_retention": "volatile" }
+            }))?,
+        )?;
+        registry::install(bundle.path())?;
+        let topic = "telemetry.lifecycle";
+        registry::enable("example.identity-probe", &[topic.to_owned()], false, Some(&board_id), false, Some("volatile"))?;
+
+        let ep = make_endpoint()?;
+        let mut server = BusServer::start(Endpoint { name: ep.name.clone(), token: ep.token.clone() })?;
+        let stream = wire::connect(&ep)?;
+        let _ = stream.set_recv_timeout(Some(Duration::from_secs(5)));
+        let mut probe = Link::new(stream);
+        send_rpc(&mut probe, &json!({
+            "id": "h1", "method": "hello",
+            "params": { "protocol": 2, "token": ep.token, "addon_id": "example.identity-probe", "version": "0.1.0", "mode": "companion", "nonce": "n1" }
+        }))?;
+        let ask = json!({ "id": "p1", "method": "snapshot", "params": { "board_id": board_id, "topic": topic } });
+        let snapshot = send_rpc(&mut probe, &ask)?;
+        let cut = snapshot["result"]["cut_cursor"].clone();
+        send_rpc(&mut probe, &json!({
+            "id": "s1", "method": "subscribe", "params": { "board_id": board_id, "topics": [topic], "cursor": cut }
+        }))?;
+        LivePump::new().tick(&server);
+        let live = codec::decode(&codec::read_frame(&mut probe.recv)?)?;
+
+        assert_eq!(live["method"], "event");
+        assert!(live["params"]["record"]["event_id"].is_string());
+        assert_eq!(live["params"]["record"], snapshot["result"]["records"][0]);
+        server.shutdown();
         Ok(())
     }
 
