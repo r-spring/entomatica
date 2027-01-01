@@ -520,7 +520,7 @@ test('Settings Add-ons UI renders web_url, Open panel, Link folder, Enable optio
   resetCamBtn.onClick();
   assert.deepEqual(JSON.parse(JSON.stringify(sent.at(-1))), ['addon', { action: 'slot-event', id: 'example.spatial-monitor', slotId: 'prefs', event: 'reset_view', payload: {} }]);
 
-  // The switch of Ento-zon, which is off, enables with default allBoards=true, autoStart=true, and required caps.
+  // The switch of Ento-zon, which is off, enables for this board, with autoStart=true and required caps.
   const box = listEl.children[1].children[0].children[0].children[0];
   assert.equal(box.checked, false);
   box.checked = true; box.onchange();
@@ -529,9 +529,15 @@ test('Settings Add-ons UI renders web_url, Open panel, Link folder, Enable optio
     action: 'enable',
     id: 'ento.zon',
     caps: ['telemetry.lifecycle'],
-    allBoards: true,
+    allBoards: false,
     autoStart: true,
   }]);
+  // All boards is a permission of its own.
+  const checks = [], walk = (n) => { if (n?.type === 'checkbox') checks.push(n); for (const c of n?.children || []) walk(c); };
+  walk(listEl.children[1]);
+  checks[1].checked = true; checks[1].onchange();
+  box.checked = true; box.onchange();
+  assert.deepEqual(JSON.parse(JSON.stringify(sent.at(-1)[1])), { action: 'enable', id: 'ento.zon', caps: ['telemetry.lifecycle', 'board.multi'], allBoards: true, autoStart: true });
 });
 
 test('openAddonPanel command, open-web confirmation, verdict mapping, and host->bus event forwarding', async (t) => {

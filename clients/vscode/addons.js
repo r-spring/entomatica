@@ -1015,8 +1015,9 @@ async function manage(client, vscode, cliPath, message, webview) {
       } else if (!before || wasOn) {
         say('Waiting for your answer…');
         const offer = store.offers().find((o) => o.id === id), optional = capList(data.optional);
+        const caps = [...new Set([...capList(data.requires), ...offer.extras.filter((c) => optional.includes(c))])];
         await turnOn(id, {
-          caps: [...new Set([...capList(data.requires), ...offer.extras.filter((c) => optional.includes(c))])], allBoards: true, autoStart: true, name: `${entry.name} ${version}`,
+          caps, allBoards: caps.includes('board.multi'), autoStart: true, name: `${entry.name} ${version}`,
           about: `From ${offer.from}. The download matches the checksum that GitHub lists.${data.unsigned ? ' It has no publisher’s signature.' : ''}${wasOn ? ' This version asks for other permissions than the last one.' : ''}`,
         });
       }

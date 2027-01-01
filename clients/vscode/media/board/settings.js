@@ -188,15 +188,17 @@ function addonControls() {
   const link = button("Link folder…", () => addonRequest("link"), "For people who make add-ons: use a folder where it is, without copying it. It stays off until you turn it on.", "b-sec");
   const refresh = button("Refresh", () => addonRequest("list"), "Read installed add-ons and their status.", "b-sec");
   const check = button("Check for updates", () => addonRequest("check-updates"), "Ask GitHub for newer versions of the add-ons below that you installed.", "b-sec");
+  // Seeing every board is a permission of its own, board.multi, which the box for all boards stands for.
+  const asks = (a, key) => Array.isArray(a[key]) && a[key].includes("board.multi");
   const prefsFor = (a, extras) => {
     let p = addonPrefs.get(a.id);
     if (!p) {
       const granted = Array.isArray(a.granted) ? a.granted : [], first = granted.length ? granted : extras;
       p = {
-        allBoards: a.board_scope ? a.board_scope === "all" || !a.board_scope.length : true,
+        allBoards: a.board_scope === "all" || (asks(a, "requires") && !a.board_scope?.length),
         autoStart: a.enabled ? a.auto_start === true : true,
         retention: a.retention || "",
-        optional: new Set((Array.isArray(a.optional) ? a.optional : []).filter((c) => first.includes(c))),
+        optional: new Set((Array.isArray(a.optional) ? a.optional : []).filter((c) => c !== "board.multi" && first.includes(c))),
       };
       addonPrefs.set(a.id, p);
     }
@@ -246,7 +248,7 @@ function addonControls() {
         onchange: () => {
           const on = onBox.checked; onBox.checked = !on;
           if (!on) return addonRequest("disable", { id: a.id });
-          const caps = [...new Set([...(Array.isArray(a.requires) ? a.requires : []), ...p.optional])];
+          const caps = [...new Set([...(Array.isArray(a.requires) ? a.requires : []), ...p.optional, ...(p.allBoards && asks(a, "optional") ? ["board.multi"] : [])])];
           addonRequest("enable", {
             id: a.id,
             ...(caps.length ? { caps } : {}),
@@ -288,12 +290,12 @@ function addonControls() {
         const retSel = choose("Retention", ADDON_RETENTIONS, "How long this add-on may retain local data.");
         retSel.value = p.retention;
         retSel.onchange = () => { p.retention = retSel.value; };
-        const optChecks = (Array.isArray(a.optional) ? a.optional : []).map((cap) => {
+        const optChecks = (Array.isArray(a.optional) ? a.optional : []).filter((c) => c !== "board.multi").map((cap) => {
           const box = el("input", { type: "checkbox", checked: p.optional.has(cap), onchange: () => { if (box.checked) p.optional.add(cap); else p.optional.delete(cap); } });
           return el("label", { cls: "row" }, box, ` ${cap}`);
         });
         options.push(
-          el("label", { cls: "row" }, allBox, " Use on all trusted boards"),
+          asks(a, "requires") || asks(a, "optional") ? el("label", { cls: "row", title: "Off: only this board. On: it may see every board you marked as yours (board.multi)." }, allBox, " Use on all trusted boards") : null,
           el("label", { cls: "row" }, autoBox, " Start by itself with Entomatica"),
           el("label", { cls: "row" }, el("span", { text: "Retention" }), retSel),
           ...(optChecks.length ? [el("p", { cls: "muted", text: "Optional permissions:" }), ...optChecks] : []));

@@ -69,7 +69,7 @@ const ALLOWED_USER_NAMES = new Set([
   'sample', 'dev', 'me', 'someone', 'example', 'u', 'runner', 'test', 'user',
 ]);
 
-// SHA-256 digests of the 13 private terms (lowercased, single spaces) so publishing
+// SHA-256 digests of the 12 private terms (lowercased, single spaces) so publishing
 // this script in a public repository does not expose the literal terms.
 // Add new terms with: node -e "console.log(require('crypto').createHash('sha256').update('term').digest('hex'))"
 const PRIVATE_TERM_HASHES = new Set([
@@ -574,7 +574,7 @@ function runSelfTest() {
   assert.equal(hasPrivateTerm('contains myPrivateFixturepairVar here', testHashes), true);
   assert.equal(hasPrivateTerm('contains private triple phrase here', testHashes), true);
   assert.equal(hasPrivateTerm('newer newerDismissed', PRIVATE_TERM_HASHES), false);
-  assert.equal(PRIVATE_TERM_HASHES.size, 13);
+  assert.equal(PRIVATE_TERM_HASHES.size, 12);
 
   // Rule 6: commit metadata (emails, names, messages)
   assert.equal(isAllowedCommitEmail('12345+user' + '@' + 'users.noreply.github.com'), true);

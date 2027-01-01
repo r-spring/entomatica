@@ -88,6 +88,7 @@ test('Install downloads the newest version, asks once, and turns it on', async (
   assert.deepEqual(h.calls, ['install', 'enable', 'start']);
   assert.equal(h.asked.length, 1);
   assert.equal(h.asked[0][0], 'Turn on Wyarden 2.10.0?');
+  assert.match(h.asked[0][1], /This board only/);
   assert.match(h.asked[0][1], /github\.com\/r-spring\/wyarden.*no publisher’s signature[\s\S]*ui\.panel/);
   assert.equal(h.list()[0].enabled, true);
   assert.equal(h.error(), undefined);
