@@ -313,7 +313,7 @@ impl Board {
         Ok(fact(&self.db, id, "delegation.log")?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!([])))
     }
 
-    fn below(&self, caller: u32, target: u32) -> Result<bool> {
+    pub(crate) fn below(&self, caller: u32, target: u32) -> Result<bool> {
         if caller == target || fact(&self.db, target, "delegation.holder")?.is_none() { return Ok(false); }
         const SQL: &str = "WITH RECURSIVE anc(id,depth) AS (\
             SELECT parent,1 FROM tasks WHERE id=?1 AND parent IS NOT NULL \
@@ -336,12 +336,16 @@ impl Board {
             "Task #{caller} is this session's own task, and delegation reaches only the tasks it opened. Only the user {what} on it. Nothing was changed");
         let known: bool = self.db.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1)", [target], |r| r.get(0))?;
         ensure!(known, "Unknown task #{target}");
+        if auto_delegate_enabled(self) { return Ok(()); }
         ensure!(self.below(caller, target)?,
             "Task #{target} is not below #{caller}: delegation reaches only the tasks #{caller} opened under it and those they opened. Only the user {what} on it. Nothing was changed");
         Ok(())
     }
 
     pub fn may_run(&self, caller: u32) -> Result<()> { may_run_tx(&self.db, caller) }
+
+    /// Writes what a session did on the record of `task`. `by` is None for a session of another board.
+    pub fn noted(&self, task: u32, by: Option<u32>, about: u32, text: &str) -> Result<()> { note_on(&self.db, task, by, about, text) }
 
     pub fn acted(&self, actor: u32, target: u32, mine: &str, theirs: &str) -> Result<()> { both(&self.db, actor, target, mine, theirs) }
 
@@ -410,8 +414,9 @@ mod auto_delegate_tests {
         db.acting(lead, inner, "stops a session").unwrap();
         for other in [lead, sibling] {
             assert!(!db.delegator(child, other).unwrap());
-            assert!(db.acting(child, other, "stops a session").is_err());
+            db.acting(child, other, "stops a session").unwrap();
         }
+        assert!(db.acting(child, child, "stops a session").is_err());
     }
 
     #[test]
@@ -543,6 +548,8 @@ mod auto_delegate_tests {
         assert!(under(child).unwrap_err().to_string().contains("this one would be 2 levels below"));
         // A task that the user put below it is not one that it opened.
         let users = db.add(Some("The user's"), true, false, &Fields { parent: Some(lead), ..Fields::default() }).unwrap();
+        db.acting(lead, users, "stops a session").unwrap();
+        db.set_pref("ui.auto_delegate", "0").unwrap();
         assert!(db.acting(lead, users, "stops a session").is_err());
         db.acting(lead, child, "stops a session").unwrap();
     }

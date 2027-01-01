@@ -1160,13 +1160,13 @@ fn held() {
     assert_eq!((task["attention"].as_str(), task["group"].as_str()), (Some("asked"), Some("needs-input")));
 
     // The session is asking the user something. A message is left for it and not typed, because
-    // the Enter after it would be an answer. And one session never types into another.
+    // the Enter after it would be an answer. And a session never types into itself.
     let left = bench.ok(&["send", "1", "--text", "A note"]);
     assert!(left.contains("waiting for an answer"), "{left}");
     assert!(bench.ok(&["receive", "1"]).contains("A note"));
     let other = bench
         .command(CLI)
-        .env("ENTOMATICA_TASK", "2")
+        .env("ENTOMATICA_TASK", "1")
         .args(["type", "1", "--text", "y", "--enter"])
         .output()
         .unwrap();
@@ -3634,10 +3634,10 @@ fn rename_done() {
     assert_eq!((bench.task(2)["state"].as_str(), bench.task(3)["state"].as_str()), (Some("done"), Some("done")));
 }
 
-// A task's session acts on other tasks only with the user's grant of delegation, only on the tasks
-// opened under it, and within its limits. Each act is on both tasks' records, and the task that
-// opened one is told when it settles. Closing removes a task's folder and branch only when its
-// work is in the project's branch already, and commits and merges nothing.
+// Under a grant of delegation alone, a task's session acts only on the tasks opened under it, within
+// its limits. By default it acts on any task but its own, on any board. Each act is on both tasks'
+// records, and the task that opened one is told when it settles. Closing removes a task's folder and
+// branch only when its work is in the project's branch already, and commits and merges nothing.
 fn delegation() {
     let bench = Bench::new("delegation-");
     // git makes the worktree and removes it. It is found on this test's own PATH, after the
@@ -3816,13 +3816,67 @@ fn delegation() {
     assert!(said.contains("unless the user lets task #1 delegate"), "{said}");
     assert!(bench.task(1).get("delegation").is_none());
 
-    // By default every session has it, with nothing given: it stops what it opened, and no more.
+    // By default every session has it, with nothing given, and acts on any card but its own.
     run(None, &["pref", "ui.auto_delegate", "--clear"]);
     run(lead, &["start", "6"]);
     until("#6 to be ready", || bench.ok(&["screen", "6"]).contains("grok-ready"));
-    assert!(refused(lead, &["stop", "2"]).contains("Task #2 is not below #1"));
+    assert!(refused(lead, &["stop", "1"]).contains("this session's own task"));
     assert!(run(lead, &["stop", "6"]).contains("#6 is stopping"));
     until("#6 to be in Review", || bench.task(6)["state"] == "review");
+
+    // #2 is the user's: #1 changes it, starts it, types into it and stops it, and both records say so.
+    run(lead, &["edit", "2", "--title", "Renamed"]);
+    run(lead, &["start", "2"]);
+    until("#2 to be ready", || bench.ok(&["screen", "2"]).contains("grok-ready"));
+    run(lead, &["type", "2", "--text", "hello from one", "--enter"]);
+    until("the text to arrive", || bench.ok(&["screen", "2"]).contains("hello from one"));
+    assert!(run(lead, &["stop", "2"]).contains("#2 is stopping"));
+    until("#2 to be in Review", || bench.task(2)["state"] == "review");
+    let (one, two) = (run(None, &["show", "1", "--json"]), run(None, &["show", "2", "--json"]));
+    assert!(one.contains("Typed into #2") && one.contains("Stopped #2"), "{one}");
+    assert!(two.contains("Changed by #1") && two.contains("Started by #1, held") && two.contains("Typed into by #1") && two.contains("Stopped by #1"), "{two}");
+
+    // The same from a card of another board, which has a #1 and a #2 of its own.
+    let other = bench.dir.parent().unwrap().join(format!("{}-other", bench.dir.file_name().unwrap().to_string_lossy()));
+    fs::create_dir_all(&other).unwrap();
+    let there = |args: &[&str]| -> Output {
+        bench.command(CLI).current_dir(&other).env("PATH", &path).env("ENTOMATICA_PROJECT", &other).env("ENTOMATICA_TASK", "1").args(args).output().unwrap()
+    };
+    assert!(bench.command(CLI).current_dir(&other).env("ENTOMATICA_PROJECT", &other).args(["init", "2"]).status().unwrap().success());
+    assert!(bench.command(CLI).current_dir(&other).env("ENTOMATICA_PROJECT", &other).args(["add", "--permission", "ask", "--prompt", "Lead", "Far lead"]).status().unwrap().success());
+    let here = main.to_str().unwrap();
+    let far = |args: &[&str]| -> String {
+        let out = there(&[&["--project", here], args].concat());
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let refused_far = |args: &[&str]| -> String {
+        let out = there(&[&["--project", here], args].concat());
+        assert!(!out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stdout));
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let boards = far(&["boards"]);
+    assert!(boards.contains("Renamed") && boards.contains("Far lead"), "{boards}");
+    // #1 there is not the caller, though it has the caller's number.
+    far(&["edit", "1", "--title", "Changed from afar"]);
+    assert_eq!(bench.task(1)["title"], "Changed from afar");
+    far(&["send", "1", "--text", "A word"]);
+    assert!(run(None, &["receive", "1"]).contains("From task #1 on the"));
+    assert!(refused_far(&["receive"]).contains("own board"));
+    assert!(refused_far(&["add", "--permission", "bypass", "--prompt", "Wide", "Wide"]).contains("wider permission"));
+    far(&["requeue", "2"]);
+    far(&["start", "2"]);
+    until("#2 to be ready again", || bench.ok(&["screen", "2"]).contains("grok-ready"));
+    far(&["stop", "2"]);
+    until("#2 to be in Review again", || bench.task(2)["state"] == "review");
+    let own = String::from_utf8(there(&["show", "1", "--json"]).stdout).unwrap();
+    assert!(own.contains("Stopped #2") && own.contains("on the"), "{own}");
+
+    // The setting turns it off for cards of this board and for cards of others.
+    run(None, &["pref", "ui.auto_delegate", "--value", "0"]);
+    assert!(refused(lead, &["stop", "2"]).contains("unless the user lets task #1 delegate"));
+    assert!(refused_far(&["delete", "2"]).contains("ui.auto_delegate"));
+    fs::remove_dir_all(&other).unwrap();
 }
 
 // A session asks a model of another provider with one command: a subtask the user can see, which it
@@ -4609,7 +4663,7 @@ fn scheduling() {
     bench.ok(&["init", "1"]);
     bench.ok(&["add", "--provider", "claude", "--place", "held", "--prompt", "Later", "Later"]);
     bench.ok(&["add", "--provider", "claude", "--place", "held", "--prompt", "Other", "Other"]);
-    let out = bench.command(CLI).env("ENTOMATICA_TASK", "2").args(["schedule", "1", "--after-reset"]).output().unwrap();
+    let out = bench.command(CLI).env("ENTOMATICA_TASK", "1").args(["schedule", "1", "--after-reset"]).output().unwrap();
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("Only the user"), "{out:?}");
     assert!(bench
         .refused(&["schedule", "1", "--after-reset"])
