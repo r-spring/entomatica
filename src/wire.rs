@@ -7,7 +7,7 @@ use interprocess::local_socket::{prelude::*, ConnectOptions, GenericNamespaced, 
 #[cfg(windows)]
 use interprocess::ConnectWaitMode;
 use serde::{Deserialize, Serialize};
-use std::{io::{self, BufRead, BufReader, Read, Write}, sync::Arc, time::Duration};
+use std::{io::{self, BufRead, BufReader, Read, Write}, mem::ManuallyDrop, sync::Arc, time::Duration};
 
 pub const INPUT: u8 = b'I';
 pub const RESIZE: u8 = b'R';
@@ -275,12 +275,31 @@ pub fn cleanup_endpoint(endpoint: &Endpoint) {
     let _ = endpoint;
 }
 
+/// The pipe library closes every pipe on one thread, which waits until the other side has read it
+/// all. One client that stops reading would keep every pipe dropped after it open, so here each
+/// pipe waits on a thread of its own.
+struct Held(ManuallyDrop<Stream>);
+impl Drop for Held {
+    fn drop(&mut self) {
+        // SAFETY: this is the only take, and nothing uses the field after drop.
+        let stream = unsafe { ManuallyDrop::take(&mut self.0) };
+        #[cfg(unix)]
+        drop(stream);
+        #[cfg(windows)]
+        {
+            let Stream::NamedPipe(pipe) = stream;
+            let pipe = std::fs::File::from(std::os::windows::io::OwnedHandle::from(pipe));
+            let _ = std::thread::Builder::new().name("pipe close".into()).spawn(move || { let _ = pipe.sync_all(); });
+        }
+    }
+}
+
 #[derive(Clone)]
-pub struct Pipe(Arc<Stream>);
-impl Read for Pipe { fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> { (&*self.0).read(buf) } }
+pub struct Pipe(Arc<Held>);
+impl Read for Pipe { fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> { (&*self.0.0).read(buf) } }
 impl Write for Pipe {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> { (&*self.0).write(buf) }
-    fn flush(&mut self) -> io::Result<()> { (&*self.0).flush() }
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> { (&*self.0.0).write(buf) }
+    fn flush(&mut self) -> io::Result<()> { (&*self.0.0).flush() }
 }
 
 /// Queries how many bytes are waiting to be read from a Windows named pipe without blocking.
@@ -300,7 +319,7 @@ pub fn pipe_peek_available(pipe: &Pipe) -> io::Result<usize> {
             bytes_left: *mut u32,
         ) -> i32;
     }
-    match &*pipe.0 {
+    match &*pipe.0.0 {
         Stream::NamedPipe(s) => {
             let mut avail: u32 = 0;
             // SAFETY: valid open named pipe handle; null buffer queries available byte count only.
@@ -328,7 +347,7 @@ pub fn shutdown_pipe(pipe: &Pipe) {
     #[cfg(unix)]
     {
         use std::os::fd::{AsFd, AsRawFd};
-        match &*pipe.0 {
+        match &*pipe.0.0 {
             Stream::UdSocket(s) => {
                 // SAFETY: valid open Unix socket fd; SHUT_RDWR wakes any blocked reader/writer.
                 unsafe { libc::shutdown(s.as_fd().as_raw_fd(), libc::SHUT_RDWR); }
@@ -341,7 +360,7 @@ pub fn shutdown_pipe(pipe: &Pipe) {
         use std::os::windows::io::{AsHandle, AsRawHandle};
         #[link(name = "kernel32")]
         extern "system" { fn CancelIoEx(file: *mut c_void, overlapped: *const c_void) -> i32; }
-        match &*pipe.0 {
+        match &*pipe.0.0 {
             Stream::NamedPipe(s) => {
                 // SAFETY: valid open named pipe handle; cancels blocked synchronous reads/writes.
                 unsafe { CancelIoEx(s.as_handle().as_raw_handle().cast(), std::ptr::null()); }
@@ -352,7 +371,7 @@ pub fn shutdown_pipe(pipe: &Pipe) {
 
 pub struct Link { pub recv: BufReader<Pipe>, pub send: Pipe }
 impl Link {
-    pub fn new(stream: Stream) -> Self { let pipe = Pipe(Arc::new(stream)); Self { recv: BufReader::new(pipe.clone()), send: pipe } }
+    pub fn new(stream: Stream) -> Self { let pipe = Pipe(Arc::new(Held(ManuallyDrop::new(stream)))); Self { recv: BufReader::new(pipe.clone()), send: pipe } }
     pub fn line<T: for<'a> Deserialize<'a>>(&mut self) -> Result<T> {
         let mut text = String::new();
         let n = (&mut self.recv).take(LARGEST as u64).read_line(&mut text).context("The session pipe closed")?;
@@ -390,8 +409,8 @@ pub fn ask(endpoint: &Endpoint, mut request: Request) -> Result<(Link, Reply)> {
     request.token = endpoint.token.clone();
     link.say(&request)?;
     let reply: Reply = link.line()?;
-    let _ = link.send.0.set_recv_timeout(None);
-    let _ = link.send.0.set_send_timeout(None);
+    let _ = link.send.0.0.set_recv_timeout(None);
+    let _ = link.send.0.0.set_send_timeout(None);
     if !reply.ok { bail!("{}", reply.error); }
     Ok((link, reply))
 }
