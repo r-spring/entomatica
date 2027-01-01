@@ -229,7 +229,7 @@ test('Settings Add-ons controls treat supervisor state="running" as running (Sto
     iconButton: (text, _icon, fn) => mkNode('button', { text, onclick: fn }),
     setText: (n, t) => { n.text = t; },
     setAttr: () => {},
-    replaceKids: (n, ...kids) => { n.children = kids.filter(Boolean); },
+    replaceKids: (n, kids) => { n.children = kids.flat(Infinity).filter(Boolean); },
     send: (type, payload) => sent.push([type, payload]),
     commandAtLeast: () => true,
   };
@@ -479,7 +479,7 @@ test('Settings Add-ons UI renders web_url, Open panel, Link folder, Enable optio
     iconButton: (text, _icon, fn) => mkNode('button', { text, onclick: fn }),
     setText: (n, t) => { n.text = t; },
     setAttr: () => {},
-    replaceKids: (n, ...kids) => { n.children = kids.flat(Infinity).filter(Boolean); },
+    replaceKids: (n, kids) => { n.children = kids.flat(Infinity).filter(Boolean); },
     send: (type, payload) => sent.push([type, payload]),
     commandAtLeast: () => true,
   };

@@ -83,3 +83,10 @@ pageTest('Measurement shows what is measured and offers only what fits its state
   await body.getByText('Kept · none').waitFor();
   assert.deepEqual(await offered(names), [true, false, false, false, false, false]);
 });
+
+pageTest('Settings → Add-ons opens, with and without an add-on', 'command=0.36.0&settings=1', async (page) => {
+  await page.evaluate(() => { state.trusted = true; goSettings('addons'); });
+  await page.getByText('No add-ons installed yet.').waitFor();
+  await page.evaluate(() => window.postMessage({ type: 'addonStatus', list: [{ id: 'a.one', name: 'Alpha', version: '1.0.0', state: 'running', enabled: true }] }, '*'));
+  await page.getByText('Alpha').waitFor();
+});

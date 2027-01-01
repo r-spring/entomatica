@@ -211,7 +211,7 @@ function addonControls() {
       ? "Trust this board before installing or enabling add-ons."
       : "Add-ons stay disabled until you review and grant their capabilities.");
     if (!items.length) {
-      replaceKids(listEl, el("p", { cls: "muted", text: "No add-ons installed yet. Choose Install… or Link folder… to add a local package." }));
+      replaceKids(listEl, [el("p", { cls: "muted", text: "No add-ons installed yet. Choose Install… or Link folder… to add a local package." })]);
       return;
     }
     const cards = items.map((a) => {
@@ -298,7 +298,7 @@ function addonControls() {
           button("Delete data…", () => addonRequest("purge-data", { id: a.id }), "Remove this add-on’s private data folder.", "b-sec"),
           button("Uninstall…", () => addonRequest("uninstall", { id: a.id }), "Remove the installed bundle and registry entry.", "b-sec")));
     });
-    replaceKids(listEl, ...cards);
+    replaceKids(listEl, cards);
   };
   sync(); settingsLive.push(sync);
   return [el("h3", { text: "Add-ons" }),
