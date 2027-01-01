@@ -549,6 +549,24 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo package --workspace --locked
+      # cargo package takes the vendored crates from this checkout, so it passes even when crates.io
+      # holds older code under the same version. Publishing would skip that crate and then fail.
+      - name: Check that vendored crates already on crates.io have this code
+        run: |
+          set -euo pipefail
+          for crate in target/package/longhorizen-*.crate; do
+            file="$(basename "$crate" .crate)"
+            name="${file%-*}"
+            code="$(curl -sSL --retry 3 --max-time 60 -A 'entomatica release workflow' -o there.crate -w '%{http_code}' "https://static.crates.io/crates/$name/$file.crate")"
+            case "$code" in
+              403 | 404) echo "$file is not on crates.io yet"; continue ;;
+              200) ;;
+              *) echo "unexpected HTTP $code for $file" >&2; exit 1 ;;
+            esac
+            rm -rf here there; mkdir here there
+            tar -xzf "$crate" -C here; tar -xzf there.crate -C there
+            diff -rq -x .cargo_vcs_info.json -x Cargo.lock here there || { echo "$file changed after it was published: raise its version" >&2; exit 1; }
+          done
 
   release:
     name: Publish GitHub Release

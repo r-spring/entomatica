@@ -1,6 +1,6 @@
 [package]
 name = "longhorizen-store"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.89"
 license = "GPL-3.0-only"
@@ -32,7 +32,7 @@ undocumented_unsafe_blocks = "deny"
 standalone-hub = ["longhorizen-core/standalone-hub"]
 
 [dependencies]
-longhorizen-core = { version = "0.1.0", path = "../longhorizen-core" }
+longhorizen-core = { version = "0.1.1", path = "../longhorizen-core" }
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
