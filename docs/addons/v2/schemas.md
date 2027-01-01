@@ -158,7 +158,7 @@ All optional capabilities default **off**. Every capability maps to a typed Rust
 
 | Method | Direction | Params / Result summary |
 |---|---|---|
-| `boards.list` | Add-on → Host | Requires `board.multi` (otherwise returns only assigned single board). Result: `{ boards: [{ board_id, name, path, path_label, active, trusted, task_count }] }`. |
+| `boards.list` | Add-on → Host | Requires `board.multi` (otherwise returns only assigned single board). Result: `{ boards: [{ board_id, name, path, path_label, active, trusted, task_count }] }`. Every trusted board is listed; `active` is `true` while a window shows the board or a task on it is running. |
 | `subscribe` | Add-on → Host | **Params:** `{ board_id: "<id>" | "*", topics: [...], cursor?: "<tok>" }`. Accepts both stream cursors (`e<epoch>:<stream>:q<seq>`) and `snapshot` `cut_cursor` (`e<epoch>:cut:<n>`), replaying buffered events since the cursor when available. Denies entire request if any topic or board scope is unauthorized. Result: `{ stream, board_id, topics[], grant_epoch }`. |
 | `unsubscribe` | Add-on → Host | **Params:** `{ stream }`. Result: `{}`. |
 | `snapshot` | Add-on → Host | **Params:** `{ board_id: "<id>" | "*", topic, page?: "<tok>", limit?: 1..200 }`. Supports `"*"` across all trusted boards when `board.multi` is granted (every record carries `board_id`). Result: `{ records[], next: "<tok>"|null, cut_cursor, grant_epoch }`. Single consistent cut; page tokens single-use. |

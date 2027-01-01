@@ -666,8 +666,10 @@ impl BusState {
                 .and_then(|n| n.to_str())
                 .unwrap_or("board")
                 .to_owned();
-            let task_count = Board::open_readonly(&project_path)
-                .ok()
+            let board = Board::open_readonly(&project_path).ok();
+            // A failed look shows the board rather than hiding it. One that cannot be opened has no work this version knows of.
+            let active = Board::window_open(&project_path).unwrap_or(true) || board.as_ref().is_some_and(|b| b.working().unwrap_or(true));
+            let task_count = board
                 .and_then(|b| {
                     b.conn()
                         .query_row("SELECT count(*) FROM tasks", [], |r| r.get::<_, u64>(0))
@@ -679,7 +681,7 @@ impl BusState {
                 "name": name,
                 "path": project_path.to_string_lossy(),
                 "path_label": name,
-                "active": true,
+                "active": active,
                 "trusted": true,
                 "task_count": task_count
             }));

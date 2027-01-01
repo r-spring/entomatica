@@ -248,6 +248,24 @@ fn a_client_follows_the_board() {
     assert!(status.success());
 }
 
+#[test]
+fn a_feed_marks_its_board_as_open_until_it_ends() {
+    let temp = scratch("window-");
+    let place = Place {
+        project: temp.path().join("project"),
+        home: temp.path().join("home"),
+    };
+    std::fs::create_dir(&place.project).unwrap();
+    ok(&place, &["init", "2"]);
+    let mut feed = Feed::start(&place);
+    feed.find("board", |_| true);
+    let lock = std::fs::File::open(place.project.join(".entomatica").join("window.lock")).unwrap();
+    assert!(lock.try_lock().is_err(), "the feed holds the lock");
+    // Dropping the feed kills its process, as a crashed window would.
+    drop(feed);
+    lock.try_lock().unwrap();
+}
+
 // A holder that has stopped answering holds up nothing else on the feed: the board still comes,
 // and the screen is said to be gone. A task's details come when a client asks for them.
 #[test]
