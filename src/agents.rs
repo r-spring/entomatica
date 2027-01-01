@@ -1297,9 +1297,26 @@ fn read(asked: &Receiver<Ask>, tell: &Sender<(&'static str, Value)>) {
     }
 }
 
-fn list_views(db: &Board, id: u32, live: bool, rollouts: &mut Rollouts) -> Vec<AgentView> {
-    let Some((kind, path)) = record(db, id) else { return Vec::new() };
-    let mut all: Vec<AgentView> = Tree::new(Source { task: id, kind, path, live, procs: db.processes(id) }).look(rollouts).into_values().collect();
+/// One task's agents, kept so that the next look reads only what its records have gained.
+#[derive(Default)]
+pub(crate) struct Kept(Option<Tree>);
+
+impl Kept {
+    pub(crate) fn list(&mut self, db: &Board, id: u32, live: bool) -> Vec<Value> {
+        with_rollouts_cache(|rollouts| list_views(self, db, id, live, rollouts))
+            .into_iter().filter_map(|a| serde_json::to_value(a).ok()).collect()
+    }
+}
+
+fn list_views(kept: &mut Kept, db: &Board, id: u32, live: bool, rollouts: &mut Rollouts) -> Vec<AgentView> {
+    let Some((kind, path)) = record(db, id) else { kept.0 = None; return Vec::new() };
+    let source = Source { task: id, kind, path, live, procs: db.processes(id) };
+    let mut tree = match kept.0.take() {
+        Some(t) if t.source.path == source.path && t.source.kind == kind => Tree { source, ..t },
+        _ => Tree::new(source),
+    };
+    let mut all: Vec<AgentView> = tree.look(rollouts).into_values().collect();
+    kept.0 = Some(tree);
     all.sort_by(|a, b| a.started.unwrap_or(u64::MAX).cmp(&b.started.unwrap_or(u64::MAX)).then_with(|| a.id.cmp(&b.id)));
     let mut children: HashMap<Option<&str>, Vec<usize>> = HashMap::new();
     for (idx, a) in all.iter().enumerate() { children.entry(a.parent.as_deref()).or_default().push(idx); }
@@ -1313,10 +1330,7 @@ fn list_views(db: &Board, id: u32, live: bool, rollouts: &mut Rollouts) -> Vec<A
     }
     out
 }
-pub fn list(db: &Board, id: u32, live: bool) -> Vec<Value> {
-    with_rollouts_cache(|rollouts| list_views(db, id, live, rollouts))
-        .into_iter().filter_map(|a| serde_json::to_value(a).ok()).collect()
-}
+pub fn list(db: &Board, id: u32, live: bool) -> Vec<Value> { Kept::default().list(db, id, live) }
 
 #[derive(Serialize)]
 #[serde(untagged)]
@@ -1350,7 +1364,7 @@ pub fn told(db: &mut Board, id: u32, agent: Option<&str>, as_json: bool) -> Resu
         let Some(&idx) = by_id.get(&tid).filter(|_| seen.insert(tid)) else { continue };
         let t = &board.tasks[idx];
         rows.push(ToldRow::Task { task: t.id, depth, title: t.title.clone(), state: t.state.clone(), provider: t.provider.clone(), model: t.model.clone(), doing: t.line.clone() });
-        for mut a in list_views(db, tid, is_task_live(t), &mut rollouts) { a.task = Some(tid); a.depth = Some(depth + 1 + a.depth.unwrap_or(0)); rows.push(ToldRow::Agent(Box::new(a))); }
+        for mut a in list_views(&mut Kept::default(), db, tid, is_task_live(t), &mut rollouts) { a.task = Some(tid); a.depth = Some(depth + 1 + a.depth.unwrap_or(0)); rows.push(ToldRow::Agent(Box::new(a))); }
         for &kid in kids.get(&tid).into_iter().flatten().rev() { open.push((kid, depth + 1)); }
     }
     anyhow::ensure!(!rows.is_empty(), "Unknown task #{id}");
@@ -1412,5 +1426,35 @@ mod tests {
         f.flush().unwrap();
 
         assert_eq!(answer_of(ProviderKind::Claude, &path), Some((State::Completed, "final answer".to_owned())));
+    }
+
+    #[test]
+    fn kept_agents_read_only_what_a_record_has_gained() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        Board::init(&root, 1).unwrap();
+        let mut db = Board::open(&root).unwrap();
+        let id = db.add(Some("Task"), true, false, &crate::board::Fields::default()).unwrap();
+        db.conn().execute("UPDATE tasks SET provider='claude' WHERE id=?1", [id]).unwrap();
+        let (session, agent) = (root.join("s.jsonl"), root.join("s/subagents/agent-a1.jsonl"));
+        fs::create_dir_all(agent.parent().unwrap()).unwrap();
+        fs::write(&session, "{}\n").unwrap();
+        db.set_fact(id, "transcript.path", &session.to_string_lossy()).unwrap();
+        let prompt = |text: &str| format!("{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"{text}\"}}}}\n");
+        let reply = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"on it"}]}}"#;
+        fs::write(&agent, prompt("first")).unwrap();
+        let mut kept = Kept::default();
+        assert_eq!(kept.list(&db, id, true)[0]["title"], "first");
+
+        // Lines already read are changed in place, which only a reader that starts again can see.
+        fs::write(&agent, format!("{}{reply}\n", prompt("other"))).unwrap();
+        let next = kept.list(&db, id, true);
+        assert_eq!((&next[0]["title"], &next[0]["doing"]), (&json!("first"), &json!("on it")));
+        assert_eq!(list(&db, id, true)[0]["title"], "other");
+
+        // Another session's record starts from its own beginning.
+        db.set_fact(id, "transcript.path", &root.join("t.jsonl").to_string_lossy()).unwrap();
+        fs::write(root.join("t.jsonl"), "{}\n").unwrap();
+        assert!(kept.list(&db, id, true).is_empty());
     }
 }

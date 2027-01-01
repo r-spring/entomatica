@@ -2840,6 +2840,7 @@ struct BoardPumpState {
     proc_readers: HashMap<(u32, u32), procs::Reader>,
     proc_views: HashMap<(u32, String), Value>,
     agent_views: HashMap<String, Value>,
+    agent_readers: HashMap<u32, agents::Kept>,
     context_views: HashMap<u32, Value>,
     transcript_cursors: HashMap<u32, TranscriptCursor>,
     instruction_files_seen: HashMap<u32, HashSet<String>>,
@@ -2870,6 +2871,7 @@ impl Default for BoardPumpState {
             proc_readers: HashMap::new(),
             proc_views: HashMap::new(),
             agent_views: HashMap::new(),
+            agent_readers: HashMap::new(),
             context_views: HashMap::new(),
             transcript_cursors: HashMap::new(),
             instruction_files_seen: HashMap::new(),
@@ -3209,7 +3211,7 @@ impl LivePump {
                 }
 
                 if t.state != "done" && scan_subagents && (live || db_changed || !st.initialized) {
-                    for a in agents::list(board, t.id, live) {
+                    for a in st.agent_readers.entry(t.id).or_default().list(board, t.id, live) {
                         let aid = a.get("id").and_then(Value::as_str).unwrap_or("");
                         if aid.is_empty() {
                             continue;
@@ -3326,6 +3328,7 @@ impl LivePump {
                 }
             }
             st.instruction_file_meta.retain(|id, _| task_map.contains_key(id));
+            st.agent_readers.retain(|id, _| task_map.get(id).is_some_and(|t| t.state != "done"));
 
             // Emit Delete tombstones for removed agents.
             let removed_agents: Vec<String> = st
