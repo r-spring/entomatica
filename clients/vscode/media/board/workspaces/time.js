@@ -76,7 +76,7 @@ const BoardTime = (() => {
         if (data === "failed") mark("error", "Failed"); else if (data === "done") mark("note", "Moved to Done");
         break;
       case "attention": out.mode = { working: "work", idle: "idle", asked: "ask", background: "back" }[data]; if (data === "asked") mark("ask"); break;
-      case "exit": out.mode = "off"; if (data && !/^(exit )?0$/.test(data)) mark(/^stopped/.test(data) ? "stop" : "error", /^(exit )?-?\d+$/.test(data) ? `Ended with exit code ${data.replace(/^exit /, "")}` : data); break;
+      case "exit": out.mode = "off"; if (data && !/^(exit )?0$/.test(data)) mark(/^stopped/.test(data) ? "stop" : "error", /^(exit )?-?\d+$/.test(data) ? `Ended with exit code ${data.replace(/^exit /, "")}` : /^killed by /i.test(data) ? `Killed by ${data.slice(10)}` : data); break;
       case "stop": mark("stop", "Stopped by you"); break;
       case "finish": case "merge": case "delivery": mark(/^stopped while/.test(data) ? "error" : "merge", e.kind === "merge" ? `Merged: ${data}` : data || "Finished"); break;
       case "checks": mark(data === "passed" ? "checks" : "fail", data === "passed" ? "Checks passed" : data || "A check failed"); break;

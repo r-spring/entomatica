@@ -55,7 +55,7 @@ pub struct Spec {
 pub struct Ready { pub ok: bool, #[serde(default)] pub id: u32, #[serde(default)] pub error: String }
 
 enum Msg {
-    Output(Vec<u8>), Closed, Exited(Option<i32>), Leave(u64), Input(Vec<u8>), Resize(u16, u16),
+    Output(Vec<u8>), Closed, Exited(Option<i32>, Option<String>), Leave(u64), Input(Vec<u8>), Resize(u16, u16),
     Join { id: u64, to: SyncSender<Vec<u8>>, cols: u16, rows: u16, frames: bool, history: usize },
     Screen(usize, Sender<String>), Stop(Sender<Result<(), String>>, Receiver<()>),
 }
@@ -463,7 +463,7 @@ pub fn hold(db: &mut Board, spec: Spec, ready: &mut dyn FnMut(Ready)) -> Result<
     ready(Ready { ok: true, id: claim.id, ..Ready::default() });
     let follower = plan.map(|p| p.with_pid(session.child_pid).follow(&db.project, claim.id, claim.attempt));
 
-    let (started_at, mut code, mut exited, mut closed) = (Instant::now(), None, None::<Instant>, false);
+    let (started_at, mut code, mut signal, mut exited, mut closed) = (Instant::now(), None, None::<String>, None::<Instant>, false);
     let mut answers: Vec<Receiver<()>> = Vec::new();
     loop {
         let msg = match exited {
@@ -475,8 +475,9 @@ pub fn hold(db: &mut Board, spec: Spec, ready: &mut dyn FnMut(Ready)) -> Result<
             Some(Msg::Closed) if exited.is_some() => break,
             Some(Msg::Closed) => { closed = true; }
             Some(Msg::Output(b)) => session.output(&b),
-            Some(Msg::Exited(st)) => {
+            Some(Msg::Exited(st, sig)) => {
                 code = st;
+                signal = sig;
                 exited = Some(Instant::now());
                 session.close_pty();
                 if closed { break; }
@@ -515,7 +516,7 @@ pub fn hold(db: &mut Board, spec: Spec, ready: &mut dyn FnMut(Ready)) -> Result<
             }
         }
     }
-    db.finished(&claim, code)?;
+    db.ended_with_signal(&claim, code, signal.as_deref(), None)?;
     if let Some(name) = &spec.session { db.forget_failed(claim.id, name)?; }
     drop(claim);
     let exit = code.unwrap_or(1);
@@ -581,8 +582,17 @@ fn open(db: &Board, claim: &Claim, spec: &Spec, main: &SyncSender<Msg>) -> Resul
     });
     let to = main.clone();
     thread::spawn(move || {
-        let st = loop { match child.wait() { Ok(s) => break Some(s.exit_code() as i32), Err(e) if e.kind() == io::ErrorKind::Interrupted => continue, Err(_) => break None } };
-        let _ = to.send(Msg::Exited(st));
+        let (st, sig) = loop {
+            match child.wait() {
+                Ok(s) => match s.signal() {
+                    Some(sig) => break (None, Some(sig.to_owned())),
+                    None => break (Some(s.exit_code() as i32), None),
+                },
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break (None, None),
+            }
+        };
+        let _ = to.send(Msg::Exited(st, sig));
     });
     let (to, token) = (main.clone(), SecretToken(endpoint.token.clone()));
     thread::spawn(move || serve(listener, token, to));

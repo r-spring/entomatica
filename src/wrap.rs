@@ -222,12 +222,15 @@ pub(crate) fn end_with_me(command: &mut Command) {
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn end_with_me(_command: &mut Command) {}
 
-pub(crate) fn wait(mut child: Child) -> Option<i32> {
+pub(crate) fn wait(child: Child) -> Option<i32> {
+    wait_exit(child).code
+}
+fn wait_exit(mut child: Child) -> ending::Exit {
     loop {
         match child.wait() {
-            Ok(s) => return s.code(),
+            Ok(s) => return ending::from_status(s),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return None,
+            Err(_) => return ending::Exit::default(),
         }
     }
 }
@@ -379,13 +382,13 @@ fn adopted_run(real: &OsStr, args: &[OsString], mut adopted: Adopted) -> Result<
             }
         }
     };
-    let (status, end) = ending::wait(&db, &claim, &mut child, false, give).unwrap_or_else(|_| (wait(child), ending::End::Exited));
+    let (exit, end) = ending::wait(&db, &claim, &mut child, false, give).unwrap_or_else(|_| (wait_exit(child), ending::End::Exited));
     let recorded = if end == ending::End::Asked {
         let _ = db.stepped(claim.id, claim.attempt, &Step { text: ending::STOPPED.to_owned(), fold: None });
-        db.ended(&claim, status, Some("stopped: you asked with entomatica stop"))
-    } else { db.finished(&claim, status) };
+        db.ended(&claim, exit.code, Some("stopped: you asked with entomatica stop"))
+    } else { db.ended_with_signal(&claim, exit.code, exit.signal.as_deref(), None) };
     if let Err(e) = recorded { say("entomatica-claude", &format!("could not record the end of the session. {e:#}")); }
-    Ok(code(status))
+    Ok(code(exit.code))
 }
 
 pub fn claude() -> ExitCode {

@@ -65,7 +65,7 @@ const READY: &str = "(tasks.needs='' OR NOT EXISTS(SELECT 1 FROM tasks d WHERE d
 const NOT_WAITING: &str = "NOT EXISTS(SELECT 1 FROM facts f WHERE f.task=tasks.id AND f.key='schedule' AND json_valid(f.value) AND coalesce(json_extract(f.value,'$.at'),0) > unixepoch())";
 const COLUMNS: &str = "id,attempt,state,attention,(SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='background' AND json_valid(f.value) AND json_extract(f.value,'$.attempt')=tasks.attempt),(SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='agents.open' AND json_valid(f.value) AND json_extract(f.value,'$.attempt')=tasks.attempt)";
 const TASK_BASE: &str = "id,title,isolated,state,attempt,pid,exit_code,updated,prompt,provider,model,effort,account,permission,place,parent,session,attention,line,stopped,created,began,turned,flag,needs,reports";
-const SNAPSHOT_FACT_KEYS: &str = "'checks.state','checks','todos','untitled','deliver','delivery','delivery.count','turn.over','agents.open','schedule','delegation','delegation.opener','delegation.holder','background','said','goal_mode','swarm_mode','agy.orchestrator','ultracode','horizon_grade','panel.detached','external.session'";
+const SNAPSHOT_FACT_KEYS: &str = "'checks.state','checks','todos','untitled','deliver','delivery','delivery.count','turn.over','agents.open','schedule','delegation','delegation.opener','delegation.holder','background','said','goal_mode','swarm_mode','agy.orchestrator','ultracode','horizon_grade','panel.detached','external.session','exit.signal'";
 
 pub struct Board { pub project: PathBuf, state: PathBuf, db: Connection }
 
@@ -75,7 +75,9 @@ pub struct Snapshot { pub version: u32, pub limit: u32, pub deliver: u32, pub de
 #[derive(Serialize, PartialEq, Clone, Default)]
 pub struct Task {
     pub id: u32, pub title: String, pub isolated: bool, pub state: String, pub attempt: u32,
-    pub pid: Option<u32>, pub exit_code: Option<i32>, pub updated: i64, pub group: &'static str,
+    pub pid: Option<u32>, pub exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub exit_signal: Option<String>,
+    pub updated: i64, pub group: &'static str,
     pub prompt: String, pub provider: String, pub model: String, pub effort: String,
     pub account: String, pub permission: String, pub ultracode: String, pub place: String, pub parent: Option<u32>,
     pub session: String, pub attention: String, pub line: String, pub stopped: bool, pub created: i64,
@@ -306,6 +308,12 @@ fn apply_fact(t: &mut Task, key: &str, val: String) {
             t.detached_at = v["at"].as_i64();
         },
         "external.session" => t.external_session = val == "1",
+        "exit.signal" if t.state == "failed" => {
+            t.exit_signal = parse_obj(Some(val))
+                .filter(|v| v["attempt"].as_u64() == Some(att))
+                .and_then(|v| v["signal"].as_str().map(str::to_owned))
+                .filter(|s| !s.trim().is_empty());
+        }
         _ => {}
     }
 }
@@ -716,7 +724,7 @@ fn reset_for_attempt(tx: &Connection, id: u32, attempt: u32, event: &str, ticket
         TicketReset::Issue(key) => { tx.execute("INSERT OR REPLACE INTO tickets(task,attempt,key) VALUES (?1,?2,?3)", params![id, attempt, key])?; }
         TicketReset::ClaimedEmpty => { tx.execute("INSERT OR REPLACE INTO tickets(task,attempt,key,claimed) VALUES (?1,?2,'',unixepoch())", params![id, attempt])?; }
     }
-    tx.execute("DELETE FROM facts WHERE task=?1 AND key IN ('limit','background','panel.detached','external.session')", [id])?;
+    tx.execute("DELETE FROM facts WHERE task=?1 AND key IN ('limit','background','panel.detached','external.session','exit.signal')", [id])?;
     unschedule(tx, id, "started")?;
     insert_event(tx, id, "state", event)
 }
@@ -1685,6 +1693,7 @@ impl Board {
                 _ => bail!("Cannot {command} task #{id} while it is {old}"),
             };
             tx.execute("UPDATE tasks SET state=?1,updated=unixepoch(),pid=NULL,attention='',exit_code=CASE WHEN ?1='queued' THEN NULL ELSE exit_code END,stopped=CASE WHEN ?1='queued' THEN 0 ELSE stopped END WHERE id=?2", params![next, id])?;
+            if next == "queued" { exec_c(tx, "DELETE FROM facts WHERE task=?1 AND key='exit.signal'", [id])?; }
             if command == "resolve" { lose_runs(tx, id)?; }
             if command == "requeue" && old == "starting" { carry_over(tx, id, attempt)?; }
             cleanup_ended(tx, id, None, true, next == "done")?;
@@ -2095,14 +2104,32 @@ impl Board {
     }
 
     pub fn ended(&self, lease: &Claim, code: Option<i32>, said: Option<&str>) -> Result<()> {
+        self.ended_with_signal(lease, code, None, said)
+    }
+
+    pub fn ended_with_signal(&self, lease: &Claim, code: Option<i32>, signal: Option<&str>, said: Option<&str>) -> Result<()> {
+        let sig = signal.map(str::trim).filter(|s| !s.is_empty());
         with_tx(&self.db, |tx| {
             let held = exists(tx, "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND attempt=?2 AND attention='background' AND state IN ('starting','running'))", params![lease.id, lease.attempt])?;
             ensure!(tx.execute("UPDATE tasks SET state=CASE WHEN ?1=0 OR stopped=1 THEN 'review' ELSE 'failed' END,pid=NULL,exit_code=?1,attention='',updated=unixepoch() WHERE id=?2 AND attempt=?3 AND state IN ('starting','running')", params![code, lease.id, lease.attempt])? == 1, "Session ownership changed during exit");
             cleanup_ended(tx, lease.id, Some(lease.attempt), false, false)?;
             if held { insert_event(tx, lease.id, "background", "ended: its session ended")?; }
-            let text = said.map(str::to_owned).unwrap_or_else(|| code.map_or_else(|| "no exit code".into(), |n| format!("exit {n}")));
-            insert_event(tx, lease.id, "exit", &text)?;
             let (state, stopped): (String, bool) = tx.query_row("SELECT state,stopped FROM tasks WHERE id=?1", [lease.id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            if state == "failed" && code.is_none() {
+                if let Some(s) = sig {
+                    set_fact(tx, lease.id, "exit.signal", &json!({ "attempt": lease.attempt, "signal": s }).to_string())?;
+                } else {
+                    exec_c(tx, "DELETE FROM facts WHERE task=?1 AND key='exit.signal'", [lease.id])?;
+                }
+            } else {
+                exec_c(tx, "DELETE FROM facts WHERE task=?1 AND key='exit.signal'", [lease.id])?;
+            }
+            let text = said.map(str::to_owned).unwrap_or_else(|| match (code, sig) {
+                (Some(n), _) => format!("exit {n}"),
+                (None, Some(s)) => format!("killed by {s}"),
+                (None, None) => "no exit code".into(),
+            });
+            insert_event(tx, lease.id, "exit", &text)?;
             let how = match (state.as_str(), stopped) { (_, true) => "was stopped, and its session ended (Review)".into(), ("review", false) => "ended its session (Review)".into(), _ => format!("failed: its session ended with {text} (Failed)") };
             delegation::settled(tx, lease.id, &how)
         })

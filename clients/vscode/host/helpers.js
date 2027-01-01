@@ -649,7 +649,7 @@ function noticeOf(event, { hook, before, stopped = false } = {}) {
     return hook && hook.event === 'StopFailure' ? { text: `stopped ${hook.limit === true ? 'at a usage limit' : 'on an error'}.`, warn: true, kind: 'error' } : ready;
   }
   if (event.kind === 'exit' && !stopped) {
-    if (/^(no exit code|exit (?!0$)-?\d+)$/.test(String(event.data))) return { text: 'failed.', warn: true, kind: 'error' };
+    if (/^(no exit code|killed by .+|exit (?!0$)-?\d+)$/.test(String(event.data))) return { text: 'failed.', warn: true, kind: 'error' };
     if (before !== 'idle') return ready;
   }
   return undefined;

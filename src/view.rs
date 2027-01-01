@@ -56,7 +56,11 @@ pub fn show(board: &Snapshot) -> Result<()> {
     for t in &board.tasks {
         let pid = t.pid.map(|n| n.to_string()).unwrap_or_default();
         let folder = if t.isolated { "worktree" } else { "project" };
-        let res = t.exit_code.filter(|&n| n != 0).map(|n| format!("  (exit {n})")).unwrap_or_default();
+        let res = match (&t.exit_signal, t.exit_code) {
+            (Some(sig), _) => format!("  (killed: {sig})"),
+            (None, Some(n)) if n != 0 => format!("  (exit {n})"),
+            _ => String::new(),
+        };
         let with = if t.provider.is_empty() { String::new() } else { format!("  [{}]", clean(&t.provider)) };
         writeln!(out, "{:>6}   {}  {pid:<10} {folder:<11} {:<10} {}{with}{res}", t.id, tag(label(t), color), t.place, clean(&t.title))?;
         for sub in [

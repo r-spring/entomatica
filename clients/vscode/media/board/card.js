@@ -159,7 +159,14 @@ function statusLine(t) {
     return line("live", `Resolving conflicts${files} · auto-finish armed`, `Waiting for this task’s session to commit resolved conflicts with ${pendingFin.onto || "main"}, then Entomatica will finish it automatically.`);
   }
   if (t.state === "interrupted") return line("live", "Checking session status…", "Checking whether this session is still active. It moves to Review automatically once stopped.");
-  if (t.state === "failed") return line("err", t.exitCode == null ? "It could not start, or ended without an exit code" : `Ended with exit code ${t.exitCode}`);
+  if (t.state === "failed") {
+    if (t.exitSignal) {
+      const isKill = /SIGKILL|\(9\)|\bKilled\b/i.test(t.exitSignal);
+      const text = isKill ? `Killed by ${t.exitSignal} (often out of memory)` : `Killed by ${t.exitSignal}`;
+      return line("err", text, `Its process was terminated by ${t.exitSignal}${isKill ? " — on Linux this is commonly the kernel or cgroup OOM killer" : ""}.`);
+    }
+    return line("err", t.exitCode == null ? "It could not start, or ended without an exit code" : `Ended with exit code ${t.exitCode}`);
+  }
   if (closingNow(t)) return line("plain", "Its terminal was closed: ending its program…", "Its terminal was closed. The command ends its program and what it started, and the task moves to Review within a few seconds.");
   if (isRunning(t)) {
     if (t.ticket) return line("warn", `Waiting for ${t.place === "panel" ? panelName(t) : "its panel"} to open it`);
@@ -703,7 +710,7 @@ function detailsView(t) {
     t.agyOrchestrator && agyOrchSummary(t.agyOrchestrator) && ["Orchestrator", agyOrchSummary(t.agyOrchestrator)],
     (t.goalMode || t.swarmMode) && ["Modes", [t.goalMode && "Goal", t.swarmMode && "Swarm"].filter(Boolean).join(" · ")],
     t.account ? ["Account", t.account] : moved && ["Account", "This computer’s sign-in"], moved && ["Account usage", moved.text, moved.title], t.permission && ["Permissions", permissionName(t.provider, t.permission)],
-    delegationFacts(t), backgroundFacts(t), t.sessionId && ["Conversation", t.sessionId], t.attempt > 1 && ["Attempt", String(t.attempt)], t.pid && ["Process", String(t.pid)], t.exitCode != null && ["Exit code", String(t.exitCode)],
+    delegationFacts(t), backgroundFacts(t), t.sessionId && ["Conversation", t.sessionId], t.attempt > 1 && ["Attempt", String(t.attempt)], t.pid && ["Process", String(t.pid)], t.exitSignal && ["Ended by", `Killed by ${t.exitSignal}`], t.exitCode != null && ["Exit code", String(t.exitCode)],
     ["Created", stamp(t.createdAt)], ["Changed", stamp(t.updatedAt)]].filter(Boolean);
   return [el("dl", { cls: "facts" }, facts.flatMap(([k, v, title]) => [el("dt", { text: k }), el("dd", { ...(k === "Account usage" ? { data: { part: "card.usage" } } : {}), ...(title ? { title } : {}), ...(typeof v === "string" ? { text: v } : {}) }, typeof v === "string" ? null : v)])),
     typeof ran?.note === "string" && ran.note.trim() && mutedP(ran.note.trim(), { cls: "muted ran-note" })];
