@@ -21,7 +21,7 @@ const {
   CODEX_KEY, CODEX_SEC, IN_SESSION, LIM, MS, OPEN_PANEL, PANEL_SPECS, RE, RELOAD_STATE_KEY, VER, WINDOWS,
   WRAPPER_KEY, WRAPPER_SEC,
   bundledCodex, cleanAgyOrchestrator, collectSwarmWorkerIds, createAgyDiskScanner, dropCodexLeftover, exec, expandHome, firstLine, hasDiskActiveInSubtree, homeDir,
-  isClaudeTab, isEntomaticalRelay, isExec, isOurRelay, isOurWrapper, labelFits,
+  isClaudeTab, isEntomaticalRelay, isExec, isForeignRelay, isOurRelay, isOurWrapper, labelFits,
   positive, providerName, selectActiveAgyConversations, short, which,
 } = require('./helpers.js');
 
@@ -1132,11 +1132,11 @@ function createProvidersMethods(rt) {
       if (!now && this.codexAttemptedAt && Date.now() - this.codexAttemptedAt < CODEX_COOLDOWN_MS) return false;
       const ext = vscode.extensions.getExtension(CODEX_EXT);
       if (!ext) { this.codexAttemptedAt = Date.now(); return false; }
-      const cur = this.codexSetting(), ours = isOurRelay(cur), theirs = isEntomaticalRelay(cur);
-      if (cur && !theirs && !ours) { this.codexAttemptedAt = Date.now(); return false; }
+      const cur = this.codexSetting(), ours = isOurRelay(cur), theirs = isEntomaticalRelay(cur), foreign = isForeignRelay(cur);
+      if (cur && !theirs && !ours && !foreign) { this.codexAttemptedAt = Date.now(); return false; }
       const through = this.codexThrough(cur);
       if (!now && this.codexDone && !through) return false;
-      const found = this.codexFound();
+      const found = this.codexFound(cur);
       if (found.why) { this.codexAttemptedAt = Date.now(); if (this.codexLastWhy !== found.why) { this.codexLastWhy = found.why; this.codexLog('not connected: ' + found.why); } return false; }
       this.codexLastWhy = ''; this.codexWriting = true;
       let leftover = '';
@@ -1147,12 +1147,13 @@ function createProvidersMethods(rt) {
       } catch (e) { this.codexAttemptedAt = Date.now(); this.codexSeen = this.codexSetting(); this.codexLog('not connected: ' + reason(e)); if (now) this.err('Codex\u2019s panel could not be connected. ' + reason(e)); return false; }
       finally { this.codexWriting = false; }
       this.dropPanel('codex');
-      if (through || (!now && this.context.globalState.get('codexPanelTold') === (cur || 'nothing'))) return true;
+      if (through || (!now && !foreign && this.context.globalState.get('codexPanelTold') === (cur || 'nothing'))) return true;
       this.context.globalState.update('codexPanelTold', cur || 'nothing');
       if (leftover === 'stuck') { this.warn('Codex\u2019s panel is not connected in this VS Code profile. Its own settings.json has an old chatgpt.cliExecutable line that wins over the setting for every profile. Take that line out, then restart extensions.'); return true; }
       const [restart, undo] = ['Restart extensions\u2026', 'Disconnect\u2026'], running = (now || ext.isActive) && !this.codexAnnounced();
       const text = [
         `${lead}Codex\u2019s panel is connected, so that Codex tasks can open in it. chatgpt.cliExecutable names entomatica-codex now, in every VS Code profile on this computer.`,
+        foreign ? `It named ${cur}, a path of another operating system, which cannot run here. If you sync your settings, leave chatgpt.cliExecutable out of the sync.` : '',
         leftover ? 'An old copy of that setting in this profile\u2019s own settings.json was in the way and has been taken out.' : theirs ? 'Entomatical joins it when it next starts, and both apps then have the panel.' : '',
         running ? `Codex in this window has to start again first${now ? ', then press Start again' : ''}.` : '',
       ].filter(Boolean).join(' ');
@@ -1173,7 +1174,7 @@ function createProvidersMethods(rt) {
         .then((a) => (a === 'Connect Codex\u2019s Panel\u2026' ? this.connectCodexPanel() : undefined));
     },
 
-    codexFound() {
+    codexFound(cur) {
       const ext = vscode.extensions.getExtension(CODEX_EXT);
       if (!ext) return { why: 'the Codex extension (openai.chatgpt) is not installed in this VS Code profile.' };
       const cli = cliPath();
@@ -1183,18 +1184,22 @@ function createProvidersMethods(rt) {
       const folder = ext.extensionPath || ext.extensionUri?.fsPath || '', codex = bundledCodex(folder) || which('codex');
       if (!codex) return { why: `the Codex extension\u2019s own codex was not found in its folder${folder ? `, under ${path.join(folder, 'bin')}` : ''}. Update or reinstall the Codex extension.` };
       const home = homeDir();
-      return home ? { cli, beside, relay: relayIn(home), codex, home, program: path.join(home, 'codex-program'), before: path.join(home, CODEX_BEFORE) } : { why: 'ENTOMATICA_HOME must be a full path.' };
+      if (!home) return { why: 'ENTOMATICA_HOME must be a full path.' };
+      // A deliberately configured command name lets Linux and Windows SSH hosts each use PATH.
+      // Keep the default absolute path for new connections and repairs of stale absolute paths.
+      const relay = cur === 'entomatica-codex' ? cur : relayIn(home);
+      return { cli, beside, relay, codex, home, program: path.join(home, 'codex-program'), before: path.join(home, CODEX_BEFORE) };
     },
 
     async keepCodexRelay({ beside, home, program, codex }) {
-      const relay = await keepRelayAsync(beside, home, this.command);
+      await keepRelayAsync(beside, home, this.command);
       if (!samePath(firstLine(program), codex)) await fs.promises.writeFile(program, codex + '\n', { encoding: 'utf8', mode: 0o600 });
-      return relay;
     },
 
     async takeCodexPanel(found, cur) {
-      const relay = await this.keepCodexRelay(found);
-      if (!isOurRelay(cur)) await writeJsonAtomicAsync(path.join(found.home, CODEX_BEFORE), { value: cur || null }, 0, { mode: 0o600, dirMode: 0o700 });
+      const { relay } = found;
+      await this.keepCodexRelay(found);
+      if (!isOurRelay(cur) && !isForeignRelay(cur)) await writeJsonAtomicAsync(path.join(found.home, CODEX_BEFORE), { value: cur || null }, 0, { mode: 0o600, dirMode: 0o700 });
       const leftover = await dropCodexLeftover(this.context.globalStorageUri?.fsPath);
       if (leftover) this.codexLog(`an old chatgpt.cliExecutable line in this profile\u2019s own settings.json: ${leftover}`);
       if (!samePath(cur, relay)) { this.codexSeen = relay; await vscode.workspace.getConfiguration(CODEX_SEC).update(CODEX_KEY, relay, vscode.ConfigurationTarget.Global); }
@@ -1210,9 +1215,9 @@ function createProvidersMethods(rt) {
     async connectCodexPanel(lead = '') {
       if (vscode.env?.remoteName) { this.err(`connecting Codex\u2019s panel is not supported in a remote window (${vscode.env.remoteName}). Connect it in a local VS Code window.`); return false; }
       if (vscode.extensions.getExtension(CODEX_EXT) && !this.has('codex')) { this.tooOld('Connecting Codex\u2019s panel', VER.codex); return false; }
-      const found = this.codexFound();
+      const cur = this.codexSetting(), found = this.codexFound(cur);
       if (found.why) { this.err(found.why); return false; }
-      const { relay, codex, program, before } = found, cur = this.codexSetting(), ours = isOurRelay(cur);
+      const { relay, codex, program, before } = found, ours = isOurRelay(cur), mine = (v) => isOurRelay(v) || isForeignRelay(v);
       if (this.codexThrough(cur) && (!ours || (samePath(cur, relay) && samePath(firstLine(program), codex)))) {
         if (this.codexAnnounced()) { if (!lead) this.info('Codex\u2019s panel is connected, and Codex in this window runs through entomatica-codex.'); }
         else this.offerCodexRestart('Entomatica: Codex\u2019s panel is connected already, but Codex in this window has not started through entomatica-codex yet. Restart extensions\u2026 starts it again.');
@@ -1220,8 +1225,8 @@ function createProvidersMethods(rt) {
       }
       const plan = relayConnectPlan({
         label: 'Codex', section: CODEX_SEC, key: CODEX_KEY, binName: 'entomatica-codex',
-        current: cur, relay, beforeFile: before, kept: ours ? relayBefore(before) : { value: cur },
-        isOurs: isOurRelay, isTheirs: isEntomaticalRelay, lead, disconnectLabel: 'Entomatica: Disconnect Codex\u2019s Panel',
+        current: cur, relay, beforeFile: before, kept: mine(cur) ? relayBefore(before) : { value: cur },
+        isOurs: mine, isTheirs: isEntomaticalRelay, lead, disconnectLabel: 'Entomatica: Disconnect Codex\u2019s Panel',
         middleDetail: [
           this.has('codexSharing') ? 'If you also use Entomatical: it writes the setting back to its own program when it next starts, and that program then runs entomatica-codex, so both apps have Codex\u2019s panel.'
             : 'While this holds, Entomatical\u2019s own Codex cards cannot use Codex\u2019s panel. Entomatical writes the setting back to its own program when it next starts, and after that Entomatica asks again. One app at a time has Codex\u2019s panel.',
@@ -1244,7 +1249,7 @@ function createProvidersMethods(rt) {
       const home = homeDir(), before = home ? path.join(home, CODEX_BEFORE) : '';
       const plan = relayDisconnectPlan({
         label: 'Codex', section: CODEX_SEC, key: CODEX_KEY, binName: 'entomatica-codex',
-        current: cur, beforeFile: '', kept: before ? relayBefore(before) : undefined, isOurs: isOurRelay, isTheirs: isEntomaticalRelay, joined,
+        current: cur, beforeFile: '', kept: before ? relayBefore(before) : undefined, isOurs: (v) => isOurRelay(v) || isForeignRelay(v), isTheirs: isEntomaticalRelay, joined,
         middleDetail: [
           joined ? '' : 'If Entomatical is the app that should have Codex\u2019s panel, it also writes the setting to its own program itself when it next starts.',
           home ? `${path.join(home, 'codex-program')} stays as it is.` : '',

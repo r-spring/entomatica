@@ -176,7 +176,9 @@ const validNonFlag = (r) => typeof r === 'string' && r.trim().length > 0 && !r.s
 const baseMatches = (v, re) => typeof v === 'string' && re.test(path.basename(v.trim()));
 const isOurCommand = (v) => baseMatches(v, /^entomatica(\.exe)?$/i);
 const isOurWrapper = (v) => baseMatches(v, /^entomatica-claude(\.exe)?$/i);
-const isOurRelay = (v) => baseMatches(v, /^entomatica-codex(\.exe)?$/i);
+// Our relay at a path of the other system, as a synced setting can bring: it cannot run here.
+const isForeignRelay = (v) => typeof v === 'string' && (WINDOWS ? /^\/(?!\/)/ : /^[a-z]:[\\/]/i).test(v.trim()) && /^entomatica-codex(\.exe)?$/i.test(path.win32.basename(v.trim()));
+const isOurRelay = (v) => baseMatches(v, /^entomatica-codex(\.exe)?$/i) && !isForeignRelay(v);
 const isEntomaticalRelay = (v) => baseMatches(v, /^entomatical-codex(\.exe|\.cmd|\.js)?$/i);
 const firstLine = (file) => { try { return fs.readFileSync(file, 'utf8').split(/\r?\n/)[0].trim(); } catch { return ''; } };
 const exactSemver = (v) => (/^\d+\.\d+\.\d+$/.test(String(v || '').trim()) ? parseVersion(v) : null);
@@ -356,7 +358,7 @@ async function dropCodexLeftover(storage) {
   let parsed; try { parsed = readJsonc(text); } catch { return ''; }
   if (!isObj(parsed) || !Object.hasOwn(parsed, 'chatgpt.cliExecutable')) return '';
   const named = parsed['chatgpt.cliExecutable'];
-  if (typeof named !== 'string' || !(isOurRelay(named) || isEntomaticalRelay(named))) return 'stuck';
+  if (typeof named !== 'string' || !(isOurRelay(named) || isForeignRelay(named) || isEntomaticalRelay(named))) return 'stuck';
   const matches = findTopLevelJsoncKeySpan(text, 'chatgpt.cliExecutable');
   if (!matches || matches.length !== 1 || !matches[0].cleanLine || matches[0].value !== named) return 'stuck';
   let next = text.slice(0, matches[0].lineStart) + text.slice(matches[0].lineEnd);
@@ -1161,7 +1163,7 @@ module.exports = {
   AGY_ORCH_EFFORTS, BESIDE, ALL_SINK_TYPES, DEFER_WHEN_HIDDEN,
   saysOpen, laneOf, isExec, positive, checkCount, idValidator, short, providerName, word, stable,
   numbered, deliveryTurns, turnsWords, validProfileName, validNonFlag, baseMatches, isOurCommand,
-  isOurWrapper, isOurRelay, isEntomaticalRelay, firstLine, exactSemver, versionIn, installed,
+  isOurWrapper, isOurRelay, isForeignRelay, isEntomaticalRelay, firstLine, exactSemver, versionIn, installed,
   readGlobalSetting, expandHome, homeDir, linuxUserBinDirs, policyPrefArgs, which, splitCommand, findTopLevelJsoncKeySpan,
   dropCodexLeftover, bundledCodex, gitRead, exec, streamCommand, pidAlive, killPidTree,
   finishFixPromptText, cleanAgyOrchestrator, peerDraftFields, normalizePlanPresets, planSetup,

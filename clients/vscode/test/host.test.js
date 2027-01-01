@@ -1369,6 +1369,18 @@ test('with 0.28.1 a window with a board connects Codex\u2019s panel by itself, o
   // A relay in a folder that an update took away is named no longer.
   assert.deepEqual((await window(path.join(scratch, 'gone', 'entomatica-codex' + exe))).wrote, taken);
 
+  // A command name can be shared across local and SSH windows. Each host resolves its own binary.
+  const portable = 'entomatica-codex';
+  fs.writeFileSync(program, 'stale\n');
+  const local = await window(portable);
+  assert.deepEqual(local.wrote, []);
+  assert.equal(fs.readFileSync(program, 'utf8').trim(), bundled);
+  assert.equal(await local.client.connectCodexPanel(), true);
+  assert.deepEqual(local.updates, []);
+  assert.equal(local.client.codexPanelState(), 'restart');
+  assert.deepEqual((await window(portable, { remote: 'ssh-remote' })).wrote, []);
+  assert.deepEqual(JSON.parse(fs.readFileSync(beforeFile, 'utf8')), { value: theirs });
+
   // A copy left in a profile's own settings.json wins in its windows: that line alone is taken out,
   // and the same value found again is not told a second time.
   const profile = path.join(scratch, 'Code', 'User', 'profiles', 'abc');
@@ -1395,6 +1407,25 @@ test('with 0.28.1 a window with a board connects Codex\u2019s panel by itself, o
     const s = await window(named, how);
     assert.deepEqual([s.wrote, s.client.codexPanelState()], [[], 'off'], JSON.stringify(how));
   }
+
+  // Our relay at a path of the other system, as a synced setting brings: repaired and told each
+  // time, also in a profile's own settings.json, and never kept as what was named before.
+  const foreign = WINDOWS ? '/home/me/.entomatica/entomatica-codex' : 'C:\\Users\\me\\.entomatica\\entomatica-codex.exe';
+  fs.writeFileSync(settings, line(foreign));
+  const synced = await window(foreign, { storage, told: foreign });
+  assert.deepEqual(synced.wrote, taken);
+  assert.match(synced.shown.asked[0].text, /another operating system/);
+  assert.equal(fs.readFileSync(settings, 'utf8'), '{\n  // mine\n  "a": 1,\n  "b": 2\n}\n');
+  assert.deepEqual(JSON.parse(fs.readFileSync(beforeFile, 'utf8')), { value: theirs });
+  // Not connected by itself: the panel offers Connect, for a restart alone would not help.
+  assert.equal((await window(foreign, { connect: false })).client.codexPanelState(), 'off');
+  // One kept by an older version is not put back.
+  fs.writeFileSync(beforeFile, JSON.stringify({ value: foreign }));
+  const kept = await window(relayFile, { command: '0.29.0' });
+  kept.answers.push('Disconnect');
+  assert.equal(await kept.client.disconnectCodexPanel(), true);
+  assert.deepEqual(kept.updates.at(-1).value, undefined);
+  fs.writeFileSync(beforeFile, JSON.stringify({ value: theirs }));
 
   // Disconnect turns the connecting by itself off too, so that the next window does not undo it.
   const last = await window(relayFile, { command: '0.29.0' });
