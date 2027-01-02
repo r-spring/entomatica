@@ -129,6 +129,8 @@ pageTest('Starter and Operator switch from Themes and preview without saving unt
   const board = () => page.evaluate(() => [currentLook(), document.body.style.getPropertyValue('--side')]);
   await themes();
   await action('Starter');
+  await page.locator('summary.st-group').click();
+  await page.locator('.st-task.s-done').first().waitFor({ state: 'attached' });
   assert.equal(await page.locator('.st-task').count(), 27);
   await page.locator('.role-tools .task-btn').click();
   await page.getByRole('button', { name: 'More options', exact: true }).click();

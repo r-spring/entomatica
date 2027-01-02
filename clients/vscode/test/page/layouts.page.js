@@ -2,6 +2,38 @@
 const assert = require('node:assert/strict');
 const { pageTest } = require('./browser');
 
+pageTest('Starter skips collapsed history, reveals matches and selected tasks, and releases rows on close', 'command=0.36.1&view=editor&layout=starter', async (page) => {
+  await page.locator('summary.st-group').waitFor();
+  await page.evaluate(() => {
+    const tasks = Array.from({ length: 500 }, (_, i) => ({ id: i + 101, title: 'Completed task-' + i, state: 'done', group: 'done' }));
+    tasks.push({ id: 700, title: 'Current work', state: 'running', group: 'running' });
+    window.dispatchEvent(new MessageEvent('message', { data: { type: 'board', trusted: true, board: { version: 1, tasks, limit: 4, occupied: 1 } } }));
+    render();
+  });
+  const summary = page.locator('summary.st-group'), done = page.locator('.st-task.s-done');
+  assert.match(await summary.textContent(), /500/);
+  assert.equal(await page.locator('.st-task').count(), 1);
+  await page.evaluate(() => setUi({ query: 'task-499' }));
+  assert.equal(await done.count(), 1);
+  await done.locator('.tt').waitFor();
+  assert.match(await done.textContent(), /Completed task-499/);
+  await page.evaluate(() => setUi({ query: '' }));
+  assert.equal(await done.count(), 0);
+  await page.evaluate(() => openCard('600'));
+  assert.equal(await done.locator('.tt').count(), 500);
+  await page.evaluate(() => closeCard());
+  assert.equal(await done.count(), 0);
+  await summary.focus();
+  await page.keyboard.press('Enter');
+  await done.last().waitFor({ state: 'attached' });
+  assert.equal(await done.count(), 500);
+  await done.first().locator('.tt').focus();
+  await page.keyboard.press('j');
+  assert.ok(await done.nth(1).locator('.tt').evaluate((e) => e === document.activeElement));
+  await summary.click();
+  await done.first().waitFor({ state: 'detached' });
+});
+
 // The first one drawn, found and measured in one step: a card is drawn again when more about it arrives,
 // and one found a moment before is then no longer on the page.
 const measured = (page, selector, read, arg) => page.locator(selector).first().waitFor({ state: 'attached' })

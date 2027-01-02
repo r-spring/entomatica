@@ -115,18 +115,33 @@
     if (!groups.length) {
       nodes.push(model.empty ? el("p", { cls: "role-empty", text: simple ? "Your first task will appear here." : "No tasks yet." }) : el("p", { cls: "none", text: "No cards match." }));
     }
+    // A filtered-out section can otherwise retain every detached card and listener.
+    for (const key of sections.keys()) if (!groups.some((g) => g.key === key)) sections.delete(key);
     for (const g of groups) {
+      const completed = simple && g.key === "done";
       let rec = sections.get(g.key);
       if (!rec) {
         const rows = box("role-rows"), count = countBadge(0);
-        const completed = simple && g.key === "done";
         const heading = el(completed ? "summary" : "h3", { cls: "st-group" }, statusIcon(g.key), labels[g.key], count);
         const section = simple ? el(completed ? "details" : "section", { cls: "st-section " + STATUS_INFO[g.key].cls }, heading, rows) : rows;
         sections.set(g.key, rec = { rows, section, count });
+        if (completed) section.addEventListener("toggle", () => {
+          if (!section.isConnected || rec.expanded === section.open) return;
+          rec.expanded = slots.completedOpen = section.open;
+          queueRender();
+        });
       }
-      if (simple && g.key === "done" && (boardUi.query || g.cards.some((t) => t.id === boardUi.sel))) rec.section.open = true;
+      // Reveal search hits and direct opens without leaving the whole archive expanded.
+      if (completed) {
+        const reveal = boardUi.query || (model.open?.status === "done" && model.open.id);
+        if (rec.reveal !== reveal) {
+          rec.reveal = reveal;
+          rec.section.open = rec.expanded = !!(reveal || slots.completedOpen);
+        }
+      }
       setText(rec.count, String(g.all.length));
-      reconcileKeyed(rec.rows, g.cards, (t) => t.id, (t) => {
+      const visible = completed && !rec.section.open ? [] : g.cards;
+      reconcileKeyed(rec.rows, visible, (t) => t.id, (t) => {
         if (simple) return summarySig(t);
         const tr = model.treeIndex.get(t.id);
         return summarySig(t) + (tr ? `|${treeSig({ depth: 0, guides: [], ...tr })}` : "");

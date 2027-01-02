@@ -178,6 +178,19 @@ const makePr = (number, more = {}) => ({
   ...more,
 });
 
+test('an open pull request dialog in a hidden board does not keep polling', (t) => {
+  const w = openWindow(t, { refreshSeconds: 30 });
+  w.page(false);
+  w.client.prWatch({ open: true });
+  w.client.prNextPollAt = Date.now() - 1;
+  const list = t.mock.method(w.client, 'prList', async () => {});
+  w.client.maybePollPrs();
+  assert.equal(list.mock.callCount(), 0);
+  w.page(true);
+  w.client.maybePollPrs();
+  assert.equal(list.mock.callCount(), 1);
+});
+
 test('live PR polling detects new PRs after baseline, notifies bell, clears seen on prWatch, and lists remotes', async (t) => {
   const w = openWindow(t, { refreshSeconds: 30 });
   const page = w.page(true);

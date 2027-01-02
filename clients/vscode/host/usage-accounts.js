@@ -10,6 +10,9 @@ const {
   exec, isRemoteSignIn, modelsOf, positive, promptOf, short, signInOf, sinkVisible, syncCoveredBy, word,
 } = require('./helpers.js');
 
+// Leave room for timer drift without disabling the shared CLI cache at one minute.
+const usageFreshSeconds = (minutes) => Math.max(1, Math.round(minutes * 60 - Math.min(60, minutes * 6)));
+
 function createUsageAccountsMethods(rt) {
   const { vscode, cliPath, globalSetting } = rt;
 
@@ -31,7 +34,7 @@ function createUsageAccountsMethods(rt) {
 
     usageStale(minutes = this.readMinutes()) {
       if (!minutes || !Array.isArray(this.usage) || !this.usage.length) return false;
-      const nowSec = Math.floor(Date.now() / 1000), maxAge = Math.max(60, Math.round(minutes * 60));
+      const nowSec = Math.floor(Date.now() / 1000), maxAge = Math.max(1, Math.round(minutes * 60));
       return this.usage.some((r) => r && !r.missing && (Boolean(r.error) ? nowSec - (Number(r.asked) || 0) >= 60 : nowSec - (Number(r.asked) || 0) >= maxAge));
     },
 
@@ -39,11 +42,11 @@ function createUsageAccountsMethods(rt) {
 
     seen() {
       const f = this.feed;
-      if (!f) return;
+      if (!f || f.readSoon || ![...this.sinks].some(sinkVisible)) return;
       if (f.readLater) { const b = f.readLater; f.readLater = undefined; clearTimeout(f.readSoon); f.readSoon = setTimeout(b, MS.readSoon); return; }
       if (f.paced && this.readingAllowed() && this.has('signing') && this.usageStale()) {
         const minutes = this.readMinutes();
-        this.syncSignIns({ fresh: Math.max(0, Math.round(minutes * 60) - 60), quiet: true });
+        this.syncSignIns({ fresh: usageFreshSeconds(minutes), quiet: true });
       }
     },
 
@@ -52,23 +55,32 @@ function createUsageAccountsMethods(rt) {
       const minutes = this.readMinutes();
       if (!minutes || !this.has('signing')) return;
       const pace = feed.pace, due = () => feed === this.feed && feed.pace === pace && !this.gone;
-      const ask = () => this.syncSignIns({ fresh: Math.max(0, Math.round(minutes * 60) - 60), quiet: true });
+      const ask = () => this.syncSignIns({ fresh: usageFreshSeconds(minutes), quiet: true });
+      let started = false;
       const begin = () => {
         if (!due()) return;
-        if (![...this.sinks].some(sinkVisible)) { feed.readLater = begin; return; }
+        feed.readSoon = undefined;
+        if (![...this.sinks].some(sinkVisible)) {
+          clearInterval(feed.readTimer);
+          feed.readTimer = undefined;
+          feed.readLater = begin;
+          return;
+        }
         feed.readLater = undefined;
-        if (!this.context.globalState.get('usageReadingTold') && !this.telling) {
+        if (!started && !this.context.globalState.get('usageReadingTold') && !this.telling) {
           const fewer = 'Only when I ask', every = minutes === 1 ? 'every minute' : `every ${minutes} minutes`;
           this.telling = (async () => {
-            const ans = await vscode.window.showInformationMessage(`Entomatica asks each sign-in's own program how much is used, ${every} while a board is open. No prompt is sent and no model is called.`, fewer, 'OK');
+            const ans = await vscode.window.showInformationMessage(`Entomatica asks each sign-in's own program how much is used, ${every} while a board is visible. No prompt is sent and no model is called.`, fewer, 'OK');
             if (ans === undefined || this.gone) return; // closed without an answer: it is asked again in the next window
             await this.context.globalState.update('usageReadingTold', true);
             if (!this.gone && ans === fewer) await vscode.workspace.getConfiguration('entomatica').update('usage.refreshMinutes', 0, vscode.ConfigurationTarget.Global);
             if (!this.gone && this.state) this.setState();
           })().finally(() => { this.telling = undefined; });
         }
-        ask();
-        feed.readTimer = setInterval(() => (due() ? ask() : undefined), Math.min(minutes * 60000, 2 ** 31 - 1));
+        started = true;
+        // Another window may already have refreshed the rows while this board was hidden.
+        if (feed.readTimer || this.usageStale(minutes)) ask();
+        if (!feed.readTimer) feed.readTimer = setInterval(begin, Math.max(1000, Math.min(minutes * 60000, 2 ** 31 - 1)));
       };
       feed.readSoon = setTimeout(begin, MS.readSoon);
     },

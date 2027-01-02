@@ -49,6 +49,8 @@ Click the Entomatica button (two stacked diamonds) in the activity bar. The [ext
 
 ## Clients
 
+The feed sends complete `board` snapshots by default. A client can acknowledge the latest numeric `revision` with `{"type":"board_ack","revision":1}` to opt into incremental updates. A `board_patch` carries `base`, `revision` and complete replacement rows in `tasks`. Only apply it when the current revision equals `base`, then acknowledge the new revision. Request `{"type":"refresh"}` on a gap. Reconnects, changes to board settings, trust, slot counts, membership or row order, and unacknowledged updates use full snapshots.
+
 Use a task's `group` for its lane and the board's `occupied` for slot use. A Review task can carry `running_via` for activity in its agents, subtasks or a related branch. This does not move the task to Running.
 
 An `accounts` frame with an `error` retains the last good list, or carries `null` before the first successful read. Keep the last readings visible until the feed retries and sends a fresh list.

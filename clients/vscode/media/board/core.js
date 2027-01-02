@@ -482,6 +482,19 @@ function adaptTask(raw) {
   adapted.set(id, t);
   return t;
 }
+// A patch never changes membership, ordering, trust, limits or delivery settings.
+// Keep task objects and cached timelines for every unchanged row.
+function takeBoardPatch(rows) {
+  const changes = new Map(rows.map(r => [String(r?.id), r]));
+  if (changes.size !== rows.length || rows.some(r => !posInt(r?.id) || !adapted.has(String(r.id)))) return false;
+  const tasks = state.tasks.map(t => changes.has(t.id) ? adaptTask(changes.get(t.id)) : t);
+  if (!sameRefs(tasks, state.tasks)) {
+    const live = tasks.filter(t => t.state === "running" || t.state === "starting").map(t => t.id);
+    state = { ...state, tasks, live: sameRefs(live, state.live) ? state.live : live };
+    boardTasksRev += 1;
+  }
+  return true;
+}
 function takeBoard(board) {
   const rawTasks = Array.isArray(board?.tasks) ? board.tasks.map(adaptTask) : [];
   const tasks = sameRefs(rawTasks, state.tasks) ? state.tasks : rawTasks;

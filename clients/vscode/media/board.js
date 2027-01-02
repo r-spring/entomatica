@@ -146,7 +146,9 @@ function pruneDeletedTasks(ids) {
   BoardAgents.prune?.(ids);
   if (typeof BoardTime === "object") BoardTime.prune(ids);
 }
+let snapshotRevision;
 function clearBoardRuntime() {
+  snapshotRevision = undefined;
   state.accounts = []; state.accountsError = "";
   state.addon = null; state.addonStore = null; state.addonSlots = []; state.addonSlotsSig = ""; state.addonSlotsRev = (state.addonSlotsRev || 0) + 1; state.measure = null;
   snapshotReady = false; bumpBoardTasksRev(); indexedBoardRev = -1; indexedAgentsRunRev = -1; renderRunningWhy = new Map();
@@ -174,7 +176,15 @@ const RENDER_MSG = {
     }
   },
   board: (m) => {
-    takeBoard(m.board); state = { ...state, trusted: m.trusted !== false, error: "" };
+    if (Array.isArray(m.patch)) {
+      if (!snapshotReady || !Number.isSafeInteger(m.base) || m.base !== snapshotRevision || m.revision !== m.base + 1 || !takeBoardPatch(m.patch)) {
+        send("boardSnapshot");
+        return false;
+      }
+    } else {
+      takeBoard(m.board); state = { ...state, trusted: m.trusted !== false, error: "" };
+    }
+    snapshotRevision = m.revision;
     if (askedEarly && isBoard()) { const asked = askedEarly; askedEarly = null; hostAsked(...asked); }
   },
   events: (m) => { if (typeof BoardTime === "object") BoardTime.take(m.events); return refreshTasks(takeEvents(m.events)); },

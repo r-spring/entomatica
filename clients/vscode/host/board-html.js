@@ -43,7 +43,7 @@ function createBoardHtmlMethods(rt) {
         send({ type: 'planPresets', presets: normalizePlanPresets(this.context.globalState.get('planPresets', [])) });
       }
       if (this.state.mode !== 'board' || !this.board) return;
-      if (want('board')) send({ type: 'board', trusted: this.trusted, board: this.board });
+      if (want('board')) send({ type: 'board', trusted: this.trusted, board: this.board, ...(this.feed?.revision ? { revision: this.boardRev } : {}) });
       if (want('events') && this.events.length) send({ type: 'events', events: this.events });
       if (want('prStatus')) for (const known of this.prMessages()) send(known);
       if (want('prList')) send(this.prCache ? this.prListMessage() : { type: 'prConfig', refreshSeconds: this.prRefreshSeconds() });

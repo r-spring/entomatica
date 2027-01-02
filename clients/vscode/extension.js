@@ -661,6 +661,9 @@ const setSinkIds = (c, w, f, ids, run) => { const s = [...c.sinks].find((x) => x
 const askAgentMsg = (c, type, m) => (positive(m.id) && typeof m.agent === 'string' && Number.isSafeInteger(m.o) ? c.ask({ type, id: m.id, agent: m.agent, o: m.o, i: Number.isSafeInteger(m.i) && m.i >= 0 ? m.i : 0 }) : undefined);
 const forwardGoal = (c, m, op) => { const o = c.owners.get(Number(m.id)); if (!o) return void c.warn(`#${Number(m.id)} is not open in Codex\u2019s panel in this window, so its goal was not changed. Use the window that opened it.`); if ((o?.kind === 'codex' || o?.kind === 'antigravity') && o.child?.stdin && !o.child.stdin.destroyed) try { o.child.stdin.write(JSON.stringify({ goal: op, ...(typeof m.objective === 'string' ? { objective: m.objective.slice(0, LIM.goalObj) } : {}) }) + '\n'); } catch { /* closed */ } };
 const MESSAGE_HANDLERS = {
+  boardSnapshot(_, w) {
+    if (this.state?.mode === 'board' && this.board) w.postMessage({ type: 'board', trusted: this.trusted, board: this.board, revision: this.boardRev });
+  },
   async ready(_, w) {
     if (!this.state) await this.refresh();
     this.greet(w);

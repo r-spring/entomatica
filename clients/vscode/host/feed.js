@@ -170,6 +170,18 @@ function createFeedMethods(rt) {
 
     line(feed, m) {
       if (feed !== this.feed || !m || typeof m.type !== 'string') return;
+      let patch;
+      if (m.type === 'board_patch') {
+        const changed = new Map();
+        if (!this.board || !positive(m.base) || m.base !== feed.revision || m.revision !== m.base + 1 || !Array.isArray(m.tasks)) return this.ask({ type: 'refresh' });
+        for (const task of m.tasks) {
+          if (!positive(task?.id) || changed.has(task.id) || !this.taskById.has(task.id)) return this.ask({ type: 'refresh' });
+          changed.set(task.id, task);
+        }
+        patch = m.tasks;
+        const tasks = this.board.tasks.map(t => changed.get(t.id) || t);
+        m = { type: 'board', trusted: this.trusted, revision: m.revision, board: { ...this.board, tasks } };
+      }
       switch (m.type) {
         case 'hello':
           if (m.protocol !== 1) { this.stopFeed(); this.forget(); return this.setState({ mode: 'error', error: 'The entomatica command is newer than this extension. Update this extension.' }); }
@@ -185,6 +197,12 @@ function createFeedMethods(rt) {
           this.retries = 0; this.refused = 0; this.doneInPanel(this.board, m.board); this.readAtRuns(this.board, m.board);
           const first = !this.board;
           this.board = m.board; this.indexBoard(m.board); this.trusted = m.trusted === true; this.adoptTerminals(); this.pruneClosing();
+          feed.revision = positive(m.revision);
+          if (feed.revision) this.ask({ type: 'board_ack', revision: feed.revision });
+          // The webview has its own sequence across reader restarts. Hidden views
+          // mark 'board' dirty and receive the complete current snapshot on return.
+          if (patch) m = { type: 'board', patch, base: this.boardRev - 1, revision: this.boardRev };
+          else if (feed.revision) m = { ...m, revision: this.boardRev };
           for (const aid of [...this.agents.keys()]) if (!this.taskById.has(aid)) this.agents.delete(aid);
           if (this.swarms) for (const sid of [...this.swarms.keys()]) if (!this.taskById.has(sid)) this.swarms.delete(sid);
           const watched = new Set(this.watching ? this.watching.split(',').map(Number) : []);

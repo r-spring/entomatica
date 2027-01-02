@@ -480,7 +480,7 @@
           "type": "number",
           "default": 15,
           "minimum": 0,
-          "markdownDescription": "How often, in minutes, Entomatica asks each sign-in's own program who is signed in and how much of its allowance is used, from the first time a board is on screen in this window. No prompt is sent and no model is called. 0 asks only when you choose Refresh in the accounts list."
+          "markdownDescription": "Minutes between usage checks while a board is visible. When enabled, the editor may also check the relevant sign-in when a task starts or ends, even with the board hidden. No prompt is sent and no model is called. Set to 0 for manual refresh only."
         },
         "entomatica.prs.refreshSeconds": {
           "type": "integer",
@@ -605,7 +605,8 @@
   "scripts": {
     "vscode:prepublish": "node recorder/build.js",
     "test": "node --test test/host.test.js test/addon-store.test.js test/cli-env.test.js test/bundled-cli.test.js test/codex-relay.test.js test/antigravity.test.js test/long-horizon.test.js test/card-terminal.test.js test/review-editor.test.js test/integrations.test.js test/setup-ui.test.js test/panels-extra.test.js test/profile-editor.test.js test/plan-setup.test.js test/palette.test.js test/card-badges.test.js test/card-actions.test.js test/agents.test.js test/polish-gaps.test.js test/speech-install.test.js test/wiring-e2e.test.js test/control-desk.test.js test/click-away.test.js test/usage-meters.test.js test/parts.test.js test/theme-design.test.js test/theme-editor.test.js test/pr-live.test.js test/notifications.test.js test/perf-trim.test.js test/reload-adopt.test.js test/linux-parity.test.js test/addons-host.test.js test/addons-bus.test.js test/speech-ui-linux.test.js test/resume-real-e2e.test.js",
-    "test:page": "node --test --test-timeout=60000 \"test/page/*.page.js\"",
+    "test:page": "node --test --test-concurrency=3 --test-timeout=60000 \"test/page/*.page.js\"",
+    "test:performance": "node --test test/board-performance.js",
     "package": "npx --yes @vscode/vsce@3.4.2 package --no-dependencies -o entomatica.vsix",
     "install-local": "npm run package && node scripts/install-local.js"
   }

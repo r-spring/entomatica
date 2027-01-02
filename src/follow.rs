@@ -37,6 +37,7 @@ const SWARM_POST_LIMIT: usize = 30;
 struct Request {
     #[serde(rename = "type")] kind: String,
     #[serde(default)] ids: Vec<u32>,
+    #[serde(default)] revision: u64,
     lines: Option<u16>,
     #[serde(default)] open: Vec<AgentRef>,
     #[serde(default)] id: u32,
@@ -57,7 +58,10 @@ struct OutboundState {
 
 /// Non-blocking stdout JSONL writer with bounded ordered queue and latest-wins coalescing for
 /// replaceable snapshot frames so a stalled consumer never blocks the event loop or grows RAM.
-struct Feed { state: Arc<(Mutex<OutboundState>, Condvar)>, buf: Vec<u8>, said: Option<String> }
+struct Feed {
+    state: Arc<(Mutex<OutboundState>, Condvar)>, buf: Vec<u8>, said: Option<String>,
+    revision: u64, acknowledged: u64,
+}
 
 impl Feed {
     fn spawn_stdout() -> Self {
@@ -86,7 +90,7 @@ impl Feed {
                 }
             }
         });
-        Self { state, buf: Vec::with_capacity(8192), said: None }
+        Self { state, buf: Vec::with_capacity(8192), said: None, revision: 0, acknowledged: 0 }
     }
 
     fn enqueue(&mut self, coalesce_key: Option<String>, frame: Vec<u8>) -> io::Result<()> {
@@ -318,11 +322,32 @@ fn send_board(
         Err(e) => { feed.error(format!("Cannot read the board: {e:#}"))?; return Ok(false); }
     };
     if let Err(e) = history_cache.fill(db, &mut snap.tasks, usage_stamp, force) { feed.error(format!("Cannot read the board's runs: {e:#}"))?; return Ok(false); }
-    tracked.emit_if((snap, trusted), force, |(s, t)| {
+    let previous = tracked.sent.as_ref();
+    if !force && previous.is_some_and(|(b, t)| *t == trusted && *b == snap) { return Ok(false); }
+    // Only patch a snapshot the client has actually consumed. If stdout coalesces
+    // pending frames, the later frame is always a self-contained snapshot.
+    let base = feed.revision;
+    let revision = base + 1;
+    let patch = previous.filter(|(old, t)| {
+        !force && feed.acknowledged == base && *t == trusted
+            && old.version == snap.version && old.limit == snap.limit && old.occupied == snap.occupied
+            && old.deliver == snap.deliver && old.deliver_target == snap.deliver_target
+            && old.tasks.len() == snap.tasks.len()
+            && old.tasks.iter().zip(&snap.tasks).all(|(a, b)| a.id == b.id)
+    });
+    if let Some((old, _)) = patch {
         #[derive(Serialize)]
-        struct BoardLine<'a> { #[serde(rename = "type")] kind: &'static str, trusted: bool, board: &'a Snapshot }
-        feed.send_serialized("board", &BoardLine { kind: "board", trusted: *t, board: s }, Some("board".to_owned()))
-    })
+        struct Patch<'a> { #[serde(rename = "type")] kind: &'static str, base: u64, revision: u64, tasks: Vec<&'a crate::board::Task> }
+        let tasks = old.tasks.iter().zip(&snap.tasks).filter_map(|(a, b)| (a != b).then_some(b)).collect();
+        feed.send_serialized("board_patch", &Patch { kind: "board_patch", base, revision, tasks }, Some("board".into()))?;
+    } else {
+        #[derive(Serialize)]
+        struct BoardLine<'a> { #[serde(rename = "type")] kind: &'static str, revision: u64, trusted: bool, board: &'a Snapshot }
+        feed.send_serialized("board", &BoardLine { kind: "board", revision, trusted, board: &snap }, Some("board".into()))?;
+    }
+    feed.revision = revision;
+    tracked.sent = Some((snap, trusted));
+    Ok(true)
 }
 
 fn send_events(db: &Board, feed: &mut Feed, cursor: &mut i64) -> io::Result<()> {
@@ -701,6 +726,7 @@ fn run(db: &mut Board, backlog: u32, requests: &Receiver<Vec<u8>>, feed: &mut Fe
                 Ok(r) if r.kind == "agent_before" => { let _ = ask.send(Ask::Before(r.id, r.agent, r.o)); }
                 Ok(r) if r.kind == "agent_entry" => { let _ = ask.send(Ask::Entry(r.id, r.agent, r.o, r.i)); }
                 Ok(r) if r.kind == "wake" => { wake = true; }
+                Ok(r) if r.kind == "board_ack" && r.revision == feed.revision => { feed.acknowledged = r.revision; }
                 Ok(r) if r.kind == "refresh" => { let _ = ask.send(Ask::Again); sent_details.clear(); transcript_stamps.clear(); processes.clear(); trust_cache.invalidate(); screens.invalidate_endpoints(); refresh = true; }
                 Ok(_) => {}
                 Err(e) => feed.error(format!("Unreadable request: {e}"))?,

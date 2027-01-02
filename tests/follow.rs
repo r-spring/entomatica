@@ -158,6 +158,37 @@ fn millis(from: Instant, to: Instant) -> i128 {
 }
 
 #[test]
+fn only_acknowledged_boards_receive_incremental_changes() {
+    use std::io::Write;
+    let temp = scratch("follow-patches-");
+    let place = Place { project: temp.path().join("project"), home: temp.path().join("home") };
+    std::fs::create_dir(&place.project).unwrap();
+    ok(&place, &["init", "2"]);
+    ok(&place, &["add", "One"]);
+    ok(&place, &["add", "Two"]);
+    let mut feed = Feed::start(&place);
+    let (_, full) = feed.find("board", |_| true);
+    let ack = |feed: &mut Feed, frame: &Value| {
+        writeln!(feed.input.as_mut().unwrap(), "{}", json!({"type":"board_ack","revision":frame["revision"]})).unwrap();
+    };
+    ack(&mut feed, &full);
+    ok(&place, &["rename", "2", "Changed"]);
+    let (_, delta) = feed.find("board_patch", |_| true);
+    assert_eq!(delta["base"], full["revision"]);
+    assert_eq!(delta["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(delta["tasks"][0]["title"], "Changed");
+    // No acknowledgement means the reader needs a self-contained snapshot.
+    ok(&place, &["rename", "1", "Again"]);
+    let (_, next) = feed.find("board", |m| m["board"]["tasks"][0]["title"] == "Again");
+    assert_eq!(next["board"]["tasks"][1]["title"], "Changed");
+    ack(&mut feed, &next);
+    ok(&place, &["add", "Three"]);
+    feed.find("board", |m| m["board"]["tasks"].as_array().unwrap().len() == 3);
+    writeln!(feed.input.as_mut().unwrap(), "{}", json!({"type":"refresh"})).unwrap();
+    feed.find("board", |_| true);
+}
+
+#[test]
 fn accounts_survive_read_errors_and_identical_repair() {
     use std::io::Write;
     let temp = scratch("follow-accounts-");

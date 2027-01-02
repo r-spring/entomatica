@@ -210,7 +210,7 @@ function createPrsScheduleMethods(rt) {
     maybePollPrs() {
       if (this.state?.mode !== 'board' || !this.board || !this.on() || !this.has('pr')) return;
       if (this.prRefreshSeconds() <= 0 || this.prReading || this.prCache?.available === false) return;
-      if (!this.prWatchOpen && ![...this.sinks].some(sinkVisible)) return;
+      if (![...this.sinks].some(sinkVisible)) return;
       const now = Date.now();
       if (!this.prNextPollAt) { this.prNextPollAt = now + MS.prInitialDelay; return; }
       if (now < this.prNextPollAt) return;

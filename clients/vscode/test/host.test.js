@@ -744,6 +744,28 @@ test('lost feed pipes reconnect once, retain accounts and ignore stale frames', 
   assert.equal(s.fake.sent('start').length, 0);
 });
 
+test('board patches require the acknowledged base and new views get full rows', async (t) => {
+  const s = await open(t, true, { command: '0.36.1' });
+  const page = s.page();
+  await page.tell({ type: 'ready' });
+  const feed = s.fake.feeds[0];
+  const tasks = [1, 2].map(id => ({ id, title: String(id), state: 'queued' }));
+  feed.say({ type: 'board', board: { ...s.fake.board, tasks }, trusted: true, revision: 1 });
+  const base = page.last('board').revision, one = s.client.task(1);
+  const patch = [{ ...tasks[1], title: 'updated' }];
+  feed.say({ type: 'board_patch', tasks: patch, base: 1, revision: 2 });
+  assert.equal(s.client.task(1), one);
+  assert.deepEqual(page.last('board'), { type: 'board', patch, base, revision: base + 1 });
+  assert.deepEqual(feed.asked.filter(r => r.type === 'board_ack').map(r => r.revision), [1, 2]);
+  const other = s.page();
+  await other.tell({ type: 'ready' });
+  assert.deepEqual(other.last('board').board.tasks, [one, patch[0]]);
+  await page.tell({ type: 'boardSnapshot' });
+  assert.deepEqual(page.last('board'), other.last('board'));
+  feed.say({ type: 'board_patch', tasks: patch, base: 1, revision: 2 });
+  assert.equal(feed.asked.at(-1).type, 'refresh');
+});
+
 test('a stalled snapshot retries only the reader and can recover a board over 4 MiB', async (t) => {
   const s = await open(t, true, { command: '0.36.1' });
   const follow = s.fake.follow;
@@ -2124,6 +2146,50 @@ test('a task that needs you or ended is said in a message with a way to its card
 
   s.config.entomatica.notifications = false;
   assert.deepEqual(await say([23, 'attention', 'working'], [24, 'attention', 'idle'], [25, 'hook', stop]), []);
+});
+
+test('periodic usage pauses when hidden and respects shared readings when a board returns', async (t) => {
+  const s = await open(t, true, { command: '0.16.0' });
+  const client = s.client, feed = client.feed, asked = [];
+  s.config.entomatica['usage.refreshMinutes'] = 1;
+  await s.context.globalState.update('usageReadingTold', true);
+  let visible = true;
+  client.sinks.add({ visible: () => visible });
+  client.usage = [{ provider: 'codex', asked: 0 }];
+  t.mock.method(client, 'syncSignIns', async (req) => asked.push(req));
+  t.mock.method(global, 'setTimeout', (run) => run);
+  t.mock.method(global, 'setInterval', (run) => run);
+  client.paceReading(feed);
+  feed.readSoon();
+  assert.equal(asked.length, 1);
+  assert.ok(asked[0].fresh > 0 && asked[0].fresh <= 60);
+
+  visible = false;
+  feed.readTimer();
+  assert.equal(feed.readTimer, undefined);
+  assert.equal(asked.length, 1);
+  // Task transitions still measure just the active sign-in.
+  client.readAtRuns({ tasks: [{ id: 5, state: 'queued' }] }, { tasks: [{ id: 5, state: 'running', provider: 'codex', account: 'work' }] });
+  assert.equal(asked[1].account, 'work');
+  visible = true;
+  client.usage[0].asked = Math.floor(Date.now() / 1000);
+  client.seen();
+  client.seen();
+  feed.readSoon();
+  assert.equal(asked.length, 2, 'another window already refreshed this sign-in');
+  visible = false;
+  feed.readTimer();
+  visible = true;
+  client.usage[0].asked = 0;
+  client.seen();
+  feed.readSoon();
+  assert.equal(asked.length, 3);
+  const previous = feed.readTimer;
+  s.config.entomatica['usage.refreshMinutes'] = 0;
+  client.paceReading(feed);
+  previous();
+  assert.equal(asked.length, 3);
+  assert.equal(feed.readTimer, undefined);
 });
 
 test('sign-ins set to be asked every month are not asked without a pause', async (t) => {
