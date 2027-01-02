@@ -2,6 +2,20 @@
 const assert = require('node:assert/strict');
 const { pageTest } = require('./browser');
 
+pageTest('first board explains concurrency and rejects invalid slot counts without starting work', 'mode=empty', async (page, { sent }) => {
+  const field = page.getByRole('spinbutton', { name: 'Tasks that may run at once' });
+  const create = page.getByRole('button', { name: 'Create board' });
+  for (const value of ['', '65', '1.5', '0']) {
+    await field.fill(value);
+    await create.click();
+  }
+  assert.equal((await sent('create')).length, 0);
+  await field.fill('1');
+  await create.click();
+  assert.deepEqual(await sent('create'), [{ type: 'create', limit: 1 }]);
+  assert.equal((await sent('start')).length, 0);
+}, {width: 320, height: 480});
+
 pageTest('patches keep unchanged rows and request a snapshot on a gap', 'layout=table&command=0.36.1', async (page, { sent }) => {
   const result = await page.evaluate(() => {
     const post = body => window.dispatchEvent(new MessageEvent('message', { data: { type: 'board', ...body } }));

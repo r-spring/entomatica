@@ -49,10 +49,17 @@ function drawBlank() {
     off: () => [h("Entomatica is off in this folder"), p("Your tasks are kept. Anything already running keeps running."), el("div", { cls: "acts" }, act("Turn on", "on", "b-pri"))],
     nocli: () => [h("The entomatica command was not found"), p("Build and install it from the Entomatica project folder:"), el("code", { text: "cargo install --path . --locked" }), el("div", { cls: "acts" }, act("Check again", "refresh", "b-pri"), act("Set its location", "settings"))],
     empty: () => {
-      const count = el("input", { type: "number", min: "1", max: "64", value: "4", ariaLabel: "Tasks that may run at once" });
-      const create = button("Create board", () => send("create", { limit: Math.max(1, Math.floor(Number(count.value)) || 4) }), "", state.entomaticalTasks > 0 ? "b-sec" : "b-pri");
+      const count = el("input", { type: "number", min: "1", max: "64", value: "4", required: true, ariaLabel: "Tasks that may run at once" });
+      const create = button("Create board", () => {
+        if (count.reportValidity()) send("create", { limit: count.valueAsNumber });
+      }, "Create a local board. No agent starts.", state.entomaticalTasks > 0 ? "b-sec" : "b-pri");
       const legacy = state.entomaticalTasks > 0 ? button(`Import from Entomatical (${state.entomaticalTasks} cards)…`, () => send("importEntomatical"), "Create this board and convert all open and done Entomatical cards with their history. Leaves .entomatical/ untouched.", "b-pri") : null;
-      return [h(`No board in ${state.folder || "this folder"} yet`), p("A board is a private .entomatica folder inside this project. Nothing leaves this computer."), el("label", { cls: "blank-field" }, "Tasks that may run at once", count), el("div", { cls: "acts" }, legacy, create)];
+      return [h(`No board in ${state.folder || "this folder"} yet`),
+        p("A board keeps your tasks and their history in this project’s .entomatica folder. Creating it starts no agents."),
+        el("label", { cls: "blank-field" }, "Tasks that may run at once", count),
+        p("Choose 1 to work on one task at a time. You can change this limit later."),
+        el("div", { cls: "acts" }, legacy, create),
+        p("Next, choose New task to write a request. Queue task saves it for later.")];
     },
     error: () => [h("The board could not be read"), p(state.error || ""), el("div", { cls: "acts" }, act("Try again", "refresh", "b-pri"), act("Turn off in this folder", "off", "b-ghost"))],
   };

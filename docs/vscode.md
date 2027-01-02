@@ -4,6 +4,8 @@ A board for the standalone `entomatica` command, in the sidebar or an editor tab
 
 ## Using it
 
+For a first project, set the board limit to **1** and choose the **Starter** layout. On an empty board, **Edit example** opens a draft that you can change before anything runs. **Queue task** saves the request for later. Before starting, check the sign-in, permission and working folder. A worktree is a separate Git checkout where the agent can change files. It still uses the permissions you selected.
+
 1. Install the extension. On 64-bit Windows (x64) and Linux (x64 and arm64) it brings its own `entomatica` command. On other systems, install the command first: see the [command reference](reference.md#build-and-install).
 2. Click the Entomatica button (two stacked diamonds) in the activity bar.
 3. In a folder with no board, choose **Create board**. This makes a private `.entomatica` folder there.

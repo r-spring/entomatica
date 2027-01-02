@@ -9,6 +9,42 @@ const say = (page, ...messages) => page.evaluate(async (list) => {
   render();
 }, messages);
 
+pageTest('new task explains the selected folder, permission and launch result before submission', 'command=0.36.1&view=sidebar&compose=1', async (page, { sent }) => {
+  const preview = (values) => page.evaluate((values) => {
+    for (const [key, value] of Object.entries(values)) {
+      const field = { providerBox, permissionBox, placeBox, afterBox, worktreeBox }[key];
+      if (field === worktreeBox) field.checked = value;
+      else field.value = value;
+      field.dispatchEvent(new Event('change'));
+    }
+    syncComposerText();
+    return eaRun.innerText;
+  }, values);
+  await page.locator('#task-prompt').fill('Check the build');
+  await say(page, { type: 'board', trusted: true, board: await page.evaluate(() => ({ ...board, occupied: 6, limit: 6 })) });
+  assert.match(await preview({}), /Both buttons queue.*All 6 slots/);
+  await say(page, { type: 'board', trusted: true, board: await page.evaluate(() => ({ ...board, occupied: 5, limit: 6 })) });
+  const initial = await preview({ providerBox: 'codex', placeBox: 'terminal', permissionBox: 'ask', worktreeBox: false });
+  assert.match(initial, /Add task tries to start now.*Queue task saves it for later/);
+  assert.match(initial, /Current project folder/);
+  assert.match(initial, /Read only · Reads files, and asks before it changes anything/);
+  const isolated = await preview({ worktreeBox: true, permissionBox: 'bypass', afterBox: '1' });
+  assert.match(isolated, /Both buttons queue.*#1/);
+  assert.match(isolated, /separate folder and branch/);
+  assert.match(isolated, /Full access · Unrestricted access/);
+  assert.ok(await page.locator('#ea-run .warn').isVisible());
+  const panel = await preview({ providerBox: 'antigravity', placeBox: 'panel', afterBox: '' });
+  assert.match(panel, /Permissions set in the panel/);
+  assert.doesNotMatch(panel, /Bypass|Unrestricted access/);
+  const none = await preview({ providerBox: '' });
+  assert.match(none, /pick a program/);
+  assert.doesNotMatch(none, /Permissions|Bypass/);
+  assert.deepEqual(await sent('add'), []);
+  await page.locator('.queue-task-btn').click();
+  const add = (await sent('add')).at(-1);
+  assert.deepEqual([add.start, add.provider, add.permission, add.worktree], [false, '', '', true]);
+}, { width: 320 });
+
 pageTest('a sign-in whose usage has not been read yet leaves the board drawn', 'command=0.28.0&view=editor&compose=1', async (page) => {
   await page.evaluate(() => { providerBox.value = 'claude'; providerBox.dispatchEvent(new Event('change')); });
   await say(page, { type: 'usage', usage: [] });

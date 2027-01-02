@@ -77,14 +77,15 @@ function createFinishMethods(rt) {
       const detail = [
         ...(related ? [caution, ''] : []),
         ...(IN_SESSION.includes(task.state) ? ['Its session is ended and its panel closed first.', ''] : []),
-        streams ? 'What it says is in the output channel Entomatica: Finish. It:' : 'In a terminal you can watch, it:',
+        'Finish brings this work into the project. Mark done, when available, changes only the task status.',
+        '', streams ? 'Follow progress in the Entomatica: Finish output channel.' : 'In a terminal you can watch, Finish follows these steps.',
         '\u2022 commits what is not committed in the task\u2019s folder',
         '\u2022 merges the project\u2019s branch into the task\u2019s branch, in the task\u2019s folder',
         checks ? `\u2022 runs its ${checks === 1 ? 'check' : checks + ' checks'}` : '\u2022 runs its checks, if it has any',
         '\u2022 moves the project\u2019s branch up to the task\u2019s work',
         /^\s*(false|0|off)\s*$/i.test(String(this.prefs['ui.prune-worktree-on-finish'])) ? '\u2022 marks it done, and keeps the task\u2019s folder and branch' : '\u2022 removes the task\u2019s folder and branch, and marks it done',
         '', 'A file that looks like a secret, a conflict or a failed check stops it before the project folder is touched.', '', `${yes} pushes nothing.`,
-        '', 'Finish and push first fetches the branch the project\u2019s branch follows and merges it in too, so the project folder also receives what others pushed. It then pushes the project\u2019s branch: every commit on it that the remote lacks goes, not only this task\u2019s.',
+        '', 'Finish and push first fetches and merges upstream changes. It then pushes every unpublished commit on the project branch, including commits from other tasks.',
       ].join('\n');
       const buttons = this.horizonOn() ? [passBtn, missBtn, yes, push] : [yes, push];
       const answer = await vscode.window.showWarningMessage(`Finish task #${id} ${short(task.title)}?`, { modal: true, detail }, ...buttons);
@@ -342,9 +343,11 @@ function createFinishMethods(rt) {
         : canFinishLocal ? [localBtn, showBtn, fixBtn]
         : canResumeFix ? [resumeFixBtn, showBtn, fixBtn]
         : [showBtn, fixBtn];
-      const note = canFinishInTerminal
-        ? `Finish of #${id}${task ? ' ' + short(task.title) : ''} failed: Git could not authenticate non-interactively. Use Finish in Terminal to authenticate and push.`
-        : `Finish of #${id}${task ? ' ' + short(task.title) : ''} failed. ${short(errStr.split(/\r?\n/)[0] || errStr)}`;
+      const note = canMarkDone
+        ? `Finish stopped because #${id} has no branch. Mark done changes only its status. The files stay in place.`
+        : canFinishInTerminal
+          ? `Finish of #${id}${task ? ' ' + short(task.title) : ''} failed: Git could not authenticate non-interactively. Use Finish in Terminal to authenticate and push.`
+          : `Finish of #${id}${task ? ' ' + short(task.title) : ''} failed. ${short(errStr.split(/\r?\n/)[0] || errStr)}`;
       Promise.resolve(this.err(note, ...buttons)).then(async (a) => {
         if (a === doneBtn) await this.markDone(id);
         else if (a === termBtn) await this.finishInTerminal(id, { verdict: keptVerdict });
@@ -630,7 +633,7 @@ function createFinishMethods(rt) {
       let wait = false;
       if (ran && task.provider && task.flag === 'limited' && this.has('scheduling')) {
         const [now, later] = ['Resume now', 'Wait for the reset'];
-        const detail = `It stopped at a usage limit. ${now} opens the same conversation again${saysOpen(task) || this.canResumeWithCliPrompt(task) ? ` and sends it \u201c${GO_ON}\u201d as your message` : ''}.\n\n${later} opens it by itself once its sign-in\u2019s limit resets, while an editor window has this board open. Nothing is sent to it then.`;
+        const detail = `It stopped at a usage limit. ${now} opens the same conversation on the same sign-in${saysOpen(task) || this.canResumeWithCliPrompt(task) ? ` and sends it \u201c${line}\u201d as your message` : ''}. To start a new conversation on another account, cancel and choose Carry on… on the card.\n\n${later} opens it by itself once its sign-in\u2019s limit resets, while an editor window has this board open. Nothing is sent to it then.`;
         const ans = await vscode.window.showWarningMessage(`Resume ${name}?`, { modal: true, detail }, now, later);
         if (ans !== now && ans !== later) return;
         wait = ans === later;

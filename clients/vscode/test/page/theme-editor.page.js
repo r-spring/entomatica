@@ -73,7 +73,7 @@ editorTest('the practice prompts lead to answers on the sample board without rea
   assert.match(await prompt.innerText(), /Try it.*New task/);
   await page.click('text="Try it"');
   await board.getByRole('button', { name: 'New task', exact: true }).click();
-  assert.match(await board.locator('.st-help').innerText(), /Queue task saves it for later/);
+  assert.match(await board.locator('#ea-run').innerText(), /Queue task saves it for later|Both buttons queue/);
   assert.ok(await board.getByRole('button', { name: 'Queue task', exact: true }).isVisible());
 
   await previewTheme(page, 'Team View');

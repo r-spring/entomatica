@@ -1220,7 +1220,7 @@ const markFormOwn = () => { if (!formOwn) { formOwn = true; startPick = null; re
 
 let composerSig = "", composerFor = null, accountSwap = "", composerDirty = true;
 function syncComposerText({ debounceAlike = false } = {}) {
-  const { provider, account } = parseSignInValue(providerBox.value), parent = parentId && renderTasksById.get(parentId), delivers = worktreeBox.checked && delivering();
+  const { provider, account } = parseSignInValue(providerBox.value), parent = parentId && renderTasksById.get(parentId);
   const showTitle = showTitleBox();
   titleLabel.hidden = !showTitle;
   titleBox.hidden = !showTitle;
@@ -1236,16 +1236,27 @@ function syncComposerText({ debounceAlike = false } = {}) {
   queueButton.title = reason || "Adds this task to Queued without starting it, so you can review, edit, or start it later.";
   setText(eaReason, reason); eaReason.hidden = !reason;
   const word = (box) => box.selectedOptions[0]?.textContent?.trim() || "", holds = (after || []).filter((n) => { const k = renderTasksById.get(String(n)); return k && k.state !== "done"; });
-  const action = holds.length ? `Will queue · it waits for ${numbered(holds)}` : freeSlot() ? "Add task starts immediately · Queue task leaves it queued" : `Will queue · ${state.occupied} of ${state.limit} slots in use`;
+  const action = holds.length ? `Both buttons queue it until ${numbered(holds)} ${holds.length === 1 ? "is" : "are"} done. Start it then.`
+    : !freeSlot() ? `Both buttons queue it. All ${state.limit} slots are in use.`
+    : provider && !state.trusted ? "This board needs trust before an agent can start. Queue task saves it for later."
+    : (provider ? "Add task tries to start now." : "Add task asks you to pick a program.") + " Queue task saves it for later.";
   const orchChosen = agyOrchPicker.value();
-  const settings = [provider ? PROVIDER_NAMES[provider] : "No agent: you pick a program when it starts", provider && modelBox.value.trim(),
+  const settings = [provider ? PROVIDER_NAMES[provider] : "No agent", provider && modelBox.value.trim(),
     provider && !effortBox.disabled && effortBox.value && `${word(effortBox)} effort`,
     orchChosen && agyOrchSummary(orchChosen), !goalBox.hidden && goalBox.checked && "Goal", !swarmBox.hidden && swarmBox.checked && "Swarm", ultracodeSet() === "on" && "Ultracode",
-    provider && permissionBox.value && word(permissionBox), word(placeBox), provider && account, worktreeBox.checked && "Own worktree",
+    word(placeBox), provider && account, worktreeBox.checked ? "Worktree in a separate folder and branch" : "Current project folder",
     parent && `Subtask of ${parent.title}`,
-    after?.length && `After ${numbered(after)}`, checks?.length && plural(checks.length, "check")].filter(Boolean).join(" · ");
-  const runSig = JSON.stringify([action, settings, permissionBox.value]);
-  if (eaRun.dataset.signature !== runSig) { eaRun.dataset.signature = runSig; eaRun.replaceChildren(el("strong", { text: action }), el("div", { text: settings, cls: permissionBox.value === "bypass" ? "warn" : "muted" })); }
+    after?.length && !holds.length && `After ${numbered(after)}`, checks?.length && plural(checks.length, "check")].filter(Boolean).join(" · ");
+  const mode = provider && permissionBox.value, panelMode = placeBox.value === "panel" && agentRow(provider)?.panelPermission === false;
+  const about = mode && (permissionAbout(provider, mode) || (mode === "bypass" && "Can run commands without asking"));
+  const permission = !provider ? "" : panelMode ? "Permissions set in the panel" : [word(permissionBox) || "Default permissions", about].filter(Boolean).join(" · ");
+  const warn = !panelMode && mode === "bypass";
+  const runSig = JSON.stringify([action, settings, permission, warn]);
+  if (eaRun.dataset.signature !== runSig) {
+    eaRun.dataset.signature = runSig;
+    eaRun.replaceChildren(el("strong", { text: action }), el("div", { text: settings, cls: "muted" }));
+    if (permission) eaRun.append(el("div", { text: permission, cls: warn ? "warn" : "muted" }));
+  }
 }
 function syncComposer({ force = false } = {}) {
   if (!boardUi.compose && !force) { composerDirty = true; return; }

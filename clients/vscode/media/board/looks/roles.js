@@ -81,15 +81,48 @@
       (showLine || marks.length || family) && box("op-context", family && text("op-family", family, tree.parentTitle), marks, showLine && text("op-line " + m.line.kind, line, question || m.line.title)), BoardAgents.strip(t));
   }
 
+  let guideDone = savedDrafts.starterGuideDone === true;
+  function finishGuide() {
+    if (guideDone || boardPreview) return;
+    guideDone = true;
+    vscode.setState({ ...(vscode.getState?.() || {}), starterGuideDone: true });
+  }
+  function starterGuide(newTask) {
+    const sample = "Explain what this project does and which file I should read first. Please don’t edit files or run commands.";
+    const canFill = () => !promptBox.value && BoardDrafts.isDraftEmpty(composerDraft()) && !promptGate.busy && dictating?.target !== "prompt";
+    const example = el("blockquote", { text: sample });
+    const edit = button("Edit example", () => {
+      openComposer();
+      if (!canFill()) return;
+      withComposer(() => { promptBox.value = sample; }, "Example added to your draft. Nothing has started.");
+      rememberDraft();
+    }, "", "b-sec");
+    const dismiss = button("Hide guide", () => { finishGuide(); render(); newTask.focus(); }, "Keep using New task without this guide.", "b-ghost");
+    const title = el("h3");
+    const section = el("section", { cls: "st-guide st-first", ariaLabel: "Your first task" },
+      title, el("p", { text: "A task is one request for an agent. Start with a question about the project." }),
+      example, box("st-first-actions", edit, dismiss),
+      box("st-help",
+        el("p", {}, "Before you start, ", el("strong", { text: "check the agent’s permissions" }), ". It can work in this folder or in a separate copy called a worktree."),
+        el("p", {}, "When the agent replies, choose ", el("strong", { text: "Review result" }), " on its card to read the answer and inspect any changes.")));
+    return () => {
+      const empty = canFill();
+      setText(title, state.folder ? "Explore " + state.folder : "Try your first task");
+      example.hidden = !empty;
+      setText(edit, empty ? "Edit example" : "Continue draft");
+      edit.title = empty ? "Open this question in New task. Nothing starts." : "Open New task with your saved draft.";
+      return section;
+    };
+  }
+
   function starterForm() {
-    const help = el("p", { cls: "st-help", text: "Describe one change. Choose who will do it and check their permissions. Add task starts it when possible. Queue task saves it for later." });
     const options = button("More options", () => {
       const open = composerBox.classList.toggle("st-options");
       options.setAttribute("aria-expanded", String(open));
       setText(options, open ? "Fewer options" : "More options");
     }, "Templates, saved prompts and refinement tools.", "b-ghost");
     options.setAttribute("aria-expanded", "false");
-    const guide = box("st-form-head", help, options);
+    const guide = box("st-form-head", options);
     const fields = taskForm.querySelector(":scope > .cmp-grid");
     const labels = ["Agent", "Model", "Effort", "Permissions", "Opens in"];
     if (fields) Array.from(fields.children).forEach((field, i) => { field.dataset.stLabel = labels[i]; });
@@ -100,11 +133,12 @@
   function mount(root, mode, simple) {
     const { drawer, modal } = mountLookLayers(mode, { composer: "modal", label: "Task details" });
     const chips = box("role-filters"), list = box("role-list");
-    const guide = simple && box("st-guide", el("h2", { text: "Your tasks" }), el("p", { text: "Start with New task. Open Details to follow progress or Review result to check changes." }));
-    const tools = box("role-tools", searchBox, simple ? button("Accounts", () => toggleAccounts(true), "Manage your agents and accounts.", "b-sec") : chips, newTaskBtn());
+    const guide = simple && box("st-guide", el("h2", { text: "Your tasks" }));
+    const newTask = newTaskBtn();
+    const tools = box("role-tools", searchBox, simple ? button("Accounts", () => toggleAccounts(true), "Manage your agents and accounts.", "b-sec") : chips, newTask);
     const main = el("div", { cls: "scroll role-main", data: { scroll: "main" } }, guide, tools, simple ? null : usageStrip, noticeBox, list);
     root.append(main, drawer.el, modal.shade, modal.box);
-    return { list, chips, drawer, modal, formGuide: simple && starterForm(), sections: new Map() };
+    return { list, newTask, chips, drawer, modal, formGuide: simple && starterForm(), sections: new Map() };
   }
   function update(model, mode, slots, simple) {
     const { list, chips, drawer, modal, sections } = slots;
@@ -112,7 +146,11 @@
     if (!simple) syncFilterChips(chips, model, filter, (key) => setUi({ filter: key }));
     const groups = order.map((key) => model.byKey[key]).filter((g) => g.cards.length && (simple || filter === "all" || filter === g.key));
     const nodes = [];
-    if (!groups.length) {
+    if (simple && model.tasks.length) finishGuide();
+    if (simple && model.empty && !guideDone && !boardPreview && partOn("starter.guide")) {
+      slots.firstTask ||= starterGuide(slots.newTask);
+      nodes.push(slots.firstTask());
+    } else if (!groups.length) {
       nodes.push(model.empty ? el("p", { cls: "role-empty", text: simple ? "Your first task will appear here." : "No tasks yet." }) : el("p", { cls: "none", text: "No cards match." }));
     }
     // A filtered-out section can otherwise retain every detached card and listener.

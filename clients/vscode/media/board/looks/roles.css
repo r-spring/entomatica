@@ -25,7 +25,13 @@
   .role-main { gap: 16px; padding: clamp(10px, 3vw, 32px); }
   .role-main > * { width: min(100%, 900px); box-sizing: border-box; margin-inline: auto; }
   .st-guide h2 { font-size: 21px; margin: 0; }
-  .st-guide p, .st-help { color: var(--muted); line-height: 1.5; margin: 4px 0 0; max-width: 68ch; }
+  .st-first { background: var(--card); border: 1px solid var(--hair2); border-radius: var(--r-card, 8px);
+    padding: clamp(12px, 3vw, 24px); line-height: 1.5; overflow-wrap: anywhere; }
+  .st-first h3 { color: var(--strong); font-size: 16px; margin: 0; }
+  .st-first p { margin: 8px 0 0; max-width: 68ch; }
+  .st-first blockquote { margin: 12px 0; padding-inline-start: 12px; border-inline-start: 3px solid var(--focus); max-width: 56ch; }
+  .st-first-actions { display: flex; gap: 6px; flex-wrap: wrap; margin: 12px 0 16px; }
+  .st-first-actions .b { min-height: 30px; }
   .st-section { margin-bottom: 20px; }
   .st-group { margin: 0 0 8px; font-size: 14px; color: var(--strong); }
   summary.st-group { cursor: pointer; }
@@ -46,7 +52,6 @@
   .role-actions .b { min-height: 30px; }
   .st-meta > .muted + .muted { padding-left: 6px; border-left: 1px solid var(--hair2); }
   .st-form-head { margin-bottom: 6px; flex-wrap: wrap; }
-  .st-help { flex: 1 1 260px; }
   .cmp-h > :last-child { margin-left: auto; }
   [data-st-label]::before { content: attr(data-st-label); display: block; color: var(--muted); font-size: 12px; margin-bottom: 3px; }
   .cmp-h .agent-key { display: none; }

@@ -43,8 +43,8 @@ body { margin: 0; padding: 0; display: flex; flex-direction: column; min-height:
     .cmp-alike { flex: 1 1 100%; padding: 3px 9px; border-bottom: 1px solid var(--hair); font-size: 11px; line-height: 1.35; color: var(--muted); p { margin: 0; overflow-wrap: anywhere; } } }
   .fld { :is(.cmp-model, > input[type="text"]) { min-height: 26px; padding: 2px 6px; font-size: 13px; } > select + .cmp-model:not([hidden]) { margin-top: 3px; } }
   &[data-look="blank"] { display: flex; }
-  .blank { flex: 1; display: flex; align-items: center; justify-content: center; padding: 24px 16px;
-    .empty { display: flex; flex-direction: column; align-items: center; gap: 10px; max-width: 420px; text-align: center; }
+  .blank { flex: 1; display: flex; align-items: safe center; justify-content: center; padding: 24px 16px;
+    .empty { display: flex; flex-direction: column; align-items: center; gap: 10px; min-width: 0; max-width: 420px; overflow-wrap: anywhere; text-align: center; }
     .ws-emblem { width: 44px; height: 44px; } h3 { font-size: 15px; color: var(--strong); } p { margin: 0; color: var(--muted); }
     code { padding: 4px 8px; border-radius: 4px; background: var(--code, var(--sec)); font: 12px var(--font-mono); user-select: all; }
     .blank-field { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; input { width: 64px; margin: 0; } } .acts { justify-content: center; } }

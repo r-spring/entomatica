@@ -328,13 +328,13 @@ function createUsageAccountsMethods(rt) {
       if (plan.next && globalSetting('entomatica', 'limits.moveOn', false) === true) return this.moveOn(id, plan);
       if (vscode.workspace.getConfiguration('entomatica').get('notifications', true) === false || !this.part('msg.limit')) return;
       if (!plan.next) {
-        const a = await this.warn(`${name} stopped at a usage limit, and no other ${PROVIDERS[plan.provider]} sign-in can take it now.`, 'Carry on\u2026', 'Accounts', 'Open');
+        const a = await this.warn(`${name} stopped at a usage limit, and no other ${PROVIDERS[plan.provider]} sign-in can take it now. Carry on… lets you pick an agent for a new conversation. Resume keeps this one.`, 'Carry on\u2026', 'Accounts', 'Open');
         if (a === 'Carry on\u2026') return this.pageDo('carryOn', { id });
         else if (a === 'Accounts') return this.pageDo('accounts');
         else if (a === 'Open') return this.pageDo('open', id);
         return;
       }
-      const move = `Move to ${plan.next.called}`, a = await this.warn(`${name} stopped at a usage limit on ${plan.from}.`, move, 'Open');
+      const move = `Move to ${plan.next.called}`, a = await this.warn(`${name} stopped at a usage limit on ${plan.from}. Moving ends this session and starts a new conversation on the other sign-in. Resume keeps this conversation.`, move, 'Open');
       if (a === move) return this.moveOn(id, plan);
       if (a === 'Open') return this.pageDo('open', id);
     },
