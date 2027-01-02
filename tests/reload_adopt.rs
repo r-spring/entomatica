@@ -190,6 +190,8 @@ fn attaching_a_restored_tab_cannot_consume_a_new_start_ticket() {
     let ready = read_json_line(&mut out);
     assert_eq!(ready["ready"]["attempt"], ticketed["attempt"]);
     assert_eq!(ready["ready"]["conversation"], "original-tab");
+    writeln!(panel.stdin.as_mut().unwrap(), "{}", json!({ "conversation": "original-tab" })).unwrap();
+    assert_eq!(read_json_line(&mut out)["recorded"], "original-tab");
     writeln!(panel.stdin.as_mut().unwrap(), "{}", json!({ "end": "closed" })).unwrap();
     assert!(panel.wait().unwrap().success());
 }
@@ -209,6 +211,13 @@ fn adopt_adds_untracked_tabs_reactivates_done_tasks_and_respects_delete_tombston
     assert_eq!(t1["state"], "running");
     assert_eq!(t1["group"], "running");
     assert_eq!(t1["reattaching"], true);
+
+    // A matching ID from another provider must not take this detached session.
+    let other = env.json(&[
+        "adopt", "--provider", "codex", "--place", "panel",
+        "--session", "conv-untracked-1", "--state", "running", "--json",
+    ]);
+    assert_eq!(other, json!({ "action": "unchanged", "id": 1 }));
 
     // 2. Attach owner -> idempotent adopt reports already_live.
     let mut p = env.cmd(&["panel", "1", "--attach"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();

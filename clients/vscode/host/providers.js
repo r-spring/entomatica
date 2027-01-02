@@ -22,8 +22,18 @@ const {
   WRAPPER_KEY, WRAPPER_SEC,
   bundledCodex, cleanAgyOrchestrator, collectSwarmWorkerIds, createAgyDiskScanner, dropCodexLeftover, exec, expandHome, firstLine, hasDiskActiveInSubtree, homeDir,
   isClaudeTab, isEntomaticalRelay, isExec, isForeignRelay, isOurRelay, isOurWrapper, labelFits,
-  positive, providerName, selectActiveAgyConversations, short, which,
+  positive, providerName, saysOpen, selectActiveAgyConversations, short, which,
 } = require('./helpers.js');
+
+// A task number can refer to a later attempt, even during one editor reload.
+function runIdentity(t) {
+  return { id: t.id, attempt: t.attempt, provider: t.provider || '', place: t.place || 'terminal', account: t.account || '', session: t.session || '' };
+}
+function sameRun(saved, task) {
+  if (!task) return false;
+  const live = runIdentity(task);
+  return Object.keys(live).every((k) => live[k] === saved[k]);
+}
 
 function createProvidersMethods(rt) {
   const { vscode, cliPath, globalSetting, agyHost } = rt;
@@ -317,31 +327,26 @@ function createProvidersMethods(rt) {
       if (this.gone && !syncNow) return undefined;
       const root = this.root();
       if (!root || !this.context?.workspaceState?.update) return undefined;
+      // The first board frame may adopt surviving terminals before reading the old manifest.
+      if (!syncNow && !this.reloadResumeChecked) return undefined;
       const byId = new Map();
-      const put = (entry) => { if (entry && positive(entry.id) && !byId.has(entry.id)) byId.set(entry.id, entry); };
+      const put = (t) => {
+        if (positive(t?.attempt) && positive(t.id) && ['starting', 'running'].includes(t.state)) byId.set(t.id, runIdentity(t));
+      };
       for (const o of (this.owners || new Map()).values()) {
         if (!o || o.gone || !positive(o.id)) continue;
         const t = this.task(o.id);
         const session = o.conversation || o.thread || o.session || t?.session || '';
-        if (!session) continue;
-        put({
-          id: o.id, provider: o.kind, place: 'panel', session,
-          wasBusy: Boolean(o.running), title: o.title || t?.title || '', folder: o.folder || '',
-        });
+        if (!session || t?.provider !== o.kind || t.place !== 'panel' || session !== t.session || (o.ready?.attempt && t.attempt !== o.ready.attempt)) continue;
+        put(t);
       }
       for (const t of Array.isArray(this.board?.tasks) ? this.board.tasks : []) {
         if (!t || !positive(t.id) || !t.session) continue;
-        if (t.provider === 'claude' && t.place === 'panel' && ['starting', 'running'].includes(t.state)) {
-          put({ id: t.id, provider: 'claude', place: 'panel', session: t.session, wasBusy: t.attention !== 'idle', title: t.title || '' });
-        }
+        if (t.provider === 'claude' && t.place === 'panel') put(t);
       }
       for (const id of (this.terminals || new Map()).keys()) {
         const t = this.task(id);
-        if (!t || !['starting', 'running'].includes(t.state)) continue;
-        put({
-          id: t.id, provider: t.provider || '', place: t.place || 'terminal', session: t.session || '',
-          held: Boolean(t.held), hadTerminal: true, title: t.title || '',
-        });
+        if (t && t.place !== 'panel') put(t);
       }
       const tasks = [...byId.values()];
       if (!tasks.length) {
@@ -567,7 +572,18 @@ function createProvidersMethods(rt) {
       }
     },
 
-    async attachAntigravityOwner(task, conv, { openTab = false, initialState = '', automatic = true, convs, diskActive, extraLinks, killedIds } = {}) {
+    attachedToRun(owner, ready, root, expected) {
+      const cur = this.task(owner.id);
+      if (!this.gone && this.on() && this.trusted && samePath(root, this.root()) && !owner.gone && !owner.closing &&
+          this.owners.get(owner.id) === owner && ready.task === owner.id && ready.conversation === expected.session &&
+          ready.attempt === expected.attempt && sameRun(expected, cur) && ['starting', 'running'].includes(cur.state)) return true;
+      owner.quiet = true;
+      this.tellOwner(owner, { detach: true, why: 'Session changed during reload' });
+      this.closeOwner(owner);
+      return false;
+    },
+
+    async attachAntigravityOwner(task, conv, { openTab = false, initialState = '', automatic = true, convs, diskActive, extraLinks, killedIds, expected } = {}) {
       const id = task?.id, root = this.root(), cli = cliPath();
       if (this.gone || !this.trusted || !this.on() || !positive(id) || !conv || !root || !cli) return false;
       if (!this.has('panelAttach') || this.panelAttachUnsupported) return false;
@@ -586,6 +602,7 @@ function createProvidersMethods(rt) {
           return false;
         }
         const r = first.ready;
+        if (expected && !this.attachedToRun(owner, r, root, expected)) return false;
         Object.assign(owner, {
           ready: r, quiet: false,
           title: typeof r.title === 'string' && r.title ? r.title : (task.title || ''),
@@ -597,6 +614,7 @@ function createProvidersMethods(rt) {
         const rec = this.ownerAnswer(owner, (m) => typeof m.recorded === 'string' || typeof m.error === 'string', MS.record);
         this.tellOwner(owner, { conversation: conv });
         const ans = await rec;
+        if (expected && !this.attachedToRun(owner, r, root, expected)) return false;
         if (!ans || ans.recorded !== conv) {
           owner.quiet = true;
           this.tellOwner(owner, { end: 'gone', why: 'Could not re-attach conversation' });
@@ -607,6 +625,7 @@ function createProvidersMethods(rt) {
         if (openTab && (!this.agyTabs.has(conv) || !automatic) && this.context.globalState.get('antigravityPanelAgreed') === true && vscode.extensions.getExtension(agy.EXTENSION)) {
           const tab = await this.openAgyTab(conv, { folder: owner.folder, automatic }).catch(() => undefined);
           if (!automatic && tab) await this.focusAgyTab(tab);
+          if (expected && !this.attachedToRun(owner, r, root, expected)) return false;
         }
         let nextState = initialState;
         if (nextState === 'idle') {
@@ -647,6 +666,7 @@ function createProvidersMethods(rt) {
           return false;
         }
         const r = first.ready;
+        if (opts.expected && !this.attachedToRun(owner, r, root, opts.expected)) return false;
         Object.assign(owner, {
           ready: r, quiet: false,
           title: typeof r.title === 'string' && r.title ? r.title : (task.title || ''),
@@ -668,12 +688,14 @@ function createProvidersMethods(rt) {
       const root = this.root();
       const saved = this.context?.workspaceState?.get?.(RELOAD_STATE_KEY);
       if (!isObj(saved) || !root || !samePath(saved.root, root) || !Array.isArray(saved.tasks)) return;
-      if (Date.now() - Number(saved.at || 0) > MS.reloadResumeTtl) {
+      if (!Number.isFinite(saved.at) || saved.at > Date.now() || Date.now() - saved.at > MS.reloadResumeTtl) {
         this.context.workspaceState.update(RELOAD_STATE_KEY, undefined);
         return;
       }
       const q = new Map();
-      for (const item of saved.tasks) if (isObj(item) && positive(item.id)) q.set(item.id, item);
+      for (const item of saved.tasks) {
+        if (isObj(item) && positive(item.id) && positive(item.attempt) && sameRun(item, this.task(item.id))) q.set(item.id, item);
+      }
       if (q.size) {
         this.reloadResumeQueue = q;
         this.reloadResumeStartedAt = Date.now();
@@ -685,8 +707,13 @@ function createProvidersMethods(rt) {
       if (this.gone || this.reconcilingPanels || !this.trusted || !this.on()) return;
       const tasks = Array.isArray(this.board?.tasks) ? this.board.tasks : [];
       const queue = this.reloadResumeQueue instanceof Map ? this.reloadResumeQueue : null;
+      for (const [id, saved] of queue || []) {
+        const task = this.task(id);
+        if (!sameRun(saved, task) || this.owners.has(id) || ['done', 'queued'].includes(task.state)
+          || Date.now() - this.reloadResumeStartedAt > MS.reloadResumeTtl) queue.delete(id);
+      }
       const lost = tasks.filter((t) => t && positive(t.id) && !this.owners.has(t.id)
-        && (t.state === 'interrupted' || t.reattaching === true || (queue && queue.has(t.id) && t.state !== 'done')));
+        && (t.state === 'interrupted' || t.reattaching === true || queue?.has(t.id))).map((t) => ({ ...t, ...runIdentity(t) }));
       if (!lost.length) {
         if (queue && !queue.size) this.reloadResumeQueue = null;
         clearTimeout(this.reconcileTimer); this.reconcileTimer = undefined;
@@ -694,6 +721,11 @@ function createProvidersMethods(rt) {
       }
       const root = this.root(), cli = cliPath();
       if (!root || !cli) return;
+      const stillHere = () => !this.gone && this.trusted && this.on() && samePath(root, this.root());
+      const current = (t) => {
+        const cur = this.task(t.id);
+        return stillHere() && sameRun(t, cur) && cur.state === t.state && !this.owners.has(t.id);
+      };
       this.reconcilingPanels = true;
       clearTimeout(this.reconcileTimer); this.reconcileTimer = undefined;
       let resolved = false, stillRunning = false;
@@ -705,14 +737,14 @@ function createProvidersMethods(rt) {
         const withConv = agyLost.filter((t) => !!t.session && !!agyExt);
         const resolveTasks = async (list) => {
           if (!list.length) return false;
-          const results = await Promise.all(list.map((t) => exec(cli, ['--project', root, 'resolve', String(t.id)])));
+          const results = await Promise.all(list.filter(current).map((t) => exec(cli, ['--project', root, 'resolve', String(t.id)])));
           return results.some((out) => out.ok);
         };
         if (await resolveTasks(noCheck)) resolved = true;
-        if (withConv.length) {
+        if (withConv.some(current)) {
           const wantWake = withConv.some((t) => t.reattaching || queue?.has(t.id)) || this.context.globalState.get('antigravityPanelAgreed') === true;
           let all = await this.antigravity().conversations(true).catch(() => undefined);
-          if (!all && !this.agyReconcileWoke && wantWake) {
+          if (!all && !this.agyReconcileWoke && wantWake && withConv.some(current)) {
             this.agyReconcileWoke = true;
             all = await this.antigravity().conversations(false).catch(() => undefined);
           }
@@ -721,12 +753,14 @@ function createProvidersMethods(rt) {
             const view = agy.propagateParentLinks(all, extraLinks, killedIds);
             const stopped = [];
             for (const t of withConv) {
+              if (!current(t)) continue;
               const c = view.get(t.session);
               const downward = this.hasDownwardActiveWork(t.id, t.session, view, diskActive, extraLinks, killedIds);
-              const fromReload = Boolean(t.reattaching || queue?.has(t.id));
+              const fromReload = Boolean(t.reattaching || (queue?.has(t.id) && ['starting', 'running'].includes(t.state)));
               if (canAttach) {
                 if (c && (c.running || c.waiting || downward || fromReload || this.agyTabs.has(t.session))) {
                   const attached = await this.attachAntigravityOwner(t, t.session, {
+                    expected: fromReload ? t : undefined,
                     openTab: fromReload && !this.agyTabs.has(t.session),
                     initialState: c.waiting ? 'waiting' : (c.running || downward) ? 'running' : 'idle',
                     convs: view, diskActive, extraLinks, killedIds,
@@ -751,7 +785,8 @@ function createProvidersMethods(rt) {
         }
         // Codex & Grok panel re-attachment after reload
         for (const kind of ['codex', 'grok']) {
-          const relayLost = lost.filter((t) => t.provider === kind && t.place === 'panel' && t.session && (t.reattaching || queue?.has(t.id)));
+          const relayLost = lost.filter((t) => t.provider === kind && t.place === 'panel' && t.session
+            && ['starting', 'running'].includes(t.state) && (t.reattaching || queue?.has(t.id)));
           if (!relayLost.length) continue;
           if (!canAttach || !this.has(kind)) { for (const t of relayLost) queue?.delete(t.id); continue; }
           const announced = kind === 'codex' ? this.codexAnnounced() : this.grokAnnounced();
@@ -761,7 +796,8 @@ function createProvidersMethods(rt) {
             continue;
           }
           for (const t of relayLost) {
-            const ok = await this.attachRelayPanel(kind, t);
+            if (!current(t)) continue;
+            const ok = await this.attachRelayPanel(kind, t, { expected: t });
             if (ok) { queue?.delete(t.id); resolved = true; }
             else if (Date.now() - (this.reloadResumeStartedAt || 0) < 60000) stillRunning = true;
             else queue?.delete(t.id);
@@ -771,47 +807,57 @@ function createProvidersMethods(rt) {
         if (queue && queue.size) {
           for (const [id, saved] of [...queue.entries()]) {
             const t = this.task(id);
-            if (!t || t.state === 'done') { queue.delete(id); continue; }
+            if (!stillHere() || !sameRun(saved, t) || ['queued', 'done'].includes(t.state)) { queue.delete(id); continue; }
             if (saved.provider === 'claude' && saved.place === 'panel' && t.session) {
               if (['starting', 'running'].includes(t.state)) { queue.delete(id); continue; }
               if (!vscode.extensions.getExtension(CLAUDE_EXT) || !this.panelConnected()) { queue.delete(id); continue; }
               if (!this.reloadClaudeTimers.has(id)) {
                 const timer = setTimer(async () => {
                   this.reloadClaudeTimers.delete(id);
-                  if (this.gone) return;
                   const cur = this.task(id);
-                  if (!cur || ['starting', 'running', 'done'].includes(cur.state) || !cur.session) return;
-                  await this.prepareClaudePanelResume(cur).catch(() => undefined);
+                  const canOpen = () => stillHere() && sameRun(saved, this.task(id)) &&
+                    ['review', 'failed', 'interrupted'].includes(this.task(id).state) && this.panelConnected();
+                  if (!canOpen()) return;
+                  try { await this.prepareClaudePanelResume(cur); } catch { return; }
+                  if (!canOpen()) return;
                   const col = this.tabColumn(true);
                   await vscode.commands.executeCommand(OPEN_PANEL, ...(col !== undefined ? [cur.session, undefined, col] : [cur.session])).catch(() => undefined);
                 }, MS.reloadClaudeGrace);
                 this.reloadClaudeTimers.set(id, timer);
               }
               queue.delete(id);
-            } else if (saved.hadTerminal) {
+            } else if (saved.place !== 'panel') {
               if (this.terminals.has(id)) { queue.delete(id); continue; }
               if (t.held && ['starting', 'running'].includes(t.state)) {
                 this.openTerminal(t, ['attach', String(id)], true);
                 queue.delete(id);
-              } else if (!t.held && t.session && ['review', 'failed', 'interrupted'].includes(t.state)) {
-                if (t.state === 'interrupted') await exec(cli, ['--project', root, 'resolve', String(id)]);
-                const rq = await exec(cli, ['--project', root, 'requeue', String(id)]);
-                if (rq.ok) {
-                  this.openTerminal(t, ['start', String(id)], true);
-                  resolved = true;
-                }
-                queue.delete(id);
               } else if (!['starting', 'running'].includes(t.state)) {
                 queue.delete(id);
+                if (!t.provider || !t.session) continue;
+                if (t.state === 'interrupted') {
+                  this.askOpen('warn', `Check whether #${id} stopped before resuming its terminal session.`, id);
+                  continue;
+                }
+                if (!['review', 'failed'].includes(t.state)) continue;
+                const expected = { ...saved, state: t.state };
+                const sends = saysOpen(t) || this.canResumeWithCliPrompt(t) ? ' and sends “Resume.” as your message' : '';
+                this.info(`The terminal for #${id} ${short(t.title)} ended. Resume opens the saved conversation${sends}.`, 'Resume', 'Open card')
+                  .then((choice) => {
+                    if (!current(expected) || this.terminals.has(id)) return;
+                    if (choice === 'Resume') return this.resumeTask(id);
+                    if (choice === 'Open card') return this.pageDo('open', id);
+                  }).catch((e) => { if (stillHere()) this.err(reason(e)); });
               }
+            } else if (!['starting', 'running'].includes(t.state)) {
+              queue.delete(id);
             }
           }
-          if (!queue.size) this.reloadResumeQueue = null;
         }
-        if (resolved && !this.gone) await this.changed();
+        if (queue && !queue.size && this.reloadResumeQueue === queue) this.reloadResumeQueue = null;
+        if (resolved && stillHere()) await this.changed();
       } finally {
         this.reconcilingPanels = false;
-        if (stillRunning && !this.gone) {
+        if (stillRunning && stillHere()) {
           this.reconcileTimer = setTimer(() => { this.reconcileTimer = undefined; if (!this.gone) this.reconcileInterruptedPanels(); }, MS.followWaiting);
         }
       }
@@ -1124,7 +1170,7 @@ function createProvidersMethods(rt) {
       if (!this.has('grok') || !vscode.extensions.getExtension(grokPanel.GROK_EXTENSION)) return;
       return this.refreshPanelBinary({
         cacheKey: 'grok', keptField: 'grokKept', sec: grokPanel.GROK_SECTION, key: grokPanel.GROK_KEY, binName: 'entomatica-grok',
-        isOurs: grokPanel.isOurGrokRelay, remoteBefore: true, copy: ({ beside, home, version, cli }) => keepGrokRelayAsync(beside, home, version, cli),
+        isOurs: grokPanel.canRefreshGrokRelay, remoteBefore: true, copy: ({ beside, home, version, cli }) => keepGrokRelayAsync(beside, home, version, cli),
         onUpdated: (relay, cur) => this.codexLog(`[grok] refreshed grok.cliPath to stable ${relay} (was ${cur})`),
         onError: (e) => this.codexLog(`[grok] could not refresh entomatica-grok: ${reason(e)}`),
       });

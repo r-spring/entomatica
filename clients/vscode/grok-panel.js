@@ -5,7 +5,7 @@
 
 const path = require('path');
 const {
-  cliEnv, inside, parseJson, samePath, setTimer, reason, relayBeside: utilRelayBeside, relaySetting, defaultRelayMaxAgeMs,
+  cliEnv, inside, isUncPath, parseJson, samePath, setTimer, reason, relayBeside: utilRelayBeside, relaySetting, defaultRelayMaxAgeMs,
   readRelayAnnouncement, relayAnnounced, relayBefore, relayConnectPlan, relayDisconnectPlan,
 } = require('./host-util');
 const { keepGrokRelayAsync, grokRelayIn } = require('./codex-relay');
@@ -18,12 +18,27 @@ const SESSION_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/, RESERVED_SESSION_RE = /^
 const nonEmpty = (v) => typeof v === 'string' && v.trim().length > 0;
 const baseOf = (v) => path.win32.basename(path.posix.basename(v.trim()));
 const isOurGrokRelay = (v) => typeof v === 'string' && /^entomatica-grok(\.exe)?$/i.test(baseOf(v));
+// A bare name deliberately resolves in each extension host's PATH. Never replace
+// that choice or a synced path from another OS during automatic staging.
+function canRefreshGrokRelay(setting, windows = process.platform === 'win32') {
+  if (!isOurGrokRelay(setting)) return false;
+  const value = setting.trim();
+  if (windows) return /^[a-z]:[\\/]/i.test(value) || isUncPath(value);
+  return !isUncPath(value) && path.posix.isAbsolute(value) && path.posix.basename(value) === 'entomatica-grok';
+}
 const isEntomaticalGrokRelay = (v) => typeof v === 'string' && /^entomatical-grok(\.exe|\.cmd|\.js)?$/i.test(baseOf(v));
 const relayBeside = (cli, windows) => utilRelayBeside(cli, 'entomatica-grok', Boolean(windows));
 const grokSetting = (vscode) => relaySetting(vscode, GROK_SECTION, GROK_KEY);
 const readAnnouncement = (home, pid, fsImpl, maxAgeMs = 0) => readRelayAnnouncement(home ? path.join(home, GROK_RELAYS) : '', pid, { fs: fsImpl, requireEndpoint: true, maxAgeMs });
 const grokAnnounced = (home, pid, kill, fsImpl, maxAgeMs = defaultRelayMaxAgeMs()) => relayAnnounced(home ? path.join(home, GROK_RELAYS) : '', pid, { kill, fs: fsImpl, requireEndpoint: true, maxAgeMs });
-const grokPanelState = ({ extensionInstalled, setting, announced }) => (!extensionInstalled ? 'missing' : !isOurGrokRelay(setting) ? 'off' : announced ? 'connected' : 'restart');
+function grokPanelState({ extensionInstalled, setting, announced, windows = process.platform === 'win32' }) {
+  if (!extensionInstalled) return 'missing';
+  if (!isOurGrokRelay(setting)) return 'off';
+  // A change in another window does not invalidate an already live conversation.
+  if (announced) return 'connected';
+  const bare = windows ? /^entomatica-grok(\.exe)?$/i.test(setting.trim()) : setting.trim() === 'entomatica-grok';
+  return bare || canRefreshGrokRelay(setting, windows) ? 'restart' : 'off';
+}
 const readBefore = (fsImpl, file) => relayBefore(file, '', fsImpl);
 
 const PLAN_BASE = { label: 'Grok', section: GROK_SECTION, key: GROK_KEY, binName: 'entomatica-grok', isOurs: isOurGrokRelay, isTheirs: isEntomaticalGrokRelay };
@@ -45,10 +60,11 @@ async function applyWrites({ vscode, fs, home }, writes) {
 
 const log = (host, text) => { try { host.log?.(text); } catch {} };
 
-async function confirmAndApply(host, plan, yes, verb, beforeApply) {
+async function confirmAndApply(host, plan, current, yes, verb, beforeApply) {
   if (await host.vscode.window.showWarningMessage(plan.question, { modal: true, detail: plan.detail.join('\n\n') }, yes) !== yes) return false;
   try {
     if (typeof beforeApply === 'function') await beforeApply();
+    if (grokSetting(host.vscode) !== current) throw new Error('grok.cliPath changed while the dialog was open. Review the new value and try again.');
     await applyWrites(host, plan.writes);
     return true;
   } catch (err) {
@@ -89,7 +105,7 @@ async function connectGrokPanel(host) {
   const stage = async () => {
     if (needsStage && typeof fs.statSync === 'function') await keepGrokRelayAsync(beside, home, version || '', cli);
   };
-  if (!await confirmAndApply(host, plan, 'Connect', 'connected', stage)) return false;
+  if (!await confirmAndApply(host, plan, current, 'Connect', 'connected', stage)) return false;
   log(host, `connected: ${GROK_SETTING} names ${relay} (it named ${current || 'nothing'})`);
   return true;
 }
@@ -100,7 +116,7 @@ async function disconnectGrokPanel(host) {
   if (!home || !path.isAbsolute(home)) { vscode.window.showErrorMessage('Entomatica: ENTOMATICA_HOME must be a full path.'); return false; }
   const beforeFile = path.join(home, GROK_BEFORE);
   const plan = disconnectPlan({ current, beforeFile, kept: readBefore(fs, beforeFile) });
-  if (!await confirmAndApply(host, plan, 'Disconnect', 'disconnected')) return false;
+  if (!await confirmAndApply(host, plan, current, 'Disconnect', 'disconnected')) return false;
   log(host, `disconnected: ${GROK_SETTING} ${plan.writes[0].value ? `names ${plan.writes[0].value}` : 'removed'}`);
   return true;
 }
@@ -156,7 +172,7 @@ function relayCommand(net, announcement, msg, { timeoutMs = RELAY_TIMEOUT_MS, pl
 
 module.exports = {
   GROK_EXTENSION, GROK_SECTION, GROK_KEY, GROK_RELAYS, GROK_BEFORE, MAX_RELAY_REST,
-  isOurGrokRelay, isEntomaticalGrokRelay, relayBeside, grokSetting, readAnnouncement, grokAnnounced,
+  isOurGrokRelay, canRefreshGrokRelay, isEntomaticalGrokRelay, relayBeside, grokSetting, readAnnouncement, grokAnnounced,
   grokPanelState, readBefore, connectPlan, disconnectPlan, applyWrites, connectGrokPanel,
   disconnectGrokPanel, ownerArgs, spawnGrokOwner, promptMessage, cancelMessage, resumeMessage,
   relayAddress, relayCommand,

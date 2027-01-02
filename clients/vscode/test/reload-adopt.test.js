@@ -75,13 +75,14 @@ function makeHarness(t, { root, wsData = new Map(), gsData = new Map(), tasks = 
   fs.mkdirSync(path.join(proj, '.entomatica'), { recursive: true });
   fs.writeFileSync(path.join(proj, '.entomatica', 'board.sqlite3'), '');
   const board = { version: 1, limit: 4, occupied: 0, tasks: tasks.map((x) => ({ ...x })) };
-  const calls = { adopted: [], attached: [], spawned: [], executed: [], terminals: [], archived: [], disposedTabs: [] };
+  const calls = { adopted: [], attached: [], spawned: [], executed: [], terminals: [], archived: [], disposedTabs: [], info: [], cli: [] };
   let feed;
 
   const execStub = (file, args, opts, cb) => {
     const done = typeof opts === 'function' ? opts : cb;
     const rest = args.slice(args[0] === '--project' ? 2 : 0);
     const verb = rest[0];
+    calls.cli.push(rest);
     if (verb === 'adopt') {
       calls.adopted.push(rest);
       const get = (k) => { const i = rest.indexOf(k); return i >= 0 ? rest[i + 1] : ''; };
@@ -222,7 +223,7 @@ function makeHarness(t, { root, wsData = new Map(), gsData = new Map(), tasks = 
       },
       onDidCloseTerminal: () => ({ dispose() {} }),
       onDidChangeWindowState: () => ({ dispose() {} }),
-      showInformationMessage: async () => undefined,
+      showInformationMessage: async (...args) => { calls.info.push(args); },
       showWarningMessage: async () => undefined,
       showErrorMessage: async () => undefined,
     },
@@ -265,8 +266,15 @@ function makeHarness(t, { root, wsData = new Map(), gsData = new Map(), tasks = 
     if (client && !client.gone) client.dispose();
   });
 
-  const wait = (ms = 80) => new Promise((r) => setTimeout(r, ms));
-  return { proj, board, calls, ext, client, context, vscode, wsData, gsData, wait, feed: () => feed };
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  const ready = async () => {
+    const deadline = Date.now() + 5000;
+    while (!client.reloadResumeChecked || client.syncingTabs || client.reconcilingPanels) {
+      assert.ok(Date.now() < deadline, 'the initial board and panel reconciliation should settle');
+      await wait(5);
+    }
+  };
+  return { proj, board, calls, ext, client, context, vscode, wsData, gsData, wait, ready, feed: () => feed };
 }
 
 test('matchesWorkspaceFolder and selectActiveAgyConversations filter workspace and nest children under parent', () => {
@@ -333,9 +341,7 @@ test('swarm frames cache/replay to sinks and folded_worker adopt responses are i
     return origExecFile(bin, args, opts, cb);
   };
   // Wait for startup feed and initial syncActiveTabs to settle before resetting state.
-  for (let i = 0; i < 60 && (!h.client.board || !h.client.trusted || h.client.syncingTabs); i += 1) {
-    await h.wait(25);
-  }
+  await h.ready();
   const posted = [];
   h.client.sinks.add({ webview: { postMessage: (m) => posted.push(m) }, visible: () => true, watch: [], detail: [], procs: [], ready: true, held: [] });
   const swarmDetail = {
@@ -393,7 +399,7 @@ test('syncActiveTabs adopts untracked running Antigravity tabs and reactivates d
     agyConversations: agyMap,
   });
 
-  await h.wait(120);
+  await h.ready();
 
   // 1. Existing done task #112 was automatically re-attached (not duplicated).
   assert.ok(h.calls.attached.some((a) => a.id === 112 && a.isAttach), 'done task #112 should auto-attach when its tab runs again');
@@ -412,7 +418,7 @@ test('syncActiveTabs adopts untracked running Antigravity tabs and reactivates d
   assert.deepEqual(h.calls.archived, [], 'must never archive a still-running conversation');
 });
 
-test('window reload detaches owners cleanly, keeps Antigravity tabs open, and auto-reattaches/resumes after reload', async (t) => {
+test('reload preserves Antigravity tabs and live terminals but only offers to resume an ended terminal', async (t) => {
   const proj = fs.mkdtempSync(path.join(scratch, 'reload-'));
   const normProj = WINDOWS ? proj.replace(/\\/g, '/').toLowerCase() : proj.replace(/\\/g, '/');
   const wsData = new Map();
@@ -430,7 +436,7 @@ test('window reload detaches owners cleanly, keeps Antigravity tabs open, and au
       { id: 3, title: 'Term task', provider: 'claude', place: 'terminal', held: false, session: 'sess-term', state: 'running', group: 'running', attempt: 1 },
     ],
   });
-  await h1.wait(120);
+  await h1.ready();
 
   // Attach an open Antigravity tab and open terminal records in window 1.
   const openTab = {
@@ -453,6 +459,7 @@ test('window reload detaches owners cleanly, keeps Antigravity tabs open, and au
   const saved = wsData.get(helpers.RELOAD_STATE_KEY);
   assert.ok(saved && Array.isArray(saved.tasks), 'reload manifest must be persisted in workspaceState');
   assert.deepEqual(saved.tasks.map((x) => x.id).sort((a, b) => a - b), [1, 2, 3]);
+  assert.deepEqual(saved.tasks.find((x) => x.id === 3), { id: 3, provider: 'claude', place: 'terminal', account: '', session: 'sess-term', attempt: 1 });
 
   // Second (reloaded) window: task #1 has reattaching=true, task #2 is still held running, task #3 was killed by reload -> review.
   const h2 = makeHarness(t, {
@@ -463,11 +470,91 @@ test('window reload detaches owners cleanly, keeps Antigravity tabs open, and au
       { id: 3, title: 'Term task', provider: 'claude', place: 'terminal', held: false, session: 'sess-term', state: 'review', group: 'review', attempt: 1 },
     ],
   });
-  await h2.wait(150);
+  await h2.ready();
 
   assert.ok(h2.calls.attached.some((a) => a.id === 1 && a.isAttach), 'reloaded window must automatically re-attach Antigravity panel task #1');
   assert.ok(h2.calls.terminals.some((term) => Array.isArray(term.shellArgs) && term.shellArgs.includes('attach') && term.shellArgs.includes('2')), 'reloaded window must re-open held terminal #2');
-  assert.ok(h2.calls.terminals.some((term) => Array.isArray(term.shellArgs) && term.shellArgs.includes('start') && term.shellArgs.includes('3')), 'reloaded window must resume non-held terminal #3');
+  assert.ok(h2.calls.info.some(([text, button]) => /terminal for #3.*sends “Resume.”/.test(text) && button === 'Resume'));
+  assert.equal(h2.calls.terminals.length, 1);
+  assert.equal(h2.calls.cli.some(([verb]) => ['requeue', 'resolve', 'start'].includes(verb)), false);
+  assert.equal(h2.board.tasks[2].state, 'review');
+});
+
+function reloadHarness(t, saved, tasks) {
+  const root = fs.mkdtempSync(path.join(scratch, 'identity-'));
+  const wsData = new Map([[helpers.RELOAD_STATE_KEY, { root, at: Date.now(), tasks: saved }]]);
+  return makeHarness(t, { root, wsData, tasks });
+}
+
+test('reload ignores changed identities and old manifests without an attempt', async (t) => {
+  const edits = [{ provider: 'codex' }, { place: 'terminal' }, { attempt: 2 }, { session: 'other' }, { account: 'other' }, {}];
+  const saved = edits.map((_, i) => ({ id: i + 1, provider: 'claude', place: 'held', session: 'session-' + i, account: 'work', attempt: 1 }));
+  const tasks = saved.map((s, i) => ({ ...s, ...edits[i], title: 'Held', state: 'running', group: 'running', held: true }));
+  delete saved.at(-1).attempt;
+  const h = reloadHarness(t, saved, tasks);
+  await h.ready();
+  assert.equal(h.client.reloadResumeChecked, true);
+  assert.equal(h.client.reloadResumeQueue, null);
+  assert.deepEqual(h.calls.terminals, []);
+});
+
+test('a delayed Resume choice cannot start a changed task and applies once to a matching one', async (t) => {
+  const saved = [1, 2].map((id) => ({ id, provider: 'claude', place: 'terminal', session: 'session-' + id, account: 'work', attempt: 1 }));
+  const h = reloadHarness(t, saved, saved.map((s) => ({ ...s, title: 'Terminal', state: 'failed', group: 'needs-input' })));
+  const resumed = [], choices = [];
+  h.client.info = (text, action) => new Promise((resolve) => choices.push(() => resolve(action)));
+  h.client.resumeTask = async (id) => resumed.push(id);
+  await h.ready();
+  assert.equal(choices.length, 2);
+  assert.deepEqual(resumed, []);
+  h.client.task(1).account = 'changed';
+  choices.forEach((choose) => choose());
+  await h.client.reconcileInterruptedPanels();
+  assert.deepEqual(resumed, [2]);
+  assert.equal(choices.length, 2);
+});
+
+test('a retry after the relay becomes available checks the attempt again', async (t) => {
+  const saved = [1, 2].map((id) => ({ id, provider: 'codex', place: 'panel', session: 'thread-' + id, account: 'work', attempt: 1 }));
+  const h = reloadHarness(t, saved, saved.map((s) => ({ ...s, title: 'Panel', state: 'running', group: 'running' })));
+  h.client.codexAnnounced = () => false;
+  await h.ready();
+  assert.equal(h.client.reloadResumeQueue.size, 2);
+  h.client.task(1).attempt++;
+  h.client.codexAnnounced = () => true;
+  await h.client.reconcileInterruptedPanels();
+  assert.deepEqual(h.calls.attached.map((a) => a.id), [2]);
+  assert.equal(h.client.reloadResumeQueue, null);
+});
+
+test('a changed Antigravity conversation during an asynchronous lookup cannot be attached', async (t) => {
+  const saved = { id: 1, provider: 'antigravity', place: 'panel', session: 'old-conv', account: '', attempt: 1 };
+  const h = reloadHarness(t, [saved], [{ ...saved, title: 'Panel', state: 'running', group: 'running' }]);
+  h.client.syncActiveTabs = async () => {};
+  h.client.agyPanel.conversations = async () => {
+    h.client.task(1).session = 'other-conv';
+    return new Map([[saved.session, { running: true }]]);
+  };
+  await h.ready();
+  assert.equal(h.client.task(1).session, 'other-conv');
+  assert.deepEqual(h.calls.attached, []);
+});
+
+test('reload detaches a stale owner before sending any conversation to it', async (t) => {
+  const saved = { id: 1, provider: 'antigravity', place: 'panel', session: 'old-conv', account: '', attempt: 1 };
+  const h = reloadHarness(t, [saved], [{ ...saved, title: 'Panel', state: 'running', group: 'running' }]);
+  h.client.syncActiveTabs = async () => {};
+  h.client.agyPanel.conversations = async () => new Map([[saved.session, { running: true }]]);
+  const spawn = h.client.spawnOwner.bind(h.client);
+  h.client.spawnOwner = (...args) => {
+    const owner = spawn(...args);
+    h.board.tasks[0].session = 'other-conv';
+    return owner;
+  };
+  await h.ready();
+  const messages = h.calls.attached[0].child.asked;
+  assert.equal(messages.some((m) => m.conversation || m.state), false);
+  assert.equal(messages.some((m) => m.detach), true);
 });
 
 test('selectActiveAgyConversations, syncActiveTabs, and doneInPanel respect disk-only swarm links and active workers', async (t) => {
@@ -509,7 +596,7 @@ test('selectActiveAgyConversations, syncActiveTabs, and doneInPanel respect disk
     tasks: [{ id: 50, title: 'Swarm coordinator', provider: 'antigravity', place: 'panel', session: 'conv-coord', state: 'review', group: 'review', attempt: 1 }],
     agyConversations: agyMap,
   });
-  await h.wait(120);
+  await h.ready();
 
   assert.equal(h.calls.adopted.length, 0, 'disk-linked swarm worker must not be adopted as a duplicate top-level task');
   const attached = h.calls.attached.find((a) => a.id === 50 && a.isAttach);
@@ -555,7 +642,7 @@ test('syncActiveTabs suppresses disk-killed workers from top-level adopt and sca
     ],
   });
   h.client.agyPanel.conversations = async () => { throw new Error('server unavailable'); };
-  await h.wait(120);
+  await h.ready();
   assert.equal(h.calls.adopted.length, 0, 'full brain scan when agyMap is unavailable must find parent members.json and skip adopting both dead and live workers');
 
   const deadOnlyDir = path.join(agyStore, 'brain', 'conv-parent-deadonly', '.system_generated', 'swarm');
@@ -575,7 +662,7 @@ test('syncActiveTabs suppresses disk-killed workers from top-level adopt and sca
       ['conv-dead-only', { running: true, waiting: false, killed: false, folders: [normProj], title: 'Dead only' }],
     ]),
   });
-  await h2.wait(120);
+  await h2.ready();
   assert.equal(h2.calls.adopted.length, 0, 'disk-killed worker with transient RPC running=true must not adopt top-level');
   assert.equal(h2.calls.attached.filter((a) => a.id === 61).length, 0, 'disk-killed worker with transient RPC running=true must not wake/attach coordinator');
 });
@@ -591,7 +678,7 @@ test('syncActiveTabs respects Antigravity session kind for terminal vs panel ado
     ],
   });
   h.client.agyPanel.conversations = async () => { throw new Error('server unavailable'); };
-  await h.wait(120);
+  await h.ready();
 
   const cliAdopt = h.calls.adopted.find((a) => a.includes('conv-cli-1'));
   const panelAdopt = h.calls.adopted.find((a) => a.includes('conv-panel-1'));
@@ -617,7 +704,7 @@ test('syncActiveTabs excludes CLI-sourced and nonTopLevel trajectories from IDE 
       ['conv-panel-rpc', { running: true, waiting: false, killed: false, folders: [normProj], title: 'Panel RPC' }],
     ]),
   });
-  await h.wait(120);
+  await h.ready();
   const adoptedIds = h.calls.adopted.map((a) => a[a.indexOf('--session') + 1]);
   assert.deepEqual(adoptedIds, ['conv-panel-rpc']);
 });

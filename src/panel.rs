@@ -348,7 +348,7 @@ impl<'a, D: PanelDriver> RelayOwner<'a, D> {
         let (id, attempt) = (self.claim.id, self.claim.attempt);
         match self.db.own_conversation(id, attempt, conv) {
             Ok(true) => {}
-            Ok(false) => return Err(self.fail(format!("{}'s {noun} {conv} is another task's own, or this attempt is over", D::DISPLAY_NAME), "refused")),
+            Ok(false) => return Err(self.fail(format!("{}'s {noun} {conv} does not belong to this active attempt", D::DISPLAY_NAME), "refused")),
             Err(e) => return Err(self.fail(format!("the board could not record the {noun}: {e:#}"), "refused")),
         }
         let owner_pid = std::process::id();
@@ -597,7 +597,7 @@ fn converse(db: &mut Board, claim: &Claim, task: &Task, cwd: &Path, mut lead: Op
             }
             match db.own_conversation(id, claim.attempt, conv) {
                 Ok(true) => {}
-                Ok(false) => { emit(out, &json!({ "error": format!("Conversation {conv} is another task's own, or this attempt is over. It was not recorded") })); continue; }
+                Ok(false) => { emit(out, &json!({ "error": format!("Conversation {conv} does not belong to this active attempt. It was not recorded") })); continue; }
                 Err(e) => { emit(out, &json!({ "error": format!("The board could not record the conversation: {e:#}") })); continue; }
             }
             let carried = task.session == conv;

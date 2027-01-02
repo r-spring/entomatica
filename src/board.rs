@@ -725,6 +725,12 @@ fn lose_runs(tx: &Connection, id: u32) -> Result<()> {
 
 enum TicketReset<'a> { Delete, Issue(&'a str), ClaimedEmpty }
 
+// A panel start reserves a card before its owner takes the lock. A restored tab
+// must leave the ticket for the normal start path, including its pending prompt.
+fn pending_start(tx: &Connection, id: u32, attempt: u32) -> Result<bool> {
+    exists(tx, "SELECT EXISTS(SELECT 1 FROM tickets WHERE task=?1 AND attempt=?2 AND claimed IS NULL)", params![id, attempt])
+}
+
 fn reset_for_attempt(tx: &Connection, id: u32, attempt: u32, event: &str, ticket: TicketReset<'_>) -> Result<()> {
     if let Some(raw) = fact(tx, id, "plan.memory")? {
         let policy = serde_json::from_str(&raw).context("Invalid plan memory budget")?;
@@ -1738,7 +1744,7 @@ impl Board {
         let state_dir = self.state.clone();
         self.tx(|tx| {
             let (old, attempt): (String, u32) = query_opt(tx, "SELECT state,attempt FROM tasks WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?.context("Unknown task")?;
-            let unopened = exists(tx, "SELECT EXISTS(SELECT 1 FROM tickets WHERE task=?1 AND claimed IS NULL)", [id])?;
+            let unopened = pending_start(tx, id, attempt)?;
             let next = match (command, old.as_str()) {
                 ("done", "review" | "queued" | "failed") => "done",
                 ("done", "starting" | "running") => bail!("Task #{id} is in a session. Mark it done once the session has ended: stop it, or, if it was lost, confirm that it stopped with  entomatica resolve {id}"),
@@ -1923,6 +1929,7 @@ impl Board {
             ensure!(cur_provider == provider, "Task #{id} runs on {}, not {provider}", if cur_provider.is_empty() { "no provider" } else { cur_provider.as_str() });
             ensure!(place == "panel", "Task #{id} opens in {place}, not in a panel");
             ensure!(!session.trim().is_empty(), "Task #{id} has no conversation to re-attach to");
+            ensure!(!pending_start(tx, id, attempt)?, "Task #{id} is waiting to start in the editor. Let it open before trying to re-attach");
             let owner = try_owner(&state_dir, id)?.context("Another process already owns this task")?;
             if matches!(state.as_str(), "starting" | "running") && attempt > 0 {
                 exec_c(tx, "DELETE FROM facts WHERE task=?1 AND key IN ('panel.detached','external.session')", [id])?;
@@ -2063,6 +2070,9 @@ impl Board {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
             )?;
             if let Some((id, state, cur_provider, cur_place, attempt, cur_attention)) = existing {
+                if cur_provider != provider || pending_start(tx, id, attempt)? {
+                    return Ok(AdoptResult::Unchanged { id });
+                }
                 if let Some(t) = &clean_title {
                     if fact(tx, id, "untitled")?.is_some() {
                         exec_c(tx, "UPDATE tasks SET title=?1 WHERE id=?2", params![t, id])?;
@@ -2231,8 +2241,9 @@ impl Board {
 
     pub fn own_conversation(&mut self, id: u32, attempt: u32, conversation: &str) -> Result<bool> {
         self.tx(|tx| {
+            // Restored tabs can report in any order. Only bind an empty card or confirm its original session.
             if exists(tx, "SELECT EXISTS(SELECT 1 FROM tasks WHERE id<>?1 AND session=?2)", params![id, conversation])?
-                || tx.execute("UPDATE tasks SET session=?1,updated=unixepoch() WHERE id=?2 AND attempt=?3 AND state IN ('starting','running')", params![conversation, id, attempt])? != 1 { return Ok(false); }
+                || tx.execute("UPDATE tasks SET session=?1,updated=unixepoch() WHERE id=?2 AND attempt=?3 AND state IN ('starting','running') AND (session='' OR session=?1)", params![conversation, id, attempt])? != 1 { return Ok(false); }
             insert_event(tx, id, "conversation", conversation)?;
             Ok(true)
         })

@@ -83,6 +83,23 @@ test('callers that come while a copy is being made share it', async (t) => {
   assert.equal(read(files[0]), 'version two!');
 });
 
+for (const keep of [relay.keepRelay, relay.keepRelayAsync]) {
+  test(`${keep.name} repairs truncated copies and recognizes a release with the same size and timestamp`, async (t) => {
+    const { home, program, read } = folders(t);
+    const from = program('entomatica-codex', 'release A');
+    const stamp = new Date('2026-01-01T00:00:00Z');
+    fs.utimesSync(from, stamp, stamp);
+    const file = await keep(from, home, '1.0.0');
+    fs.truncateSync(file, 1);
+    assert.equal(read(await keep(from, home, '1.0.0')), 'release A');
+    program('entomatica-codex', 'release B');
+    fs.utimesSync(from, stamp, stamp);
+    assert.equal(read(await keep(from, home, '1.0.1')), 'release B');
+    program('entomatica-codex', 'release A');
+    assert.equal(read(await keep(from, home, '1.0.0')), 'release B', 'an older window cannot downgrade it');
+  });
+}
+
 test('empty version upgrades stale staged copies while explicit lower semver stays pinned (VSC-9)', async (t) => {
   const { home, program, read } = folders(t);
   const v1 = program('entomatica-codex', 'v1-binary');

@@ -5,7 +5,7 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const { parseVersion, atLeast, isFile, isFileAsync, parseJson, readJson, relayBeside, tmpFile, writeJsonAtomic, writeJsonAtomicAsync } = require('./host-util');
+const { parseVersion, compareVersions, isFileAsync, parseJson, readJson, relayBeside, tmpFile, writeJsonAtomic, writeJsonAtomicAsync } = require('./host-util');
 
 const WINDOWS = process.platform === 'win32';
 const EXE = WINDOWS ? '.exe' : '';
@@ -16,14 +16,30 @@ const staleOf = (name) => new RegExp(`^${name}-\\d+(-\\d+)?-in-use(\\.exe)?$`);
 const wrapperIn = (home, win = WINDOWS) => path.join(home, 'bin', 'entomatica-claude' + (win ? '.exe' : ''));
 const grokRelayIn = (home, win = WINDOWS) => path.join(home, 'bin', 'entomatica-grok' + (win ? '.exe' : ''));
 
+// The note records the source, not the state of the copy after a failed update.
+// Packagers may give different releases the same source timestamps and file sizes.
+function currentCopy(kept, staged, source, version) {
+  if (!kept || !staged?.isFile() || staged.size !== kept.size) return false;
+  if (parseVersion(version)) {
+    const order = compareVersions(kept.version, version);
+    if (order !== 0) return order > 0;
+  }
+  return kept.size === source.size && kept.time === source.mtimeMs;
+}
+
 // Make the copy of `name` in `home` match `from` (command `version`). A newer copy stays; a running
 // copy is moved aside (permitted on Windows) and pruned on a later start.
 function keepCopy(name, from, home, version) {
   const file = path.join(home, name + EXE);
   const note = path.join(home, name + '.json');
   const source = fs.statSync(from);
-  const kept = isFile(file, true) ? readJson(note) : null;
-  if (kept && ((kept.size === source.size && kept.time === source.mtimeMs) || (parseVersion(version) && parseVersion(kept.version) && !atLeast(version, kept.version)))) return file;
+  const staged = fs.statSync(file, { throwIfNoEntry: false });
+  if (staged && currentCopy(readJson(note), staged, source, version)) {
+    try {
+      if (!WINDOWS) fs.accessSync(file, fs.constants.X_OK);
+      return file;
+    } catch { /* replace a copy which lost its executable bit */ }
+  }
   fs.mkdirSync(home, { recursive: true, mode: 0o700 });
   const fresh = tmpFile(path.join(home, name), 4);
   try {
@@ -58,10 +74,10 @@ async function copyOnce(name, from, home, version) {
   const file = path.join(home, name + EXE);
   const note = path.join(home, name + '.json');
   const source = await fs.promises.stat(from);
-  const hasFile = (await isFileAsync(file))
-    && (WINDOWS || await fs.promises.access(file, fs.constants.X_OK).then(() => true, () => false));
-  const kept = hasFile ? parseJson(await fs.promises.readFile(note, 'utf8').catch(() => null), null) : null;
-  if (kept && ((kept.size === source.size && kept.time === source.mtimeMs) || (parseVersion(version) && parseVersion(kept.version) && !atLeast(version, kept.version)))) return file;
+  const staged = await fs.promises.stat(file).catch(() => null);
+  const kept = staged && parseJson(await fs.promises.readFile(note, 'utf8').catch(() => null), null);
+  if (currentCopy(kept, staged, source, version)
+    && (WINDOWS || await fs.promises.access(file, fs.constants.X_OK).then(() => true, () => false))) return file;
   await fs.promises.mkdir(home, { recursive: true, mode: 0o700 });
   const fresh = tmpFile(path.join(home, name), 4);
   try {

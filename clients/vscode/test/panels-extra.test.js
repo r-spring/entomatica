@@ -72,6 +72,47 @@ test('connectPlan names the setting, previous and new value, with exactly two wr
   assert.deepStrictEqual(off.writes.map((w) => w.op), ['setting', 'delete']);
 });
 
+test('Grok automatic refresh leaves PATH names and settings from a different host alone', () => {
+  for (const windows of [false, true]) {
+    const own = windows ? 'C:\\tools\\entomatica-grok.exe' : '/tools/entomatica-grok';
+    const foreign = windows ? '/tools/entomatica-grok' : 'C:\\tools\\entomatica-grok.exe';
+    const state = (setting, announced = false) => grok.grokPanelState({ setting, announced, extensionInstalled: true, windows });
+    assert.equal(grok.canRefreshGrokRelay(own, windows), true);
+    assert.equal(grok.canRefreshGrokRelay(foreign, windows), false);
+    assert.equal(grok.canRefreshGrokRelay('entomatica-grok', windows), false);
+    assert.equal(state(own), 'restart');
+    assert.equal(state(foreign), 'off');
+    assert.equal(state(foreign, true), 'connected');
+    assert.equal(state('entomatica-grok'), 'restart');
+    assert.equal(state('entomatica-grok', true), 'connected');
+    assert.equal(state('my-grok'), 'off');
+  }
+});
+
+test('Grok Connect and Disconnect preserve another window’s change during confirmation', async () => {
+  for (const connect of [true, false]) {
+    let value = connect ? 'grok' : 'entomatica-grok';
+    const writes = [], errors = [];
+    const vscode = {
+      ConfigurationTarget: { Global: 1 }, extensions: { getExtension: () => ({}) },
+      workspace: { getConfiguration: () => ({ inspect: () => ({ globalValue: value }), update: async (...a) => writes.push(a) }) },
+      window: {
+        showWarningMessage: async (_question, _options, yes) => { value = 'custom-program'; return yes; },
+        showErrorMessage: (m) => errors.push(m),
+      },
+    };
+    const fs = {
+      existsSync: () => true, readFileSync: () => '{"value":"previous"}',
+      writeFileSync: (...a) => writes.push(a), mkdirSync: (...a) => writes.push(a), rmSync: (...a) => writes.push(a),
+    };
+    const home = path.resolve('fixture');
+    const action = connect ? grok.connectGrokPanel : grok.disconnectGrokPanel;
+    assert.equal(await action({ vscode, fs, home, cli: path.join(home, 'bin', 'entomatica'), windows: process.platform === 'win32' }), false);
+    assert.deepStrictEqual(writes, []);
+    assert.match(errors[0], /grok.cliPath changed/);
+  }
+});
+
 test('connectGrokPanel without a yes writes nothing', async () => {
   const writes = [];
   let asked = 0;
