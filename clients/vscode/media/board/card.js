@@ -156,7 +156,7 @@ function statusLine(t) {
     const files = Array.isArray(pendingFin.files) && pendingFin.files.length ? ` (${pendingFin.files.slice(0, 2).join(", ")}${pendingFin.files.length > 2 ? ", …" : ""})` : "";
     return line("live", `Resolving conflicts${files} · auto-finish armed`, `Waiting for this task’s session to commit resolved conflicts with ${pendingFin.onto || "main"}, then Entomatica will finish it automatically.`);
   }
-  if (t.state === "interrupted") return line("live", "Checking session status…", "Checking whether this session is still active. It moves to Review automatically once stopped.");
+  if (t.state === "interrupted") return line("warn", "Session status unknown", "The session was interrupted. Its process may still be running.");
   if (t.state === "failed") {
     if (t.exitSignal) {
       const isKill = /SIGKILL|\(9\)|\bKilled\b/i.test(t.exitSignal);
@@ -382,7 +382,10 @@ function quietSince(t) {
   if (!QUIET_FLAGS.has(t.flag) || !isRunning(t) || t.ticket || t.attention === "asked" || t.attention === "idle" || heldForWork(t)) return 0;
   return t.updatedAt || 0;
 }
-const quietWhy = (t) => (t.beganAt ? "Nothing reported since then. A long tool call can be this quiet." : "No word from the session since it started. It may be waiting at a question of its own: look at its terminal.");
+function quietWhy(t) {
+  const check = t.held ? "Use Focus" : renderOwnSet.has(t.id) ? "Use Focus terminal" : t.place === "panel" ? `Check ${panelName(t)}` : "Check the original terminal";
+  return (t.beganAt ? "A long tool call can be this quiet." : "No report since launch.") + ` ${check} for progress or a question before stopping it.`;
+}
 function noticeChips(t) {
   const chips = [], flagged = FLAG_WORDS[t.flag], quiet = quietSince(t);
   if (quiet) { if (partOn("card.quiet")) chips.push(asPart("card.quiet", el("span", { cls: "chip warn", text: ageText(quiet, "quiet"), data: { age: String(quiet), ageForm: "quiet" }, title: quietWhy(t) }))); }
@@ -464,6 +467,7 @@ function nowBlocks(t) {
   if (grokPanelTask(t) && t.state !== "done") blocks.push(grokConnectionView());
   if (!state.trusted && t.state === "queued" && t.provider) blocks.push(mutedP("This board came from somewhere else, so the command will not start an agent from it until you run  entomatica trust  in this folder."));
   if (t.unread) blocks.push(mutedP(`${t.unread} message${t.unread === 1 ? " waits" : "s wait"} for this task. It reads them when it next runs.`));
+  if (t.state === "interrupted") blocks.push(mutedP(`Check the original ${t.place === "panel" ? "panel" : "terminal"} to see if work is still running before starting another session.`));
   if (quietSince(t)) blocks.push(mutedP(quietWhy(t)));
   else if (flagged) blocks.push(mutedP(said ? `${flagged[1]}: ${said}` : flagged[1] + "."));
   if (waiting(t)) blocks.push(mutedP(startHint(t) + ". Start stays off until then."));
@@ -732,12 +736,22 @@ function restoreInnerScrolls(root, saved) {
     if (list?.length) { const el = list.shift(); if (el.scrollTop !== s.top) el.scrollTop = s.top; }
   }
 }
+// Show recorded evidence only. A PID or saved conversation alone cannot confirm a live connection.
+function sessionHealth(t) {
+  const mode = t.state === "interrupted" ? "Interrupted" : t.ticket ? "Awaiting launch" : t.attention === "asked" ? "Waiting for reply"
+    : heldForWork(t) ? "Background work" : !quietSince(t) && t.attention === "working" && !closingNow(t) ? "Working" : "";
+  const evidence = t.ticket ? "" : renderOwnSet.has(t.id) ? "Terminal in this window" : t.pid ? `Recorded PID ${t.pid}` : t.provider && !t.sessionId ? "No session ID yet" : "";
+  const count = typeof BoardAgents === "object" && BoardAgents.runningCount(t.id);
+  const text = [mode, evidence, count && runningWhyWords({ kind: "agents", count }), t.provider && !t.account && "Default sign-in"].filter(Boolean).join(" · ");
+  return text && el("div", { cls: "session-health", text });
+}
 function cardHeadEl(t, { nohead = false, pager = null } = {}) {
-  const column = columnOf(t), live = renderLiveSet.has(t.id) || isEffectivelyRunning(t), sid = sessionShort(t), tree = taskTreeInfo(t), chips = cardChips(t);
-  const ageForm = live && column === "running" ? "live" : column === "needs-input" && isRunning(t) && t.attention === "asked" && t.turnedAt ? "wait" : column === "review" ? "review" : "full";
+  const column = columnOf(t), sid = sessionShort(t), tree = taskTreeInfo(t), chips = cardChips(t);
+  const ageForm = column === "needs-input" && isRunning(t) && t.attention === "asked" && t.turnedAt ? "wait" : column === "review" ? "review" : "full";
   const fmt = sid && (typeof BoardCardBadges === "object" && BoardCardBadges.formatSessionLabel ? BoardCardBadges.formatSessionLabel(providerLabel(t), t.provider ? modelName(t) : "", t.sessionId || sid) : { text: `${[providerLabel(t), t.provider ? modelName(t) : ""].filter(Boolean).join(" ")} Session ID: ${sid}`, title: t.sessionId });
   return el("header", { cls: "d-head" }, !nohead && el("div", { cls: "d-top" }, statusPill(column), ageSpan(ageForm === "wait" ? t.statusAt : t.updatedAt, ageForm), pager),
     el("div", { cls: "d-meta" }, agentTag(t, "full"), chips.length && el("div", { cls: "chips" }, chips)),
+    column !== "review" && inSession(t) && sessionHealth(t),
     !nohead && tree?.parentId && treeOrigin(tree, true), openedUnderLine(t), fmt?.text && el("div", { cls: "session-label", text: fmt.text, title: fmt.title }),
     !nohead && el("h2", { cls: "d-title", text: t.title, title: "Triple-click to show its session", on: { click: (e) => { if (e.detail === 3) send("show", { id: t.n }); } } }));
 }

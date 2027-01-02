@@ -8,6 +8,29 @@ const say = (page, ...messages) => page.evaluate(async (list) => {
   render();
 }, messages);
 
+pageTest('open cards distinguish recorded activity, questions, quiet sessions and interrupted work', 'command=0.36.1&view=editor&layout=lanes&quiet=1', async (page, { sent }) => {
+  const open = async (id) => {
+    await page.evaluate((n) => openCard(String(n)), id);
+    const card = page.locator(`.card.d[data-task="${id}"]:visible`).first();
+    await card.waitFor();
+    return card;
+  };
+  const active = await open(1);
+  assert.match(await active.locator('.session-health').innerText(), /Working · Recorded PID 18244 · 4 subagents running · Default sign-in/);
+  await say(page, { type: 'agents', id: 1, reset: true, agents: [], gone: [] });
+  assert.doesNotMatch(await active.locator('.session-health').innerText(), /subagents/);
+  const quiet = await open(2);
+  assert.match(await quiet.locator('.d-head').innerText(), /Updated 25 min ago/);
+  assert.doesNotMatch(await quiet.locator('.d-head').innerText(), /Active now|Working/);
+  assert.match(await quiet.innerText(), /Use Focus for progress or a question/);
+  const asked = await open(3);
+  assert.match(await asked.locator('.session-health').innerText(), /Waiting for reply/);
+  const interrupted = await open(9);
+  assert.match(await interrupted.innerText(), /Session status unknown/);
+  assert.match(await interrupted.innerText(), /Check the original terminal/);
+  assert.deepEqual((await sent()).filter(m => ['start', 'resume', 'show', 'stop'].includes(m.type)), []);
+}, { width: 380 });
+
 pageTest('the search popover stays where it is while you type', 'command=0.30.2&view=editor&layout=lanes', async (page) => {
   await page.evaluate(() => openSearch());
   const top = () => page.evaluate(() => { placeFilters(true); return Math.round(filterPop.getBoundingClientRect().top); });

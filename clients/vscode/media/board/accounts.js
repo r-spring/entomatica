@@ -3,8 +3,24 @@ const USAGE_STALE = 1_800_000, LIMIT_KEPT = 604_800_000;
 const usageOn = () => Array.isArray(state.usage), usageLevel = (p) => (p >= (partValue("acct.hot") || 85) ? "lv-hot" : p >= (partValue("acct.warm") || 75) ? "lv-warm" : "lv-ok");
 const usageMs = (s) => (typeof s === "number" && Number.isFinite(s) && s > 0 ? s * 1000 : 0);
 const isOwnSignIn = (r) => !!r && r.default === true;
-const signInName = (r) => (isOwnSignIn(r) ? "This computer’s sign-in" : (Array.isArray(r.accounts) && r.accounts.length ? r.accounts.join(", ") : "Account"));
-const signInWho = (r) => (typeof r.email === "string" && r.email ? r.email : signInName(r));
+const signInNames = (r) => Array.isArray(r.accounts) ? r.accounts.filter((n) => typeof n === "string" && n) : [];
+const signInName = (r) => signInNames(r).join(", ") || (isOwnSignIn(r) ? "This computer’s sign-in" : "Account");
+const accountEmail = (s) => typeof s === "string" && /^[^\s@]+@[^\s@]+$/.test(s);
+function signInIdentity(r, now, selected = "") {
+  if (r.missing) return { text: `${PROVIDER_NAMES[r.provider]} is not installed on this computer.` };
+  if (r.signed_in === false && !r.error) return { text: "Signed out" };
+  const email = accountEmail(r.email) ? r.email : "", asked = usageMs(r.asked);
+  // A failed refresh can leave the last login in the cache. Grok and
+  // Antigravity may supply an address from local files instead of a live check.
+  if (r.error || r.signed_in !== true || !asked || asked > now || now - asked > USAGE_STALE)
+    return { text: email ? `Identity unknown · Last reported ${email}` : "Identity unknown · Refresh to check", email, uncertain: true };
+  if (!email) return { text: "Signed in · Email unknown", uncertain: true };
+  if (r.provider !== "claude" && r.provider !== "codex") return { text: `Unconfirmed email · ${email}`, email, uncertain: true };
+  const expected = accountEmail(selected) ? [selected] : signInNames(r).filter(accountEmail);
+  if (expected.length && !expected.some((n) => n.toLowerCase() === email.toLowerCase()))
+    return { text: `Signed in as ${email}. To use ${expected[0]}, choose Sign in again in Accounts.`, email, mismatch: true };
+  return { text: expected.length === 1 ? "Signed in · Email matches account name" : `Signed in as ${email}`, email };
+}
 const signInAccount = (r) => (isOwnSignIn(r) ? "" : (Array.isArray(r.accounts) && r.accounts[0]) || "");
 const windowSpan = (minutes) => { const m = Number(minutes); return !Number.isFinite(m) || m <= 0 ? "Usage" : m === 300 ? "5-hour" : m === 10080 ? "Weekly" : m === 1440 ? "Daily" : m % 1440 === 0 ? `${m / 1440}-day` : m % 60 === 0 ? `${m / 60}-hour` : `${m}-minute`; };
 const windowOf = (w) => (typeof w.of === "string" ? w.of.trim() : ""), scopedWindow = (p, w) => (p === "claude" || p === "antigravity") && !!windowOf(w);
@@ -69,7 +85,7 @@ function stripEntry(provider, now = Date.now()) {
     .sort((a, b) => (!!a.lim - !!b.lim) || (a.wide < 0 ? 101 : a.wide) - (b.wide < 0 ? 101 : b.wide) || a.scoped - b.scoped || a.idx - b.idx);
   const best = scored[0], capped = scored.every((s) => s.lim), shown = best.read.filter((x) => x.shown), known = shown.filter((x) => x.pct !== undefined);
   const keep = new Set([...known].sort((a, b) => b.pct - a.pct).slice(0, partValue("strip.barsMost") || 4)), bars = known.filter((x) => keep.has(x)).map((x) => ({ word: x.word, label: x.label, pct: x.pct }));
-  const who = signInWho(best.r), head = able.length > 1 ? `${able.length} ${name} sign-ins; most room on ${who}.` : `${name} on ${who}.`;
+  const who = signInName(best.r), head = able.length > 1 ? `${able.length} ${name} sign-ins. Most room on ${who}.` : `${name} on ${who}.`;
   const detail = shown.map((x) => `${x.word} ${x.pct !== undefined ? `${x.pct}%` : "not read"}${x.resets ? `, resets ${limitTime(x.resets, now)}` : ""}${x.runsOut ? `, ${runsOutText(x, now)}` : ""}`).join(" · ");
   const first = scored.map((s) => s.lim?.until).filter(Boolean).sort((a, b) => a - b)[0];
   const tip = [head, capped ? `Every one is at a limit${first ? `; the first comes back ${limitTime(first, now)}` : ""}.` : best.lim ? `It is ${limitWords(best.lim, now)}.` : "", detail ? `${detail}.` : best.read.length ? "Its usage meters are turned off." : "Nothing read yet."].filter(Boolean).join(" ");
@@ -83,17 +99,17 @@ const signInMark = (r, now) => { if (!r) return ""; const lim = signInLimit(r, n
 const signInLeft = (r, now) => { const read = r ? shownReadings(r, now).filter((x) => x.pct !== undefined) : []; return read.length ? ` · ${Math.max(0, 100 - read.reduce((a, b) => (b.pct > a.pct ? b : a)).pct)}% left` : ""; };
 function buildSignInChoices(provider, { now = Date.now(), label = "", keepAccount = "", alwaysUsage = false } = {}) {
   const reading = alwaysUsage || usageOn(), free = [], limited = [], seen = new Set([""]);
-  const add = (n, who, r) => {
+  const add = (n, r) => {
+    const identity = r && signInIdentity(r, now, n), email = identity?.email;
+    const who = [n || (!label || !email ? "This computer’s sign-in" : ""), email && email !== n ? email : "", identity?.mismatch ? "email mismatch" : identity?.uncertain && email ? "unconfirmed" : ""].filter(Boolean).join(" · ");
     const suffix = reading ? (signInMark(r, now) || signInLeft(r, now)) : "";
     (reading && signInLimit(r, now) ? limited : free).push([label ? signInValue(provider, n) : n, `${label ? `${label} · ` : ""}${who}${suffix}`]);
   };
-  const own = reading ? signInRow(provider, "") : null;
-  add("", label ? (own?.email || "This computer’s sign-in") : `This computer’s sign-in${own?.email ? ` · ${own.email}` : ""}`, own);
+  add("", reading ? signInRow(provider, "") : null);
   for (const a of state.accounts || []) {
     if (a.provider !== provider || seen.has(a.name)) continue;
     seen.add(a.name);
-    const r = reading ? signInRow(provider, a.name) : null;
-    add(a.name, `${a.name}${r?.email && r.email !== a.name ? ` · ${r.email}` : ""}`, r);
+    add(a.name, reading ? signInRow(provider, a.name) : null);
   }
   if (keepAccount && !seen.has(keepAccount)) free.push([label ? signInValue(provider, keepAccount) : keepAccount, label ? `${label} · ${keepAccount}` : keepAccount]);
   return [...free, ...limited];
@@ -127,7 +143,9 @@ function signInNote(provider, name, now = Date.now()) {
 const signInPick = (p, name, now = Date.now()) => { const lim = signInLimit(signInRow(p, name), now), free = lim ? freeSignIn(p, now) : undefined; return free === undefined || free === name ? { name, note: "" } : { name: free, note: `${choiceLabel(name)} is ${limitWords(lim, now)}, so this uses ${choiceLabel(free)}.` }; };
 function paintSignInHints(provider, name, headroom, note, swapped = "") {
   const on = usageOn() && !!provider; headroom.hidden = !on; if (!on) { note.hidden = true; return; }
-  const now = Date.now(), room = signInHeadroom(provider, name, now), said = swapped || signInNote(provider, name, now);
+  const now = Date.now(), room = signInHeadroom(provider, name, now), row = signInRow(provider, name);
+  const identity = row && signInIdentity(row, now, name);
+  const said = [swapped || signInNote(provider, name, now), identity?.mismatch ? identity.text : ""].filter(Boolean).join(" ");
   setText(headroom, room.text); headroom.classList.toggle("warn", room.high); setText(note, said); note.hidden = !said;
 }
 const signInHintEls = () => [el("p", { cls: "cmp-headroom", hidden: true, attr: { "aria-live": "polite" } }), el("p", { cls: "cmp-limit-note warn", hidden: true, role: "status" })];
@@ -208,11 +226,13 @@ function shownSignIns() {
   return (state.usage || []).filter((r) => !isOwnSignIn(r) || !r.missing || usageMs(r.asked) || (Array.isArray(r.accounts) && r.accounts.length) || ap.has(r.provider) || tp.has(r.provider));
 }
 function signInMeter(x) {
-  const said = x.pct !== undefined ? `${x.pct}% used` : x.passed ? "has come back since it was read" : "not read", title = [`${x.label}: ${said}`, x.resets ? resetText(x.resets) : "", runsOutText(x)].filter(Boolean).join(" · ");
-  if (x.pct === undefined) return el("div", { cls: "ac-m", title }, el("span", { text: x.label }), el("span", { cls: "ac-x", text: x.passed ? "Has come back since it was read" : "Not read" }));
+  const said = x.pct !== undefined ? `${x.pct}% used` : x.passed ? "Reset time passed · Refresh usage" : "Usage unknown";
+  const reset = x.resets ? resetText(x.resets) : "Reset time unknown";
+  const title = [x.label, said, x.passed ? "" : reset, runsOutText(x)].filter(Boolean).join(" · ");
+  if (x.pct === undefined) return el("div", { cls: "ac-m", title }, el("span", { text: x.label }), el("span", { cls: "ac-x", text: said }), x.resets ? el("span", { cls: "ac-eta", text: reset }) : null);
   return el("div", { cls: `ac-m ${usageLevel(x.pct)}`, title }, el("span", { text: x.label }),
     el("span", { cls: "meter", attr: { role: "meter", "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": String(x.pct), "aria-label": `${x.label}: ${x.pct}% used` } }, el("i", { data: x.pct === 0 ? { zero: "" } : undefined, style: { width: `${x.pct}%` } })),
-    el("b", { text: `${x.pct}%` }), x.resets ? el("span", { cls: "ac-eta", text: resetText(x.resets) }) : null, x.runsOut ? el("span", { cls: "ac-eta ac-out", text: runsOutText(x), title: runsOutTip(x) }) : null);
+    el("b", { text: said }), el("span", { cls: "ac-eta", text: `${100 - x.pct}% left · ${reset}` }), x.runsOut ? el("span", { cls: "ac-eta ac-out", text: runsOutText(x), title: runsOutTip(x) }) : null);
 }
 function signInOrder(r, account, id, peers) {
   const list = peers || state.usage.filter((o) => o.provider === r.provider), place = list.indexOf(r);
@@ -238,8 +258,8 @@ const looseRunning = (k, tasks) => {
   return el("div", { cls: "account", data: { provider: k } }, el("div", { cls: "ac-h" }, el("span", { cls: "pb", title: lbl, text: lbl[0] }), el("div", { cls: "ac-n" }, el("b", { text: name ? "A sign-in that is not in this list" : "No agent" }), el("span", {}, name ? el("span", { cls: "provider-name", text: name }) : "A program you picked, in a terminal. It uses no sign-in."))), runningList(tasks, name ? (t) => (t.account ? `on ${t.account}` : "on its own sign-in") : null));
 };
 function signInEl(r, now, mine = [], peers) {
-  const provider = r.provider, name = PROVIDER_NAMES[provider], own = isOwnSignIn(r), account = signInAccount(r), id = `${provider}:${r.dir}`, lim = signInLimit(r, now), read = shownReadings(r, now), at = usageMs(r.at), who = signInWho(r), reachable = own || !!account, signedIn = r.signed_in === true;
-  const names = Array.isArray(r.accounts) ? r.accounts.filter((n) => typeof n === "string" && n) : [];
+  const provider = r.provider, name = PROVIDER_NAMES[provider], own = isOwnSignIn(r), account = signInAccount(r), id = `${provider}:${r.dir}`, lim = signInLimit(r, now), read = shownReadings(r, now), at = usageMs(r.at), who = signInName(r), reachable = own || !!account, signedIn = r.signed_in === true;
+  const names = signInNames(r), login = signInIdentity(r, now);
   const act = (label, type, tip, target = account) => {
     const b = button(label, () => send(type, { provider, ...(target || type === "accountSync" ? { account: target } : {}) }), tip, "b-sec");
     b.dataset.focusKey = `${id}:${type}:${target}`; return b;
@@ -252,19 +272,17 @@ function signInEl(r, now, mine = [], peers) {
     ...names.map((n) => act(own || names.length > 1 ? `Remove ${n}` : "Remove", "accountRemove", `Remove ${n} from Accounts. You’ll see what happens before confirming.`, n)),
   ].filter(Boolean);
   const manage = actions.length ? el("div", { cls: "account-login", attr: { role: "group", "aria-label": `Manage ${name} · ${who}` } }, actions) : null;
-  const mismatch = !own && !r.missing && signedIn && r.email && !names.some((n) => n.toLowerCase() === who.toLowerCase()) && names.find((n) => n.includes("@"));
-  const state1 = r.missing ? `${name} is not installed on this computer.` : r.signed_in === false ? "Signed out" : !usageMs(r.asked) ? "Use Refresh to check this sign-in." : "";
-  const sub = [r.email && signInName(r) !== who ? signInName(r) : "", typeof r.plan === "string" ? r.plan : ""].filter(Boolean), order = signInOrder(r, account, id, peers);
+  const sub = [own && names.length ? "This computer’s sign-in" : "", typeof r.plan === "string" ? r.plan : ""].filter(Boolean), order = signInOrder(r, account, id, peers);
   const readText = at ? `Read ${agoText(at)}${now - at > USAGE_STALE ? " · stale reading" : ""}` : "";
   const limText = !lim ? "" : lim.seen ? `Seen at a limit ${agoText(lim.seen)}${lim.text ? `: ${lim.text}` : "."}` : lim.until ? `At its limit until ${limitTime(lim.until, now)}.` : "At its limit.";
   const partialNote = !lim ? scopedLimits(r, now).filter((g) => read.some((x) => x.of === g.name)).map((g) => `${g.name} at 100%${g.until ? ` until ${limitTime(g.until, now)}` : ""}; other models still have room.`).join(" ") : "";
   const identity = who.split(/(?=@)/).map((part, i) => i ? [el("wbr"), part] : part);
   return el("div", { cls: "account", data: { provider } },
     el("div", { cls: "ac-h" }, el("span", { cls: "pb", title: name, text: name[0] }), el("div", { cls: "ac-n" }, el("b", { title: who }, identity), el("span", {}, el("span", { cls: "provider-name", text: name }), sub.map((s) => ` · ${s}`))), order ? el("span", { cls: "ac-a" }, order) : null),
-    acNote(state1), mismatch ? acNote(`Signed in as ${who}. To use ${mismatch}, choose Sign in again.`, "ac-x warn") : null,
+    acNote(login.text, login.mismatch ? "ac-x ac-identity warn" : "ac-x ac-identity"),
     read.map(signInMeter), acNote(limText, "ac-x warn"), acNote(partialNote), acNote(!r.missing && typeof r.error === "string" ? r.error : "", "ac-x warn"),
     readText || manage ? el("div", { cls: "account-status" }, readText ? el("span", { text: readText, title: stamp(at) }) : null, manage) : null,
-    mine.length ? runningList(mine) : null);
+    mine.length ? runningList(mine, names.length > 1 || (own && names.length) ? (t) => choiceLabel(t.account) : null) : null);
 }
 function paintSignIns() {
   if (!usageOn() || !boardUi.accounts) return;
@@ -311,6 +329,10 @@ function paintSignIns() {
   if (filter) {
     const sumText = nm ? `${cnt} on ${nm}.` : `${cnt} with no agent.`;
     entries.push({ key: "sum", sig: sumText, render: () => acNote(sumText, "ac-sum") });
+  }
+  if (visible.some((r) => peersByProv.get(r.provider).length > 1)) {
+    const tip = "The arrows set priority at a limit. Reordering leaves open sessions as they are. Use Carry on… to start a new conversation on another account.";
+    entries.push({ key: "switching", sig: tip, render: () => acNote(tip, "ac-x ac-switching") });
   }
   for (const r of visible) {
     const mine = tasksByRow.get(r) || [], peers = peersByProv.get(r.provider);

@@ -62,11 +62,11 @@ pageTest('Add and restore stay visible above a long list and account buttons tar
 pageTest('Accounts warns on a different login and still offers removal without an installed program', 'command=0.35.2&view=sidebar&accounts=1', async (page, { sent }) => {
   const box = page.getByRole('dialog', { name: 'Accounts' });
   await box.waitFor();
-  const expected = 'work+design@example.com', alias = 'team+planning-and-illustration-with-a-long-name@example.com';
+  const expected = 'work+design@example.com', alias = 'team+planning-and-illustration-with-a-long-name@example.com', asked = Math.floor(Date.now() / 1000);
   await say(page, { type: 'usage', usage: [
-    { provider: 'claude', accounts: [expected], dir: 'work', signed_in: true, email: 'another@example.com', asked: 123, windows: [] },
+    { provider: 'claude', accounts: [expected], dir: 'work', signed_in: true, email: 'another@example.com', asked, windows: [] },
     { provider: 'codex', accounts: ['desk'], dir: 'desk', missing: true, windows: [] },
-    { provider: 'codex', accounts: [alias, 'team@example.com'], dir: 'studio', signed_in: true, email: 'team@example.com', windows: [] },
+    { provider: 'codex', accounts: [alias, 'team@example.com'], dir: 'studio', signed_in: true, email: 'team@example.com', asked, windows: [] },
     { provider: 'grok', accounts: [], dir: '', default: true, windows: [] },
   ] });
   assert.match(await box.locator('.account .warn').first().innerText(), /Signed in as another@example.com.*work\+design@example.com/);
@@ -83,6 +83,50 @@ pageTest('Accounts warns on a different login and still offers removal without a
   assert.ok(await box.locator('.ac-task').count(), 'tasks whose sign-in is off the list stay visible');
   assert.ok(await box.locator('.ac-scroll').evaluate((e) => e.scrollWidth <= e.clientWidth));
 }, { width: 320, height: 640 });
+
+pageTest('Accounts separates saved labels, reported identity, usage resets and open sessions', 'command=0.35.2&view=sidebar&accounts=1', async (page) => {
+  const box = page.getByRole('dialog', { name: 'Accounts' });
+  await box.waitFor();
+  const asked = Math.floor(Date.now() / 1000);
+  const base = { provider: 'claude', signed_in: true, email: 'studio@example.com', asked, at: asked, windows: [] };
+  await say(page, { type: 'usage', usage: [
+    { ...base, accounts: ['studio'], default: true, dir: '', windows: [
+      { minutes: 300, used: 25, resets: asked + 600 }, { minutes: 10080, used: 10 }, { minutes: 1440, used: 100, resets: asked - 5 },
+    ] },
+    { ...base, accounts: ['Studio@example.com'], dir: 'match' },
+    { ...base, accounts: ['work'], dir: 'work', error: 'Status unavailable' },
+    { ...base, accounts: ['last'], dir: 'last', asked: asked - 3600 },
+    { ...base, accounts: ['home'], dir: 'home', email: '' },
+    { ...base, accounts: ['lab'], dir: 'lab', provider: 'grok' },
+    { ...base, accounts: ['test'], dir: 'test', signed_in: undefined },
+  ] });
+  assert.deepEqual(await box.locator('.ac-identity').allTextContents(), [
+    'Signed in as studio@example.com', 'Signed in · Email matches account name',
+    'Identity unknown · Last reported studio@example.com', 'Identity unknown · Last reported studio@example.com',
+    'Signed in · Email unknown', 'Unconfirmed email · studio@example.com', 'Identity unknown · Last reported studio@example.com',
+  ]);
+  const first = box.locator('.account').first();
+  assert.equal(await first.locator('.ac-n b').textContent(), 'studio');
+  assert.match(await first.locator('.ac-run').innerText(), /#1 Review the navigation changes/);
+  assert.equal(await first.getByRole('meter').count(), 2);
+  assert.match(await first.innerText(), /75% left · Resets/);
+  assert.match(await first.innerText(), /90% left · Reset time unknown/);
+  assert.match(await first.innerText(), /Reset time passed · Refresh usage/);
+  assert.match(await box.locator('.ac-switching').innerText(), /Carry on….*new conversation/);
+  assert.ok(await box.locator('.ac-scroll').evaluate((e) => e.scrollWidth <= e.clientWidth));
+}, { width: 320, height: 640 });
+
+pageTest('New task explains an email conflict without changing the chosen account', 'command=0.35.2&view=editor&compose=1', async (page) => {
+  const name = 'team@example.com', asked = Math.floor(Date.now() / 1000);
+  await say(page, { type: 'accounts', accounts: [{ provider: 'claude', name }] },
+    { type: 'usage', usage: [{ provider: 'claude', accounts: [name], dir: 'team', signed_in: true, asked, email: 'other@example.com', windows: [] }] });
+  const result = await page.evaluate((name) => {
+    providerBox.value = 'claude:' + name; providerBox.dispatchEvent(new Event('change'));
+    return { account: composerAccount(), warning: accountNote.hidden ? '' : accountNote.textContent };
+  }, name);
+  assert.equal(result.account, name);
+  assert.match(result.warning, /Signed in as other@example.com.*team@example.com/);
+});
 
 pageTest('New task drops a removed account from the choices and explains the change without losing the draft', 'command=0.35.2&view=editor&compose=1', async (page) => {
   const before = await page.evaluate(() => {

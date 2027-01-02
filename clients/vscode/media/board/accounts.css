@@ -16,8 +16,9 @@
     > * { white-space: normal; overflow-wrap: anywhere; } b { color: var(--strong); font-weight: 600; text-wrap: balance; } > span { font-size: 12px; color: var(--muted); } }
   .ac-a { display: inline-flex; flex: none; align-items: center; gap: 8px; margin-left: auto; }
   .ac-x { margin: 0; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+  .ac-switching { padding: 6px 10px; }
   .account-order { display: inline-flex; flex: none; gap: 2px; .b-ico { width: 24px; height: 24px; } }
-  .ac-m { display: grid; grid-template-columns: minmax(0, 11em) minmax(0, 1fr) 38px; align-items: center; gap: 2px 8px; font-size: 12px; color: var(--muted);
+  .ac-m { display: grid; grid-template-columns: minmax(0, min(11em, 43%)) minmax(0, 1fr) max-content; align-items: center; gap: 2px 8px; font-size: 12px; color: var(--muted);
     > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } > .ac-x { grid-column: 2 / 4; } > .ac-out { color: var(--fg); }
     > .ac-eta { grid-column: 1 / -1; font-size: 11px; line-height: 1.2; color: var(--muted); text-align: right; overflow-wrap: anywhere; }
     .meter { width: auto; } b { color: var(--c); text-align: right; font-variant-numeric: tabular-nums; } &.lv-ok b { color: var(--fg); } }
