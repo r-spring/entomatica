@@ -2,7 +2,8 @@
 // Tries the sidebar in a real VSCodium, with no screen, on Linux: a cloud session or GitHub's machine.
 //   cargo build --locked && xvfb-run -a node tools/cloud/editor.js [SCENE.js]
 // It makes a project of its own with two queued tasks, opens the board in the editor and checks that both
-// are on it. A picture is left in .scratch/editor/board.png. No task is started and no model is called.
+// are on it, then renames one twice through the CLI and checks both updates in the live page.
+// A picture is left in .scratch/editor/board.png. No task is started and no model is called.
 // SCENE.js may export async ({ window, board, shot, project, cli }) => { ... }, run once the board is up:
 // `window` is the editor's window and `board` the board's page, both as Playwright has them.
 // Needs what tools/cloud/setup.sh installs.
@@ -63,6 +64,37 @@ async function until(what, look, seconds = 60) {
   }
 }
 
+async function checkLiveEdits(board, cli) {
+  // Observe what the extension actually sends. A reload or full snapshot could
+  // paint the right title while hiding a broken acknowledgement or patch path.
+  const updates = await board.evaluateHandle(() => {
+    const frames = [];
+    const onMessage = ({ data }) => {
+      if (data?.type === 'board') frames.push({ base: data.base, revision: data.revision, ids: data.patch?.map(t => t.id) });
+    };
+    window.addEventListener('message', onMessage);
+    return { frames, stop: () => window.removeEventListener('message', onMessage) };
+  });
+  try {
+    let previous = TASKS[1];
+    for (const title of ['Updated from the command line', TASKS[1]]) {
+      cli('edit', '2', '--title', title);
+      await until(`the editor to show "${title}"`, async () => {
+        const text = await board.locator('body').innerText({ timeout: 1000 });
+        return text.includes(TASKS[0]) && text.includes(title) && !text.includes(previous);
+      }, 15);
+      previous = title;
+    }
+    const frames = await updates.evaluate(value => value.frames);
+    assert.deepEqual(frames.map(f => f.ids), [[2], [2]], 'each edit should send only the changed task');
+    assert.equal(frames[1].base, frames[0].revision);
+    for (const f of frames) assert.equal(f.revision, f.base + 1);
+  } finally {
+    await updates.evaluate(value => value.stop());
+    await updates.dispose();
+  }
+}
+
 async function main() {
   for (const [what, file] of [['the command (cargo build --locked)', command], ['VSCodium (tools/cloud/setup.sh)', codium], ['playwright-core (tools/cloud/setup.sh)', driver]]) {
     if (!fs.existsSync(file)) throw new Error(`Missing ${what}: ${file}`);
@@ -72,7 +104,7 @@ async function main() {
   const [xdgConfig, xdgData, xdgCache] = [path.join(base, 'xdg-config'), path.join(base, 'xdg-data'), path.join(base, 'xdg-cache')];
   for (const dir of [home, project, path.join(user, 'User'), shots, xdgConfig, xdgData, xdgCache]) fs.mkdirSync(dir, { recursive: true });
   // A home of its own, and nothing of a board this may itself be run from.
-  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('ENTOMATICA_')));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(ENTOMATICA|VSCODE|CODIUM|CODEX|CLAUDE|ANTHROPIC|OPENAI|GROK|XAI|ANTIGRAVITY)_/.test(name)));
   Object.assign(env, {
     HOME: home,
     ENTOMATICA_HOME: path.join(home, '.entomatica'),
@@ -87,6 +119,7 @@ async function main() {
   for (const title of TASKS) cli('add', '--provider', 'claude', '--prompt', 'Made up, and never started', title);
   fs.writeFileSync(path.join(user, 'User', 'settings.json'), JSON.stringify({
     'entomatica.path': command, 'workbench.startupEditor': 'none', 'security.workspace.trust.enabled': false,
+    'entomatica.usage.refreshMinutes': 0, 'entomatica.prs.refreshSeconds': 0,
     'telemetry.telemetryLevel': 'off', 'update.mode': 'none', 'extensions.autoUpdate': false, 'window.titleBarStyle': 'custom',
   }));
 
@@ -121,10 +154,11 @@ async function main() {
     // A first run offers to set up dictation, in a box over the board.
     await board.getByRole('button', { name: /want dictation/ }).click({ timeout: 10000 }).catch(() => { /* it was not offered */ });
     await shot('board');
+    await checkLiveEdits(board, cli);
     const scene = process.argv[2];
     if (scene) await require(path.resolve(scene))({ window, board, shot, project, cli });
     assert.equal(JSON.parse(cli('list', '--json')).tasks.filter((t) => t.state !== 'queued').length, 0, 'a task was started');
-    console.log(`The board opened in VSCodium with both tasks. Pictures: ${shots}`);
+    console.log(`The board opened in VSCodium and applied two single-task patches. Pictures: ${shots}`);
   } catch (error) {
     if (window) await shot('failed').catch(() => {});
     throw error;

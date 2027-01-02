@@ -273,6 +273,13 @@ jobs:
             console.log(`Patched Unix 0100755 mode bits on ${patched} Linux VSIX binaries`);
           '
           if ($LASTEXITCODE) { throw 'VSIX Unix mode patch failed' }
+      - name: Compare the packaged VSIX with the checkout and staged binaries
+        shell: pwsh
+        run: |
+          python -B tools/test_verify_vsix.py
+          if ($LASTEXITCODE) { throw 'VSIX verifier tests failed' }
+          python -B tools/verify_vsix.py
+          if ($LASTEXITCODE) { throw 'VSIX does not match this checkout' }
       - name: Verify VSIX binaries, check for leaked entries, and emit SHA-256
         shell: pwsh
         run: |

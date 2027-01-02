@@ -41,6 +41,12 @@ Run focused checks that cover what you changed, and note in your PR what remaine
 - VS Code client: `npm test` in `clients/vscode`
 - Privacy guard: `node tools/privacy-check.js --all`
 
+### Board performance and stability
+
+In `clients/vscode`, run `npm run test:performance` with the same Chromium and Playwright setup as `npm run test:page`. It compares full and incremental updates at 100, 1,000 and 5,000 tasks. Set `BOARD_BUDGET_MS=16` on a quiet reference machine to enforce a 16 ms median for 1,000 tasks. Timings cover message handling through browser layout and exclude the engine, transport and paint.
+
+`npm run test:soak` replays 2,880 updates representing eight hours on a 1,000-task board. It samples retained JavaScript heap, DOM nodes, listeners and cumulative Chromium main-thread task time. Set `BOARD_REALTIME=1` for an eight-hour wall-clock run. Both modes use invented tasks and start no providers.
+
 ## Publishing the Rust command
 
 Keep the versions in `Cargo.toml` and `clients/vscode/package.json` in sync.
