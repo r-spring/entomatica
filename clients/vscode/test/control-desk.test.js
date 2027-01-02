@@ -298,6 +298,35 @@ test('Control Desk: podKids shows active subtasks by default, all when expanded,
     assert.deepEqual([why.has('9'), why.has('10')], [false, false]);
   });
 
+  test('related activity scans a deep task chain a bounded number of times', () => {
+    const ctx = loadHelpers();
+    let reads = 0;
+    const kids = new class extends Map {
+      get(id) { reads++; return super.get(id); }
+    }();
+    const tasks = Array.from({ length: 5000 }, (_, i) => task(i + 1, { parentId: i ? String(i) : '' }));
+    for (const t of tasks.slice(1)) kids.set(t.parentId, [t]);
+    const why = ctx.computeRunningWhy(tasks, kids, (id) => id === '5000' ? 3 : 0);
+    assert.deepEqual(plain(why.get('1')), { kind: 'subcards', count: 1 });
+    assert.deepEqual(plain(why.get('5000')), { kind: 'agents', count: 3 });
+    assert.ok(reads <= tasks.length * 3, `read the child index ${reads} times`);
+    assert.equal(ctx.computeRunningWhy(tasks, kids).size, 0);
+  });
+
+  test('a cycle counts each worker once, including branches outside the cycle', () => {
+    const ctx = loadHelpers();
+    const tasks = [
+      task(1, { parentId: '2' }), task(2, { parentId: '1' }),
+      task(3, { parentId: '1', status: 'running', state: 'running', attention: 'working' }),
+      task(4, { parentId: '2' }), task(5, { parentId: '5' }),
+    ];
+    const why = ctx.computeRunningWhy(tasks, null, (id) => id === '2' ? 2 : 0);
+    assert.deepEqual(plain(why.get('1')), { kind: 'subcards', count: 2 });
+    assert.deepEqual(plain(why.get('2')), { kind: 'agents', count: 2 });
+    assert.deepEqual(plain(why.get('4')), { kind: 'parent' });
+    assert.equal(why.has('5'), false);
+  });
+
   test('agent activity is shown and cleared independently of an idle session’s Review status', () => {
     const ctx = loadHelpers();
     const coord = task('1', { status: 'review', state: 'running', attention: 'idle' });

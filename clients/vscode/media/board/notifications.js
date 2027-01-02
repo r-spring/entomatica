@@ -77,13 +77,33 @@
     return { count, hidden: count === 0, label: count > 99 ? '99+' : count ? String(count) : '', tone: err ? 'err' : needs ? 'needs' : '' };
   }
 
+  // Current decisions are independent of the small, dismissible notification history.
+  function attentionGroups(tasks, since) {
+    const groups = new Map(['Waiting for you', 'Problems', 'Blocked', 'Ready for review', 'Completed', 'Other changes'].map(k => [k, []]));
+    for (const t of tasks) {
+      const changed = !!since && t.updatedAt > since;
+      const waiting = t.attention === 'asked' && t.status === 'needs-input';
+      const problem = t.status === 'needs-input' || (t.status === 'review' && t.checks === 'failed');
+      const blocked = t.state === 'queued' && !t.ready;
+      const key = waiting ? 'Waiting for you' : problem ? 'Problems' : blocked ? 'Blocked'
+        : t.status === 'review' ? 'Ready for review' : t.status === 'done' ? 'Completed' : changed ? 'Other changes' : '';
+      if (!key) continue;
+      const detail = waiting ? t.said || t.line : blocked ? (t.needs?.length ? 'Waiting on ' + t.needs.map(n => '#' + n).join(', ') : 'Waiting for a dependency')
+        : t.checks === 'failed' ? 'Checks failed' : t.state === 'interrupted' ? 'Session interrupted'
+        : t.state === 'failed' ? t.line || 'Task failed' : t.checks === 'passed' ? 'Checks passed' : t.line;
+      groups.get(key).push({ id: t.id, title: t.title, provider: t.provider, changed, detail: clampText(detail, 180), at: waiting ? t.statusAt : t.updatedAt });
+    }
+    for (const [key, rows] of groups) rows.sort((a, b) => key === 'Waiting for you' ? a.at - b.at : b.at - a.at);
+    return groups;
+  }
+
   function createNotificationBell(deps) {
     const { el, icon, button, iconButton, setText, shortAge, send, openCard, getState, getUi, setUi, getTasksById, getBoardRoot, uiScale, currentMode, isShown,
       raf = (fn) => (typeof requestAnimationFrame === 'function' ? requestAnimationFrame(fn) : fn()) } = deps;
     const nfBadge = el('span', { className: 'nf-badge', hidden: true });
     const nfTopBtn = el('button', {
       id: 'notif-btn', type: 'button', className: 'b b-ghost nf-btn', ariaLabel: 'Notifications',
-      title: 'Show recent alerts for cards that need your input, finished, or hit errors.',
+      title: 'Notifications and attention centre. See questions, blockers, reviews and account limits.',
       data: { focusKey: 'notif-toggle' }, attr: { 'aria-expanded': 'false', 'aria-haspopup': 'dialog' },
       onclick: (e) => { e?.stopPropagation?.(); togglePopover(); },
     }, icon('bell'), nfBadge);
@@ -91,9 +111,64 @@
     const nfClearBtn = button('Clear', () => send('clearNotifications'), 'Dismiss all notifications from this list.', 'b-ghost');
     const nfCloseBtn = iconButton('Close', 'x', () => closePopover());
     const nfList = el('div', { className: 'nf-list', data: { scroll: 'nf-list' } });
+    const centre = el('div', { className: 'nf-list nf-centre', hidden: true, data: { scroll: 'attention' } });
+    const attention = button('Attention', () => showCentre(true), 'Current questions, blockers, usage limits and results', 'b-ghost');
+    const recent = button('Recent', () => showCentre(false), 'Recent notifications', 'b-ghost');
     const nfEmpty = el('div', { className: 'nf-empty', textContent: 'No recent notifications.' });
     const nfPop = el('div', { className: 'pop nf-pop', role: 'dialog', ariaLabel: 'Notifications', hidden: true },
-      el('div', { className: 'nf-head' }, el('div', { className: 'nf-head-left' }, el('strong', { textContent: 'Notifications' }), nfCount), el('div', { className: 'nf-head-acts' }, nfClearBtn, nfCloseBtn)), nfList);
+      el('div', { className: 'nf-head' }, el('div', { className: 'nf-head-left' }, recent, nfCount, attention), el('div', { className: 'nf-head-acts' }, nfClearBtn, nfCloseBtn)), nfList, centre);
+
+    let active = false, since = 0, lastCentre = '';
+    const shown = new Map();
+    function showCentre(on) {
+      if (on && !active) {
+        const saved = vscode.getState?.() || {};
+        since = saved.attention?.folder === getState().folder ? saved.attention.at : 0;
+        vscode.setState({ ...saved, attention: { folder: getState().folder, at: Date.now() } });
+        shown.clear();
+      }
+      active = on;
+      sync();
+    }
+    function renderCentre(st) {
+      const sections = attentionGroups(st.tasks || [], since);
+      const caps = [];
+      for (const r of st.usage || []) {
+        if (!r || r.missing || r.signed_in === false) continue;
+        const limit = signInLimit(r);
+        const peak = (Array.isArray(r.windows) ? r.windows : []).reduce((n, w) => w && (!w.resets || w.resets * 1000 > Date.now()) ? Math.max(n, Number(w.used) || 0) : n, 0);
+        if (limit || peak >= 90) caps.push([r.provider, signInName(r), limit ? limitWords(limit) : 'Last reading · ' + Math.round(peak) + '% used in one window']);
+      }
+      const sig = JSON.stringify([since, caps, ...[...sections].map(([key, rows]) => [rows.length, rows.slice(0, shown.get(key) || 6)])]);
+      if (sig === lastCentre) return;
+      lastCentre = sig;
+      const nodes = [];
+      const heading = (name, count) => el('strong', { className: 'nf-section', text: name + ' · ' + count });
+      const link = (label, detail, click) => el('button', { type: 'button', className: 'nf-decision', onclick: click },
+        el('span', { text: label }), detail ? el('span', { className: 'nf-detail', text: detail }) : null);
+      if (since) nodes.push(el('span', { className: 'nf-detail', text: 'New since ' + new Date(since).toLocaleString() }));
+      for (const [key, rows] of sections) {
+        if (key === 'Ready for review' && caps.length) {
+          nodes.push(heading('Account limits', caps.length));
+          for (const [provider, name, info] of caps) nodes.push(link(provider + ' · ' + name, info, () => { closePopover(); toggleAccounts(true, provider); }));
+        }
+        if (!rows.length) continue;
+        nodes.push(heading(key, rows.length));
+        const count = shown.get(key) || 6;
+        for (const r of rows.slice(0, count)) {
+          const label = (r.changed ? 'New · ' : '') + '#' + r.id + ' ' + r.title;
+          nodes.push(link(label, [r.provider, r.at && shortAge(r.at), r.detail].filter(Boolean).join(' · '), () => { closePopover(); openCard(r.id); }));
+        }
+        if (rows.length > count) nodes.push(button('Show more ' + key.toLowerCase(), () => {
+          shown.set(key, count + 20);
+          renderCentre(getState());
+        }, 'Show additional entries', 'b-ghost'));
+      }
+      if (!caps.length && ![...sections.values()].some(rows => rows.length)) nodes.push(el('div', { className: 'nf-empty', text: 'Nothing waiting for you.' }));
+      const focus = Array.from(centre.children).indexOf(document.activeElement);
+      centre.replaceChildren(...nodes);
+      if (focus >= 0) centre.children[focus]?.focus({ preventScroll: true });
+    }
 
     let lastSig = '';
     const items = () => (Array.isArray(getState()?.notifications) ? getState().notifications : []);
@@ -136,12 +211,19 @@
       const badge = badgeState(list.slice(0, unread));
       nfBadge.hidden = badge.hidden; nfBadge.classList.toggle('err', badge.tone === 'err'); nfBadge.classList.toggle('needs', badge.tone === 'needs');
       setText(nfBadge, badge.label); nfTopBtn.setAttribute('aria-expanded', String(open)); nfPop.hidden = !open;
-      if (open) { renderList(list); placePopover(); }
+      if (open) {
+        recent.setAttribute('aria-pressed', String(!active));
+        attention.setAttribute('aria-pressed', String(active));
+        nfList.hidden = nfClearBtn.hidden = nfCount.hidden = active;
+        centre.hidden = !active;
+        if (active) renderCentre(st); else renderList(list);
+        placePopover();
+      } else active = false;
     }
     return { button: nfTopBtn, badge: nfBadge, popover: nfPop, listEl: nfList, clearBtn: nfClearBtn, closeBtn: nfCloseBtn, topControl: () => nfTopBtn, mountOverlays, activePopup, openPopover, closePopover, togglePopover, placePopover, sync };
   }
 
-  const api = { DEFAULT_NOTIFICATION_CAPACITY, NF_KIND_LABELS, sanitizeNotifications, NotificationRingBuffer, badgeState, createNotificationBell };
+  const api = { DEFAULT_NOTIFICATION_CAPACITY, NF_KIND_LABELS, sanitizeNotifications, NotificationRingBuffer, badgeState, attentionGroups, createNotificationBell };
   if (typeof module === 'object' && module.exports) module.exports = api;
   else {
     root.BoardNotifications = api;

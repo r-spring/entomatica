@@ -74,50 +74,63 @@ const runningWhyWords = (why) => {
   return "Related task active";
 };
 function computeRunningWhy(tasks, kidsByParent, agentRunningCount = () => 0) {
-  const list = Array.isArray(tasks) ? tasks : [], byId = new Map(list.map((t) => [t.id, t])), kids = kidsByParent instanceof Map ? kidsByParent : new Map();
-  if (!(kidsByParent instanceof Map)) for (const t of list) if (t.parentId) (kids.get(t.parentId) || kids.set(t.parentId, []).get(t.parentId)).push(t);
+  const why = new Map();
+  if (!Array.isArray(tasks) || !tasks.some((t) => t.status === "review")) return why;
+  const kids = kidsByParent instanceof Map ? kidsByParent : new Map();
+  if (!(kidsByParent instanceof Map)) for (const t of tasks) if (t.parentId) (kids.get(t.parentId) || kids.set(t.parentId, []).get(t.parentId)).push(t);
   const runState = (t) => t.state === "running" || t.state === "starting";
   const agentCount = new Map(), ownActive = new Set();
-  for (const t of list) {
+  for (const t of tasks) {
     const canHaveAgents = t.state !== "done" && t.state !== "queued" && t.state !== "failed";
     const ac = canHaveAgents ? Math.max(0, Number(agentRunningCount(t.id)) || 0) : 0;
     if (ac > 0) agentCount.set(t.id, ac);
     if ((runState(t) && t.attention !== "idle" && t.attention !== "asked") || ac > 0 || t.runningVia === "agents") ownActive.add(t.id);
   }
-  const activeDescCount = new Map();
-  const countActiveDesc = (rootId) => {
-    const seen = new Set([rootId]), stack = [...(kids.get(rootId) || [])];
-    let n = 0;
-    while (stack.length) {
-      const k = stack.pop();
-      if (!k || seen.has(k.id)) continue;
-      seen.add(k.id);
-      if (ownActive.has(k.id)) n += 1;
-      for (const next of kids.get(k.id) || []) if (!seen.has(next.id)) stack.push(next);
+  const activeDescCount = new Map(), related = new Set();
+  if (kids.size && (ownActive.size || tasks.some((t) => t.runningVia === "subcards"))) {
+    // Count active descendants once, from leaves to roots. Each card has at most one parent.
+    const pending = new Map(), ready = [];
+    for (const t of tasks) {
+      const left = kids.get(t.id)?.length;
+      if (left) pending.set(t.id, { task: t, left }); else ready.push(t);
     }
-    return n;
-  };
-  for (const t of list) {
-    if (t.status === "done" || t.status === "queued" || t.status === "needs-input") continue;
-    const n = countActiveDesc(t.id);
-    if (n > 0) activeDescCount.set(t.id, n);
+    const total = (id) => (activeDescCount.get(id) || 0) + Number(ownActive.has(id));
+    while (ready.length) {
+      const t = ready.pop(), p = pending.get(t.parentId);
+      if (!p) continue;
+      const count = total(t.id);
+      if (count) activeDescCount.set(t.parentId, (activeDescCount.get(t.parentId) || 0) + count);
+      if (--p.left === 0) { pending.delete(t.parentId); ready.push(p.task); }
+    }
+    // Only parent cycles can remain. Each member sees the whole cycle except itself.
+    for (const { task } of pending.values()) {
+      const cycle = [];
+      let count = 0;
+      for (let t = task; t && pending.delete(t.id); t = pending.get(t.parentId)?.task) {
+        cycle.push(t.id); count += total(t.id);
+      }
+      for (const id of cycle) activeDescCount.set(id, count - Number(ownActive.has(id)));
+    }
+    // Pass the branch context down once. A completed parent stops it reaching siblings.
+    for (const t of tasks) {
+      if (!kids.has(t.id) || t.status === "done") continue;
+      const hasWork = (t.status === "review" || t.status === "running") && activeDescCount.get(t.id);
+      if (ownActive.has(t.id) || hasWork || t.runningVia === "subcards") ready.push(t);
+    }
+    while (ready.length) {
+      for (const kid of kids.get(ready.pop().id) || []) {
+        if (kid.status === "done" || related.has(kid.id)) continue;
+        related.add(kid.id);
+        if (kids.has(kid.id)) ready.push(kid);
+      }
+    }
   }
-  const hasActiveAnc = (t) => {
-    const seen = new Set([t.id]);
-    for (let p = byId.get(t.parentId); p && !seen.has(p.id); p = byId.get(p.parentId)) {
-      if (p.status === "done") return false;
-      seen.add(p.id);
-      if (ownActive.has(p.id) || (activeDescCount.get(p.id) || 0) > 0 || p.runningVia === "agents" || p.runningVia === "subcards") return true;
-    }
-    return false;
-  };
-  const why = new Map();
-  for (const t of list) {
+  for (const t of tasks) {
     if (t.status !== "review") continue;
     const ac = agentCount.get(t.id) || 0, dc = activeDescCount.get(t.id) || 0;
     if (ac > 0 || t.runningVia === "agents") why.set(t.id, { kind: "agents", count: ac });
     else if (dc > 0 || t.runningVia === "subcards") why.set(t.id, { kind: "subcards", count: dc });
-    else if (hasActiveAnc(t) || t.runningVia === "parent") why.set(t.id, { kind: "parent" });
+    else if (related.has(t.id) || t.runningVia === "parent") why.set(t.id, { kind: "parent" });
   }
   return why;
 }

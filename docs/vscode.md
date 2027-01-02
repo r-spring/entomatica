@@ -55,6 +55,12 @@ A worktree task's **More** menu also has these:
 
 The title bar keeps **Open Board in Editor** visible. Its **…** menu holds Add Task, Search Tasks and Settings. Every other command is in the Command Palette, under **Entomatica**. **Settings** opens the board's own page of them; with no board to show it on, it opens VS Code's settings for this extension. Every menu of a card ends with **Settings…** too. A provider's pill on the strip and a lane's heading in Lanes have a menu of their own (right-click, or the menu key), which ends with **Settings…** narrowed to what governs it: how often sign-ins are asked, for a provider; the programs offered, for Terminal and Queued; the messages, for Needs input and Review; where a terminal opens, for Running.
 
+## Catch up on a board
+
+Open the **Notifications** bell and choose **Attention**. The oldest unanswered question comes first. Each task appears once, with failed checks and blocked dependencies called out separately from ordinary reviews. **Account limits** opens the corresponding provider in Accounts. A reading at or above 90% in a usage window can appear here even before a provider reports a limit.
+
+The **New** label uses the task's last update since you opened Attention in this view. Opening a task here shows its details and sends no prompt. **Recent** returns to the notification history. Clearing history leaves live decisions intact.
+
 ## Arranging cards
 
 - **Order.** Press on a card and drag it up or down its list, in Control Desk, Lanes, Inbox, Focus and Table. Alt+Up and Alt+Down move a focused card in every layout; a workspace sorted by recent or by title keeps its own sort. A card moves with the subtasks drawn under it, and trades places only with cards of the same lane and the same parent. Escape gives a drag up. Only the order shown changes: no task changes state, and nothing is started, stopped, queued or moved to another lane. A card keeps the place you gave it until it runs again; a new card goes last in Queued and Running and first elsewhere. **Put every lane back in its own order**, in **Settings** under **Cards**, forgets it. On Control Desk, a queued card dropped on an agent at the top is assigned to it, and nothing starts.
