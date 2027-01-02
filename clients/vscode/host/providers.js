@@ -159,11 +159,14 @@ function createProvidersMethods(rt) {
       const isDirAsync = (p) => fs.promises.stat(p).then((s) => s.isDirectory(), () => false);
       let taskDir = defDir;
       if (typeof task.account === 'string' && RE.account.test(task.account)) {
-        const row = (Array.isArray(this.usage) ? this.usage : []).find((r) => r && r.provider === 'claude' && Array.isArray(r.accounts) && r.accounts.includes(task.account));
+        const named = (a) => a?.provider === 'claude' && a.name === task.account;
+        let row = this.accounts?.find(named) || this.usage?.find((r) => r?.provider === 'claude' && r.accounts?.includes(task.account));
+        // An existing task can still use a removed alias. Resolve it before guessing from the folder name.
+        if (!row) row = (await this.readList(['account', 'list', '--hidden', '--json'], true))?.find((a) => a?.hidden === true && named(a));
         const entoHome = homeDir();
         const entoAcct = entoHome ? path.join(entoHome, 'sign-ins', 'claude', task.account) : '';
         const g = path.join(os.homedir(), '.claude-accounts', task.account);
-        if (row && typeof row.dir === 'string' && row.dir.trim()) taskDir = row.dir.trim();
+        if (typeof row?.dir === 'string' && (!row.dir || path.isAbsolute(row.dir))) taskDir = row.dir || defDir;
         else if (entoAcct && await isDirAsync(entoAcct)) taskDir = entoAcct;
         else if (await isDirAsync(g)) taskDir = g;
       }

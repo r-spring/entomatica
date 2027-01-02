@@ -68,7 +68,7 @@ pub(crate) fn note_for(provider: &str, account: &str, text: &str, task: u32, pro
     note_dir(provider, &dir, text, task, project);
 }
 
-fn ended_dir(provider: &str, dir: &str) {
+pub(crate) fn ended_dir(provider: &str, dir: &str) {
     if known(provider) { if let Ok(p) = file(provider, dir) { let _ = fs::remove_file(p); } }
 }
 
@@ -145,6 +145,7 @@ pub fn forget(provider: &str, account: &str) -> Result<bool> {
 pub fn accounts_for(accounts: &[home::Account]) -> Value {
     Value::Array(accounts.iter().map(|account| {
         let mut row = serde_json::to_value(account).unwrap_or_default();
+        row["managed"] = json!(home::sign_in_made(account).unwrap_or(false));
         let dir = if account.name.is_empty() { here(&account.provider) } else { spelled(&account.dir) };
         if let Some(stop) = standing_at(&account.provider, &dir) {
             row["limit"] = json!({ "text": stop.text, "at": stop.at });

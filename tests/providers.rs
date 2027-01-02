@@ -36,7 +36,7 @@ fn main() {
         std::process::exit(Command::new(next).args(env::args_os().skip(1)).status().unwrap().code().unwrap_or(1));
     }
     let wanted: Vec<String> = env::args().skip(1).filter(|a| !a.starts_with('-')).collect();
-    let checks: [(&str, fn()); 31] = [
+    let checks: [(&str, fn()); 32] = [
         ("migration", migration),
         ("held", held),
         ("frames", frames),
@@ -55,6 +55,7 @@ fn main() {
         ("heard", heard),
         ("models", models),
         ("accounts", accounts),
+        ("account_removal", account_removal),
         ("account_login_over_ssh_and_remote_uses_headless_provider_flows", account_login_over_ssh_and_remote_uses_headless_provider_flows),
         ("moving", moving),
         ("records", records),
@@ -682,6 +683,10 @@ fn lists_models(name: &str, args: &[String]) -> Option<i32> {
             let record = PathBuf::from(env::var_os("STAND_IN_RECORD").unwrap());
             fs::copy(record.join(format!("{name}.json")), record.join(format!("{name}-signing.json"))).unwrap();
             let out = args.last().is_some_and(|word| word == "logout");
+            if out && record.join("refuse-logout").exists() {
+                eprintln!("Sign-out failed");
+                return Some(1);
+            }
             if let Some(folder) = ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "GROK_HOME"].iter().find_map(|key| env::var(key).ok()) {
                 let mark = Path::new(&folder).join("signed-out");
                 if out {
@@ -701,6 +706,7 @@ fn lists_models(name: &str, args: &[String]) -> Option<i32> {
             return Some(1);
         }
         "claude" if args == ["auth", "status"] => {
+            if PathBuf::from(env::var_os("STAND_IN_RECORD").unwrap()).join("unreadable-status").exists() { return Some(1); }
             let folder = env::var("CLAUDE_CONFIG_DIR").unwrap_or_default();
             if folder.ends_with("nobody") || (!folder.is_empty() && Path::new(&folder).join("signed-out").exists()) {
                 println!("{}", json!({ "loggedIn": false, "authMethod": "none", "apiProvider": "firstParty" }));
@@ -4255,6 +4261,8 @@ fn accounts() {
     let listed = read(ok(&["account", "list", "--json"]));
     assert_eq!(names(&listed), ["claude:nobody", "claude:second@example.com", "codex:nobody"], "{listed}");
     assert!(listed.as_array().unwrap().iter().all(|a| a["found"] == true), "{listed}");
+    assert_eq!(listed[0]["managed"], true);
+    assert_eq!(listed[1]["managed"], false);
     assert_eq!(Path::new(listed[0]["dir"].as_str().unwrap()), own.as_path(), "{listed}");
 
     let refused = |args: &[&str], task: Option<&str>, why: &str| {
@@ -4263,15 +4271,38 @@ fn accounts() {
     };
 
     // A name the user gives a found folder takes its place, and forgetting the name brings the
-    // found one back. A folder found where the command did not make it is never moved.
+    // found one back.
     let second = claude.join("second@example.com");
     ok(&["account", "add", "mine", "--provider", "claude", "--dir", second.to_str().unwrap()]);
     let listed = read(ok(&["account", "list", "--json"]));
     assert_eq!(names(&listed), ["claude:mine", "claude:nobody", "codex:nobody"], "{listed}");
     assert!(listed[0].get("found").is_none(), "{listed}");
+    ok(&["account", "remove", "mine", "--provider", "claude", "--hide"]);
+    assert_eq!(names(&read(ok(&["account", "list", "--json"]))), ["claude:nobody", "codex:nobody"]);
+    assert_eq!(names(&read(ok(&["account", "list", "--hidden", "--json"]))), ["claude:mine"]);
+    ok(&["account", "restore", "mine", "--provider", "claude"]);
+    assert_eq!(read(ok(&["account", "list", "--json"])), listed);
     ok(&["account", "remove", "mine", "--provider", "claude"]);
-    refused(&["account", "remove", "nobody", "--provider", "codex"], None, "did not make");
-    assert!(user.join(".codex-accounts").join("nobody").is_dir());
+    refused(&["account", "remove", "stranger", "--provider", "codex"], None, "No codex account is named stranger");
+    refused(&["account", "remove", "nobody", "--provider", "codex"], Some("1"), "Only the user");
+    // One found where the command did not make it leaves the list and nothing else: its folder is
+    // not touched, the other provider's of that name stays, and adding it again brings it back.
+    let theirs = user.join(".codex-accounts").join("nobody");
+    fs::write(theirs.join("auth.json"), "kept").unwrap();
+    for _ in 0..2 {
+        assert!(ok(&["account", "remove", "nobody", "--provider", "codex"]).contains("off the list"));
+        assert_eq!(names(&read(ok(&["account", "list", "--json"]))), ["claude:nobody", "claude:second@example.com"]);
+    }
+    assert_eq!(read(ok(&["account", "usage", "--json"])).as_array().unwrap().len(), 6);
+    let hidden = read(ok(&["account", "list", "--hidden", "--json"]));
+    assert_eq!(names(&hidden), ["codex:nobody"]);
+    assert_eq!(hidden[0]["hidden"], true);
+    refused(&["account", "restore", "nobody", "--provider", "codex"], Some("1"), "Only the user");
+    refused(&["account", "login", "--provider", "codex", "--account", "nobody"], None, "Restore");
+    refused(&["account", "remove", "nobody", "--provider", "codex", "--logout"], None, "Entomatica made");
+    assert!(bench.seen("codex.json").is_none(), "hiding an external folder must never ask its provider");
+    assert!(ok(&["account", "new", "nobody", "--provider", "codex"]).contains("Brought back"));
+    assert_eq!(fs::read_to_string(theirs.join("auth.json")).unwrap(), "kept");
     assert_eq!(names(&read(ok(&["account", "list", "--json"]))).len(), 3);
 
     // Nothing is asked by reading, and asking is the user's.
@@ -4360,6 +4391,9 @@ fn accounts() {
     assert!(signing["env"].get("ANTHROPIC_API_KEY").is_none() && signing["env"].get("ENTOMATICA_PROJECT").is_none(), "{signing}");
     assert!(signing["cwd"].as_str().unwrap().replace('\\', "/").ends_with("/user"), "{signing}");
     assert!(said.contains("claude signed in") && said.contains("second@example.com, max 20x"), "{said}");
+    // A terminal opened just for this waits only when there is something to read.
+    let said = ok(&["account", "login", "--provider", "claude", "--account", "second@example.com", "--pause"]);
+    assert!(!said.contains("Press Enter") && !said.contains("not the account"), "{said}");
 
     // The order is the user's, kept by folder, and both lists follow it.
     let order = || -> Vec<String> {
@@ -4383,18 +4417,107 @@ fn accounts() {
     assert!(ok(&["account", "move", "--provider", "claude", "--account", "nobody", "--up"]).contains("already first"));
     refused(&["account", "move", "--provider", "claude", "--own", "--up"], Some("1"), "Only the user");
 
-    // A folder the command made is moved out of the way whole, and only once nobody is signed in
-    // there: signing out is the provider's own too.
-    ok(&["account", "sync", "--provider", "claude", "--account", "third"]);
-    refused(&["account", "remove", "third", "--provider", "claude"], None, "Somebody is signed in");
+    // Signing out is the provider's own too. A folder the command made is signed out and moved out
+    // of the way whole, in one step.
     let said = ok(&["account", "logout", "--provider", "claude", "--account", "third"]);
     assert_eq!(bench.started("claude-signing")["args"], json!(["auth", "logout"]));
     assert!(said.contains("nobody is signed in"), "{said}");
-    let said = ok(&["account", "remove", "third", "--provider", "claude"]);
+    ok(&["account", "login", "--provider", "claude", "--account", "third"]);
+    assert!(!third.join("signed-out").exists());
+    refused(&["account", "remove", "third", "--provider", "claude"], None, "--logout");
+    let said = ok(&["account", "remove", "third", "--provider", "claude", "--logout"]);
     let away: Vec<PathBuf> = fs::read_dir(bench.temp.path().join("home").join("removed")).unwrap().flatten().map(|entry| entry.path()).collect();
     assert!(!third.exists() && away.len() == 1 && away[0].join("signed-out").is_file(), "{said} {away:?}");
     assert!(away[0].file_name().unwrap().to_string_lossy().starts_with("claude-third-"), "{away:?}");
     assert_eq!(order(), ["nobody", "own", "second@example.com"]);
+    ok(&["account", "new", "third", "--provider", "claude"]);
+    let again = read(ok(&["account", "usage", "--json"]));
+    let fresh = again.as_array().unwrap().iter().find(|r| r["accounts"][0] == "third").unwrap();
+    assert_eq!(fresh["asked"], 0, "{fresh}");
+    assert!(fresh.get("email").is_none(), "{fresh}");
+}
+
+fn account_removal() {
+    let bench = Bench::new("account-removal-");
+    let args = |verb| ["account", verb, "Work", "--provider", "claude"];
+    let hide = ["account", "remove", "Work", "--provider", "claude", "--hide"];
+    let archive = ["account", "remove", "Work", "--provider", "claude", "--logout"];
+    let list = || -> Value { serde_json::from_str(&bench.ok(&["account", "list", "--json"])).unwrap() };
+    let folder = bench.temp.path().join("home").join("sign-ins").join("claude").join("Work");
+    bench.ok(&["init", "2"]);
+    assert!(bench.refused(&args("restore")).contains("available to restore"));
+    assert!(!folder.exists(), "an obsolete Restore action must not create a folder");
+    bench.ok(&args("new"));
+    fs::write(folder.join("conversation"), "saved").unwrap();
+    bench.ok(&["add", "--provider", "claude", "--account", "Work", "--place", "panel", "In use"]);
+    bench.ok(&["add", "--provider", "claude", "--account", "Work", "--place", "held", "--prompt", "Hello", "Existing session"]);
+    bench.ok(&["start", "1"]);
+    assert_eq!(bench.task(1)["state"], "starting");
+    assert!(bench.refused(&archive).contains("#1"));
+    bench.ok(&["start", "2", "--detach"]);
+    until("the stand-in to reply", || bench.task(2)["attention"] == "idle");
+    let session = bench.task(2)["session"].as_str().unwrap().to_owned();
+    assert!(!session.is_empty());
+    bench.ok(&hide);
+    assert_eq!(list(), json!([]));
+    assert_eq!(bench.task(1)["account"], "Work");
+    assert_eq!(bench.task(1)["state"], "starting");
+    assert_eq!(bench.task(2)["state"], "running");
+    bench.quit(2);
+    bench.ok(&["requeue", "2"]);
+    fs::remove_file(bench.record.join("claude.json")).unwrap();
+    bench.ok(&["start", "2", "--detach"]);
+    let resumed = bench.started("claude");
+    assert_eq!(Path::new(resumed["env"]["CLAUDE_CONFIG_DIR"].as_str().unwrap()), folder);
+    assert!(has(&words(&resumed), &["--resume", &session]));
+    bench.quit(2);
+    assert_eq!(fs::read_to_string(folder.join("conversation")).unwrap(), "saved");
+    let result: Value = serde_json::from_str(&bench.ok(&["account", "new", "work", "--provider", "claude", "--json"])).unwrap();
+    assert_eq!(result, json!({ "name": "Work", "provider": "claude", "restored": true }));
+    assert_eq!(list()[0]["name"], "Work");
+    bench.ok(&["requeue", "1"]);
+    // A second board cannot archive the same folder while it is in use as the default.
+    let other = bench.temp.path().join("other");
+    fs::create_dir(&other).unwrap();
+    let there = |args: &[&str]| bench.command(CLI).current_dir(&other).env("ENTOMATICA_PROJECT", &other).args(args).output().unwrap();
+    assert!(there(&["init", "1"]).status.success());
+    bench.ok(&["add", "--provider", "claude", "--place", "held", "--prompt", "Hello", "Default"]);
+    let start = bench.command(CLI).env("CLAUDE_CONFIG_DIR", &folder).args(["start", "3", "--detach"]).output().unwrap();
+    assert!(start.status.success(), "{start:?}");
+    until("the task on the default login", || bench.task(3)["attention"] == "idle");
+    assert_eq!(bench.task(3)["account"], "");
+    let blocked = there(&archive);
+    assert!(!blocked.status.success() && String::from_utf8_lossy(&blocked.stderr).contains("#3 of project"), "{blocked:?}");
+    bench.quit(3);
+    assert!(bench.seen("claude-signing.json").is_none());
+    let with_default = bench.command(CLI).env("CLAUDE_CONFIG_DIR", &folder).args(archive).output().unwrap();
+    assert!(!with_default.status.success() && String::from_utf8_lossy(&with_default.stderr).contains("default sign-in"));
+    assert!(bench.seen("claude-signing.json").is_none());
+
+    fs::write(bench.record.join("refuse-logout"), "").unwrap();
+    assert!(bench.refused(&archive).contains("Could not sign Work out"));
+    assert_eq!(bench.started("claude-signing")["args"], json!(["auth", "logout"]));
+    assert_eq!(fs::read_to_string(folder.join("conversation")).unwrap(), "saved");
+    assert_eq!(list()[0]["name"], "Work");
+    bench.ok(&hide);
+    bench.ok(&args("restore"));
+    assert_eq!(list()[0]["managed"], true);
+    bench.ok(&hide);
+    fs::rename(&folder, folder.with_file_name("moved")).unwrap();
+    assert!(bench.refused(&args("restore")).contains("available to restore"));
+    assert!(!folder.exists());
+    bench.ok(&args("new"));
+    assert!(list().as_array().unwrap().iter().any(|a| a["name"] == "Work"));
+
+    // A provider can report success while the browser chose a different address.
+    let email = "work+dev@example.com";
+    bench.ok(&["account", "new", email, "--provider", "claude"]);
+    let said = bench.ok(&["account", "login", "--provider", "claude", "--account", email, "--pause"]);
+    assert!(said.contains("Press Enter") && said.contains("signed in as second@example.com"), "{said}");
+    assert_eq!(bench.started("claude-signing")["args"], json!(["auth", "login", "--email", email]));
+    fs::write(bench.record.join("unreadable-status"), "").unwrap();
+    let said = bench.ok(&["account", "login", "--provider", "claude", "--account", email, "--pause"]);
+    assert!(said.contains("Press Enter") && !said.contains("second@example.com"), "{said}");
 }
 
 // A task that stopped at a usage limit is sent on to the next sign-in that can take it, in the

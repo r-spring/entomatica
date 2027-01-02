@@ -134,34 +134,88 @@ function createUsageAccountsMethods(rt) {
       if (this.guard(VER.signing, 'Refresh')) await this.syncSignIns(w);
     },
 
-    signInTerminal(provider, account, out) {
+    showOpenSignIn(provider, account, action = 'Sign in') {
+      for (const [terminal, active] of this.signIns) {
+        if (active.provider !== provider || active.account !== account) continue;
+        terminal.show();
+        if (active.action !== action) this.warn(`Finish or close the open “${active.action}” terminal before choosing “${action}”.`);
+        return true;
+      }
+      return false;
+    },
+
+    signInTerminal(provider, account, out, archive = false) {
+      const action = archive ? 'Sign out and archive' : out ? 'Sign out' : 'Sign in';
+      if (this.showOpenSignIn(provider, account, action)) return;
       const remote = !out && isRemoteSignIn(vscode.env?.remoteName);
       const t = this.openCliTerminal({
-        name: `${out ? 'Sign out' : 'Sign in'}: ${PROVIDERS[provider]}${account ? ' ' + account : ''}`,
-        args: ['account', out ? 'logout' : 'login', '--provider', provider, ...(account ? ['--account', account] : []), '--pause'],
+        name: `${action}: ${PROVIDERS[provider]}${account ? ' ' + account : ''}`,
+        args: archive ? ['account', 'remove', account, '--provider', provider, '--logout', '--pause']
+          : ['account', out ? 'logout' : 'login', '--provider', provider, ...(account ? ['--account', account] : []), '--pause'],
         icon: 'account',
         env: remote ? { ENTOMATICA_REMOTE_LOGIN: '1' } : undefined,
       });
-      if (t) this.signIns.set(t, { provider, account });
+      if (t) this.signIns.set(t, { provider, account, action });
+      else this.warn(`Could not open a terminal. Choose ${action} again in Accounts.`);
     },
 
     async addSignIn(provider) {
       if (typeof provider !== 'string' || !Object.hasOwn(PROVIDERS, provider) || !this.guard(VER.signing, 'Add account')) return;
       if (provider === 'antigravity') return this.signInTerminal(provider, '', false);
       const name = PROVIDERS[provider];
+      const validateInput = (v) => {
+        const account = v.trim();
+        if (!RE.account.test(account)) return 'Use up to 100 letters, digits or - _ . @ +. Avoid a leading dot or dash and a trailing dot or .lock.';
+        if (/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(account)) return 'That name is reserved on Windows. Choose another name.';
+        return undefined;
+      };
       const typed = await vscode.window.showInputBox({
-        title: `Add a ${name} account`,
-        prompt: `A short name for it, such as work. A task names it to run on it. Entomatica makes an empty folder where ${name} keeps this sign-in, then ${name}\u2019s own sign-in opens in a terminal.`,
-        validateInput: (v) => (RE.account.test(String(v || '').trim()) ? undefined : 'Use letters, digits and - _ . @ only, and do not start with -.'),
+        title: `Add a ${name} account`, placeHolder: 'work or name@example.com',
+        prompt: `Enter a name or email. A new account opens ${name} sign-in in a terminal. A removed account returns with its saved login.`,
+        validateInput,
       });
       const account = typeof typed === 'string' ? typed.trim() : '';
-      if (RE.account.test(account) && (await this.call(['account', 'new', account, '--provider', provider], true))?.ok) this.signInTerminal(provider, account, false);
+      if (!account || validateInput(account)) return;
+      const matches = this.accounts.filter((a) => a.provider === provider && typeof a.name === 'string' && a.name.toLowerCase() === account.toLowerCase());
+      const existing = matches.find((a) => a.name === account) || (matches.length === 1 && matches[0]);
+      if (this.showOpenSignIn(provider, existing?.name || account)) return;
+      if (existing) {
+        if (await this.confirmModal(`${existing.name} is already in ${name} Accounts.`, 'Sign in using the existing folder? To add a separate account, choose a different name.', 'Sign in', 'info')) this.signInTerminal(provider, existing.name, false);
+        return;
+      }
+      const made = await this.call(['account', 'new', account, '--provider', provider, '--json']);
+      if (!made?.ok) return;
+      const result = parseJson(made.stdout);
+      if (result?.provider === provider && typeof result.name === 'string' && result.name.toLowerCase() === account.toLowerCase() && result.restored === true) {
+        return this.info(`Restored ${result.name} in ${name} Accounts. Its login and conversations are unchanged.`);
+      }
+      // Older commands print a creation message even with --json.
+      const created = result?.provider === provider && result.name === account && result.restored === false;
+      if (!created && !made.stdout.startsWith('Made ')) {
+        return this.warn(`Could not confirm that ${account} was created. Check ${name} Accounts before signing in.`);
+      }
+      this.signInTerminal(provider, account, false);
+    },
+
+    async restoreSignIn() {
+      if (!this.guard(VER.signing, 'Restore account')) return;
+      const { data: removed, out } = await this.cliJson(['account', 'list', '--hidden', '--json'], { kind: 'array', quiet: true });
+      if (!removed) {
+        if (/Unknown option --hidden/i.test(out.error)) return this.warn('Update the Entomatica command to restore removed accounts.');
+        return this.err(out.error || 'Could not read the removed accounts.');
+      }
+      const choices = removed.filter((a) => a?.hidden === true && signInOf({ provider: a.provider, account: a.name }, true))
+        .map((a) => ({ label: a.name, description: PROVIDERS[a.provider], provider: a.provider }));
+      if (!choices.length) return this.info('There are no removed accounts to restore.');
+      const pick = await vscode.window.showQuickPick(choices, { title: 'Restore a removed account', placeHolder: 'Choose an account to put back on the list' });
+      if (pick) await this.run(['account', 'restore', pick.label, '--provider', pick.provider], true);
     },
 
     async signInOrOut(m, out) {
       const w = signInOf(m);
       if (!w || !this.guard(VER.signing, out ? 'Log out' : 'Sign in')) return;
       if (out) {
+        if (this.showOpenSignIn(w.provider, w.account, 'Sign out')) return;
         const name = PROVIDERS[w.provider], label = w.account ? `the ${name} sign-in ${w.account}` : `${name}\u2019s own sign-in`;
         if (!(await this.confirmModal(`Sign out of ${label}?`, `This runs ${name}\u2019s own sign-out for ${label}, in a terminal you can watch. Sessions running on this sign-in will stop being able to answer until it is signed in again.`, 'Sign out'))) return;
       }
@@ -171,8 +225,33 @@ function createUsageAccountsMethods(rt) {
     async removeSignIn(m) {
       const w = signInOf(m, true);
       if (!w || !this.guard(VER.signing, 'Remove')) return;
-      const detail = ['If you named a folder of your own for it, only the name is forgotten. The folder stays as it is.', 'If Entomatica made its folder with Add account, the folder is moved out of the way with its conversations, and the command says where, so that it can be put back.', 'A folder Entomatica found by looking, and did not make, is not removed: the command says so.'].join('\n');
-      if (await this.confirmModal(`Remove the ${PROVIDERS[w.provider]} sign-in ${w.account}?`, detail, 'Remove')) await this.run(['account', 'remove', w.account, '--provider', w.provider], true);
+      const { provider, account } = w, name = PROVIDERS[provider];
+      const row = this.accounts.find((a) => a.provider === provider && a.name === account);
+      if (!row) return this.changed(true);
+      const args = ['account', 'remove', account, '--provider', provider];
+      if (!row.found && typeof row.managed !== 'boolean') {
+        if (await this.confirmModal(`Forget the ${name} name ${account}?`, 'Only this name is removed. The folder, login and conversations stay in place. An automatically discovered folder may reappear under its original name.', 'Forget name')) await this.run(args, true);
+        return;
+      }
+      if (typeof row.managed !== 'boolean') return this.warn('Update the Entomatica command to remove discovered accounts without moving their folders.');
+      const remove = 'Remove from list', archive = 'Sign out and archive';
+      const reading = this.usage?.find((r) => r.provider === provider && r.accounts?.includes(account));
+      const busy = this.board?.tasks?.some((t) => t.provider === provider && t.account === account && ['starting', 'running'].includes(t.state));
+      const canArchive = row.managed && !busy && !reading?.default && !reading?.missing;
+      const detail = 'Removing from the list keeps your login, conversations and running tasks. You can bring it back under Add account → Restore removed.'
+        + (reading?.default ? ' This name also points to this computer’s sign-in, which stays on the list.' : '')
+        + (busy && row.managed ? ' You can archive this folder once its tasks have stopped.' : '')
+        + (canArchive ? `\n\nSign out and archive runs ${name} sign-out in a terminal and moves the folder, including conversations, to Entomatica’s removed folder. Stop its tasks first.` : '');
+      const answer = await vscode.window.showWarningMessage(`Remove ${account} from ${name} Accounts?`, { modal: true, detail }, remove, ...(canArchive ? [archive] : []));
+      if (answer === archive && canArchive) return this.signInTerminal(provider, account, true, true);
+      if (answer === remove && await this.run([...args, '--hide'])) {
+        if (await this.info(`Removed ${account} from the ${name} list. Its login is unchanged.`, 'Undo') !== 'Undo') return;
+        // Notifications can outlive a restore in the picker or a change in another window.
+        const hidden = await this.readList(['account', 'list', '--hidden', '--json']);
+        if (hidden?.some((a) => a?.hidden === true && a.provider === provider && a.name === account && a.dir === row.dir)) {
+          await this.run(['account', 'restore', account, '--provider', provider], true);
+        }
+      }
     },
 
     async moveSignIn(m) {

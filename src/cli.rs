@@ -97,8 +97,9 @@ Sessions, Models, Helpers, Accounts & Parity
   title ID [--provider claude|codex] [--account A] [--model M] [--effort E] [--pause]
   refine --draft-file F [--answers-file A] [--result-file R] [--provider P] [--account A] [--model M] [--effort E] [--pause]
   helpers list|show NAME|replay NAME|regression [--dir DIR] [--json]
-  account list|usage --json | account sync [--provider P [--account A]] [--fresh S] [--json]
-  account new|add|remove NAME --provider P [--dir DIR] | account login|logout --provider P [--account A] [--remote|--browser] [--pause]
+  account list [--hidden] [--json] | account usage [--json] | account sync [--provider P [--account A]] [--fresh S] [--json]
+  account new|restore NAME --provider P [--json] | account add NAME --provider P [--dir DIR]
+  account remove NAME --provider P [--hide|--logout] | account login|logout --provider P [--account A] [--remote|--browser] [--pause]
   account move --provider P (--account A|--own) (--up|--down) | account limits [--json] | account limits forget --provider P [--account A]
   usage daily [--days N] [--json] | look [--set-file F|--reset] | look parts [--json] | look get ID | set ID V ... | unset ID ...
   pref [KEY [--value V|--value-file F|--clear]]
@@ -578,13 +579,23 @@ fn print_sign_in(row: &Value, accounts: &[home::Account]) {
     if let Some(s) = limits::standing(provider, names.first().copied().filter(|_| !own).unwrap_or_default()) { under(format!("seen at a limit {}: {}", ago(s.at), view::clean(&s.text))); }
 }
 
-fn sign(provider: &str, account: &str, out: bool, remote_override: Option<bool>) -> Result<u8> {
-    let (dir, found) = (limits::of(provider, account)?, provider::located(provider)?);
-    let remote = !out && remote_override.unwrap_or_else(provider::is_remote_login);
-    let (shown, args) = program::line(&found, &provider::signing_for(provider, out, &dir, remote))?;
+fn signing_command(found: &Path, provider: &str, account: &str, dir: &str, out: bool, remote: bool) -> Result<std::process::Command> {
+    let (shown, args) = program::line(found, &provider::signing_for(provider, out, dir, remote))?;
     let mut cmd = std::process::Command::new(shown);
     cmd.args(args).current_dir(home::user()?);
     provider::as_sign_in(&mut cmd, provider, account)?;
+    Ok(cmd)
+}
+
+/// Runs the provider's own sign-in or sign-out. Answers with its exit code, and whether what was
+/// printed needs reading: it failed, or the sign-in is not the one the account is named for.
+fn sign(provider: &str, account: &str, out: bool, remote_override: Option<bool>) -> Result<(u8, bool)> {
+    if !account.is_empty() {
+        ensure!(!home::account(account, provider)?.hidden, "Restore this account first with  entomatica account restore {account} --provider {provider}");
+    }
+    let (dir, found) = (limits::of(provider, account)?, provider::located(provider)?);
+    let remote = !out && remote_override.unwrap_or_else(provider::is_remote_login);
+    let mut cmd = signing_command(&found, provider, account, &dir, out, remote)?;
     let who = if account.is_empty() { format!("{provider}'s own sign-in") } else { format!("{account} ({provider})") };
     if remote {
         let mode = match provider {
@@ -609,20 +620,96 @@ fn sign(provider: &str, account: &str, out: bool, remote_override: Option<bool>)
             let acct_flag = if account.is_empty() { String::new() } else { format!(" --account {account}") };
             println!("If device-code sign-in is disabled for your Codex account, enable it in ChatGPT security settings, or forward port 1455 over SSH and run:  entomatica account login --provider codex{acct_flag} --browser");
         }
+    } else {
+        // A failed status check after changing logins must not identify the previous user.
+        let _sync = usage::sync_lock(provider, &dir)?;
+        usage::forget(provider, &dir);
     }
     let accounts = home::accounts()?;
     usage::sync(Some(provider), Some(account), 0)?;
-    for row in usage::rows().as_array().into_iter().flatten() { if row["provider"] == provider && row["dir"] == dir.as_str() { print_sign_in(row, &accounts); } }
-    Ok(u8::from(!ended.success()))
+    let mut read = !ended.success();
+    for row in usage::rows_for(&accounts).as_array().into_iter().flatten().filter(|row| row["provider"] == provider && row["dir"] == dir.as_str()) {
+        print_sign_in(row, &accounts);
+        read |= row["signed_in"].as_bool() != Some(!out) || !jstr(row, "error").is_empty();
+        if out || !ended.success() || row["signed_in"] != true { continue; }
+        let email = jstr(row, "email");
+        if account.contains('@') && !email.is_empty() && !email.eq_ignore_ascii_case(account) {
+            read = true;
+            println!("\nThis is not the account it is named for: {account} is now signed in as {}.\nTo change that, sign in again and choose {account} in the browser.", view::clean(email));
+        }
+    }
+    Ok((u8::from(!ended.success()), read))
+}
+
+fn check_sign_in_idle(p: &str, name: &str, dir: &str) -> Result<()> {
+    for (board, project) in home::list_trusted_boards()? {
+        if !project.join(".entomatica/board.sqlite3").try_exists()? { continue; }
+        let active = Board::open_readonly(&project).and_then(|db| {
+            if db.pref("board")?.as_ref() != Some(&board) { return Ok(None); }
+            db.active_sign_in(p, name, dir)
+        }).with_context(|| format!("Could not check {} for running tasks. Use --hide to remove the account from the list only", board_name(&project)))?;
+        if let Some(id) = active {
+            bail!("#{id} of {} is running on {name}. Stop it first or use --hide to keep the session running", board_name(&project));
+        }
+    }
+    Ok(())
+}
+
+/// Removing a discovered sign-in from the list never requires a provider or an active connection.
+/// Only an explicit --logout may sign someone out while archiving a managed folder.
+fn remove_sign_in(name: &str, p: &str, hide: bool, logout: bool) -> Result<()> {
+    let acct = home::account(name, p)?;
+    let managed = home::sign_in_made(&acct)?;
+    ensure!(!logout || (managed && !acct.hidden), "Only a listed folder Entomatica made can be signed out and archived");
+    if !acct.found && !hide {
+        ensure!(home::account_forget(name, p)?, "The account changed. Refresh Accounts and try again");
+        println!("Forgot {name}. Its folder and sign-in were left alone.");
+        return Ok(());
+    }
+    if hide || acct.hidden || !managed {
+        home::sign_in_hide(&acct)?;
+        println!("Took {name} off the list. Its login and conversations are unchanged. To list it again, run  entomatica account restore {name} --provider {p}");
+        return Ok(());
+    }
+    let dir = home::spelled(&acct.dir);
+    ensure!(limits::here(p) != dir, "{name} is the current default sign-in. Use --hide to take its name off the list without moving its folder");
+    let _sync = usage::sync_lock(p, &dir)?;
+    check_sign_in_idle(p, name, &dir)?;
+    if logout {
+        let mut cmd = signing_command(&provider::located(p)?, p, name, &dir, true, false)?;
+        ensure!(home::account(name, p)? == acct && home::sign_in_made(&acct)?, "The account changed. Refresh Accounts and try again");
+        println!("Signing out of {name} with {p} before archiving its folder.");
+        let done = cmd.status()?;
+        ensure!(done.success(), "Could not sign {name} out. Its folder was left in place. Use --hide to remove it from the list only");
+        usage::forget(p, &dir);
+        check_sign_in_idle(p, name, &dir)?;
+    } else {
+        ensure!(usage::signed_in(p, &dir) != Some(true), "{name} is signed in. Use --hide to take it off the list or --logout to sign out and archive its folder");
+    }
+    let to = home::sign_in_away(&acct, now_u64())?;
+    if !logout { usage::forget(p, &dir); }
+    limits::ended_dir(p, &dir);
+    println!("Archived {name}. Its conversations are in {}", to.display());
+    Ok(())
 }
 
 fn cmd_account(args: &[OsString]) -> Result<u8> {
-    let o = Opts::parse(args, &["provider", "dir", "account", "fresh"], &["json", "own", "up", "down", "pause", "remote", "browser"])?;
+    let o = Opts::parse(args, &["provider", "dir", "account", "fresh"], &["json", "own", "up", "down", "pause", "remote", "browser", "hidden", "hide", "logout"])?;
     let req_p = || o.opt_enum("provider", &PROVIDERS, "provider", false)?.context("Name the provider with --provider");
     if (o.has("remote") || o.has("browser")) && !matches!(o.rest_strs()[..], ["login"]) {
         bail!("--remote and --browser go with  account login");
     }
+    ensure!(!o.has("hidden") || matches!(o.rest_strs()[..], ["list"]), "--hidden goes with  account list");
+    ensure!(!(o.has("hide") || o.has("logout")) || matches!(o.rest_strs()[..], ["remove", _]), "--hide and --logout go with  account remove");
+    ensure!(!(o.has("hide") && o.has("logout")), "Choose --hide or --logout");
     match o.rest_strs()[..] {
+        ["list"] if o.has("hidden") => {
+            let hidden = home::hidden_accounts()?;
+            emit(o.has("json"), &hidden, || {
+                if hidden.is_empty() { return "No removed accounts are available to restore.".into(); }
+                hidden.iter().map(|a| format!("entomatica account restore {} --provider {}", a.name, a.provider)).collect::<Vec<_>>().join("\n")
+            })?;
+        }
         ["list"] | [] | ["usage"] => {
             let accounts = home::accounts()?;
             if o.has("json") {
@@ -669,13 +756,31 @@ fn cmd_account(args: &[OsString]) -> Result<u8> {
             let who = if acc.is_empty() { format!("{p}'s own sign-in here") } else { format!("{acc} ({p})") };
             println!("{}", if limits::forget(&p, &acc)? { format!("Forgot the stop noted for {who}.") } else { format!("No stop was noted for {who}.") });
         }
-        ["new", name] => { user_only("makes a folder for a new sign-in")?; let p = req_p()?; println!("Made {} for a new {p} sign-in, listed as {name}. Nobody is signed in there yet: sign in with  entomatica account login --provider {p} --account {name}", home::sign_in_new(name, &p)?.display()); }
+        ["new" | "restore", name] => {
+            user_only("adds a sign-in to the list")?;
+            let p = req_p()?;
+            let (acct, restored) = home::sign_in_new(name, &p, o.rest[0] == "restore")?;
+            if !restored {
+                let dir = home::spelled(&acct.dir);
+                usage::forget(&p, &dir);
+                limits::ended_dir(&p, &dir);
+            }
+            if o.has("json") {
+                println!("{}", json!({ "provider": p, "name": acct.name, "restored": restored }));
+            } else if restored {
+                println!("Brought back {}. Its login and conversations are unchanged.", acct.name);
+            } else {
+                println!("Made {} for a new {p} sign-in, listed as {name}. Nobody is signed in there yet: sign in with  entomatica account login --provider {p} --account {name}", acct.dir);
+            }
+        }
         ["login" | "logout"] => {
             let out = o.rest[0] == "logout";
             ensure!(!(o.has("remote") && o.has("browser")), "Use --remote or --browser, not both");
             let remote_override = if o.has("remote") { Some(true) } else if o.has("browser") { Some(false) } else { None };
             user_only(if out { "signs a provider out" } else { "signs in to a provider" })?;
-            return paused(o.has("pause"), req_p().and_then(|p| sign(&p, &o.get("account").unwrap_or_default(), out, remote_override)));
+            let outcome = req_p().and_then(|p| sign(&p, &o.get("account").unwrap_or_default(), out, remote_override));
+            let read = !matches!(outcome, Ok((_, false)));
+            return paused(o.has("pause") && read, outcome.map(|(code, _)| code));
         }
         ["move"] => {
             user_only("puts the sign-ins in order")?;
@@ -694,18 +799,13 @@ fn cmd_account(args: &[OsString]) -> Result<u8> {
                 .map(|r| r["accounts"].as_array().and_then(|a| a.iter().find_map(Value::as_str)).unwrap_or("its own sign-in").to_owned()).collect();
             println!("{p}'s sign-ins, in order: {}", names.join(", "));
         }
-        ["add", name] => { user_only("names a sign-in")?; home::account_add(home::Account { name: name.to_owned(), provider: req_p()?, dir: o.get("dir").unwrap_or_default(), found: false })?; println!("Named {name}. Sign in with the provider's own program if this folder is new."); }
+        ["add", name] => { user_only("names a sign-in")?; home::account_add(home::Account { name: name.to_owned(), provider: req_p()?, dir: o.get("dir").unwrap_or_default(), found: false, hidden: false })?; println!("Named {name}. Sign in with the provider's own program if this folder is new."); }
         ["remove", name] => {
             user_only("removes a sign-in")?;
-            let p = req_p()?;
-            if home::account_forget(name, &p)? { println!("Forgot {name}. Its folder and sign-in were left alone."); return Ok(0); }
-            let folder = home::sign_in_made(name, &p)?;
-            ensure!(usage::signed_in(&p, &home::spelled(&folder.to_string_lossy())) != Some(true),
-                "Somebody is signed in on {name}. Sign it out first with  entomatica account logout --provider {p} --account {name}");
-            let (from, to) = home::sign_in_away(name, &p, now_u64())?;
-            println!("Moved {name}'s folder, with its conversations, to {}. It is no longer listed. To bring it back, move it to {}", to.display(), from.display());
+            let outcome = req_p().and_then(|p| remove_sign_in(name, &p, o.has("hide"), o.has("logout")));
+            return paused(o.has("pause"), outcome.map(|()| 0));
         }
-        _ => bail!("Use account list, account usage [--json], account sync [--provider P [--account NAME]] [--fresh SECONDS], account new NAME --provider P, account login --provider P [--account NAME] [--remote|--browser], account logout --provider P [--account NAME], account move --provider P (--account NAME | --own) (--up | --down), account add NAME --provider P [--dir FOLDER], account remove NAME --provider P, account limits [--json] or account limits forget --provider P [--account NAME]"),
+        _ => bail!("Use account list [--hidden], account usage [--json], account sync [--provider P [--account NAME]] [--fresh SECONDS], account new|restore NAME --provider P, account login --provider P [--account NAME] [--remote|--browser], account logout --provider P [--account NAME], account move --provider P (--account NAME | --own) (--up | --down), account add NAME --provider P [--dir FOLDER], account remove NAME --provider P [--hide|--logout], account limits [--json] or account limits forget --provider P [--account NAME]"),
     }
     Ok(0)
 }

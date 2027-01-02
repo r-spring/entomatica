@@ -447,6 +447,14 @@ function fakeBoard(root, options = {}) {
         return reply([1, 2].map((i) => JSON.stringify({ id: i, task: Number(rest[0]), at: i, kind: 'hook', data: '{}' })).join('\n') + '\nnot json\n');
       case 'models':
         return reply(rest[0] === 'sync' ? answers.synced : JSON.stringify(answers.models));
+      case 'account':
+        if (rest[0] === 'list' && rest.includes('--hidden')) return reply(JSON.stringify(answers.hidden || []));
+        if (rest[0] === 'new' && rest.includes('--json')) {
+          const provider = rest[rest.indexOf('--provider') + 1];
+          const old = answers.hidden?.find((a) => a.provider === provider && a.name.toLowerCase() === rest[1].toLowerCase());
+          return reply(JSON.stringify({ name: old?.name || rest[1], provider, restored: !!old }));
+        }
+        return reply('');
       default:
         return reply('');
     }
@@ -505,7 +513,7 @@ function realCommand() {
   const said = cp.spawnSync(file, ['--version'], { encoding: 'utf8', windowsHide: true }).stdout || '';
   return named || said.trim().endsWith(' ' + require('../package.json').version) ? file : undefined;
 }
-test('the board page can create a board, add a task and turn it off', async (t) => {
+test('the board page can create a board, manage accounts, add a task and turn it off', async (t) => {
   const real = realCommand();
   if (!real) {
     t.skip('no command of this version is built: cargo build, or name one in ENTOMATICA_TEST_COMMAND');
@@ -515,13 +523,17 @@ test('the board page can create a board, add a task and turn it off', async (t) 
   const before = { ...process.env };
   const person = fs.mkdtempSync(path.join(scratch, 'person-'));
   Object.assign(process.env, { PATH: path.dirname(real) + path.delimiter + process.env.PATH, HOME: person, USERPROFILE: person, ENTOMATICA_HORIZON_DIR: path.join(person, 'horizon') });
-  for (const name of ['ENTOMATICA_PROJECT', 'ENTOMATICA_TASK', 'ENTOMATICA_ATTEMPT']) delete process.env[name];
+  for (const name of ['ENTOMATICA_PROJECT', 'ENTOMATICA_TASK', 'ENTOMATICA_ATTEMPT', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'GROK_HOME']) delete process.env[name];
   t.after(() => {
     for (const name of Object.keys(process.env)) if (!(name in before)) delete process.env[name];
     Object.assign(process.env, before);
   });
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'entomatica-client-'));
-  const { vscode, context, shown, answers } = fakeEditor(root);
+  const { vscode, context, shown, answers, config, terminals } = fakeEditor(root);
+  config.entomatica = { 'usage.refreshMinutes': 0 };
+  const account = 'work+dev@example.com', outside = path.join(person, '.claude-accounts', account);
+  fs.mkdirSync(outside, { recursive: true });
+  fs.writeFileSync(path.join(outside, 'conversation'), 'kept');
   command = null;
   const lookBefore = path.join(process.env.ENTOMATICA_HOME, 'look.json');
   assert.equal(fs.existsSync(lookBefore), false, 'the throwaway home starts with no look');
@@ -563,6 +575,32 @@ test('the board page can create a board, add a task and turn it off', async (t) 
   assert.equal(last('state').state.pushed, true);
   assert.equal(last('board').trusted, true);
   assert.deepEqual(tasks(), []);
+
+  // Round trip through the real account registry, command and feed, without running an agent.
+  const listed = () => last('accounts')?.accounts.find((a) => a.provider === 'claude' && a.name === account);
+  const shownInUsage = () => last('usage')?.usage.some((r) => r.provider === 'claude' && r.accounts.includes(account));
+  await until('the discovered account is pushed', () => listed()?.managed === false && shownInUsage());
+  for (const restore of ['picker', 'add']) {
+    answers.push('Remove from list', undefined);
+    await say({ type: 'accountRemove', provider: 'claude', account });
+    await until('removal reaches the page and the meters', () => !listed() && !shownInUsage());
+    if (restore === 'picker') {
+      answers.push((items) => items.find((i) => i.label === account));
+      await say({ type: 'accountRestore' });
+    } else {
+      answers.push(account);
+      await say({ type: 'accountAdd', provider: 'claude' });
+    }
+    await until('the same account returns', () => !!listed() && shownInUsage());
+    assert.equal(path.resolve(listed().dir), outside);
+    assert.equal(fs.readFileSync(path.join(outside, 'conversation'), 'utf8'), 'kept');
+    assert.equal(terminals.length, 0);
+  }
+  answers.push('design');
+  await say({ type: 'accountAdd', provider: 'claude' });
+  await until('a new named sign-in reaches the list', () => last('accounts')?.accounts.some((a) => a.provider === 'claude' && a.name === 'design' && a.managed));
+  assert.equal(terminals.length, 1);
+  assert.deepEqual(terminals[0].options.shellArgs.slice(2), ['account', 'login', '--provider', 'claude', '--account', 'design', '--pause']);
 
   await say({ type: 'add', title: '  Check   the sidebar ', worktree: false });
   await until('the added task is pushed', () => tasks().length === 1);
@@ -4615,6 +4653,17 @@ test('Linux host parity: prepareClaudePanelResume expands ~, probes ENTOMATICA_H
   const copiedFile = path.join(claudeTarget, 'projects', slug, `${session}.jsonl`);
   assert.equal(fs.readFileSync(copiedFile, 'utf8'), '{"type":"user","text":"hi"}\n');
 
+  // A removed alias can point somewhere entirely different from a folder of the same name.
+  const aliasDir = fs.mkdtempSync(path.join(scratch, 'custom-account-')), hiddenSession = 'sess-hidden-1234';
+  const hiddenFile = path.join(aliasDir, 'projects', slug, `${hiddenSession}.jsonl`);
+  fs.mkdirSync(path.dirname(hiddenFile), { recursive: true });
+  fs.writeFileSync(hiddenFile, '{"type":"user","text":"old conversation"}\n');
+  s.client.accounts = []; s.client.usage = [];
+  s.fake.answers.hidden = [{ provider: 'claude', name: 'work', dir: aliasDir, hidden: true }];
+  await s.client.prepareClaudePanelResume({ id: 2, session: hiddenSession, account: 'work', isolated: false });
+  assert.equal(fs.readFileSync(path.join(claudeTarget, 'projects', slug, `${hiddenSession}.jsonl`), 'utf8'), fs.readFileSync(hiddenFile, 'utf8'));
+  assert.equal(fs.existsSync(path.join(acctDir, 'projects', slug, `${hiddenSession}.jsonl`)), false);
+
   // VSC-8: isAllowedAgyFile allows ~/.gemini/antigravity-cli, blocks symlink escape outside workspace,
   // and accepts canonical paths when workspace root is behind a symlink.
   assert.equal(s.client.isAllowedAgyFile(path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain', 'note.md')), true);
@@ -5008,7 +5057,7 @@ test('Resume focuses and resumes work across Antigravity, Codex (including Goal 
   }
 });
 
-test('accountLogin, accountAdd, and accountLogout set ENTOMATICA_REMOTE_LOGIN only for non-WSL remote logins and sync on close', async (t) => {
+test('account terminals use remote login only outside WSL, reuse open sign-ins and refresh on close', async (t) => {
   const s = await open(t, true, { command: '0.35.0' });
   const page = s.page();
   await page.tell({ type: 'ready' });
@@ -5026,6 +5075,11 @@ test('accountLogin, accountAdd, and accountLogout set ENTOMATICA_REMOTE_LOGIN on
   assert.deepEqual(localTerm.options.shellArgs.slice(-4), ['login', '--provider', 'codex', '--pause']);
   assert.equal(localTerm.options.env.ENTOMATICA_REMOTE_LOGIN, undefined);
   expectClear(localTerm.options.env);
+  await page.tell({ type: 'accountLogin', provider: 'codex' });
+  await page.tell({ type: 'accountLogout', provider: 'codex' });
+  assert.match(s.shown.warnings.at(-1), /Finish or close.*Sign in.*Sign out/);
+  assert.equal(s.terminals.length, 1);
+  s.closeTerminal(localTerm, 0);
 
   // Remote-SSH login and Add Account pass ENTOMATICA_REMOTE_LOGIN='1'.
   s.vscode.env.remoteName = 'ssh-remote';
@@ -5047,6 +5101,7 @@ test('accountLogin, accountAdd, and accountLogout set ENTOMATICA_REMOTE_LOGIN on
   const tunnelTerm = s.terminals.at(-1);
   assert.equal(tunnelTerm.options.env.ENTOMATICA_REMOTE_LOGIN, '1');
   expectClear(tunnelTerm.options.env);
+  s.closeTerminal(tunnelTerm, 0);
 
   // Logout never sets ENTOMATICA_REMOTE_LOGIN even on ssh-remote.
   s.vscode.env.remoteName = 'ssh-remote';
@@ -5057,6 +5112,7 @@ test('accountLogin, accountAdd, and accountLogout set ENTOMATICA_REMOTE_LOGIN on
   assert.deepEqual(outTerm.options.shellArgs.slice(-4), ['logout', '--provider', 'codex', '--pause']);
   assert.equal(outTerm.options.env.ENTOMATICA_REMOTE_LOGIN, undefined);
   expectClear(outTerm.options.env);
+  s.closeTerminal(outTerm, 0);
 
   // WSL shares localhost with the host so it omits ENTOMATICA_REMOTE_LOGIN.
   s.vscode.env.remoteName = 'wsl';
@@ -5065,10 +5121,112 @@ test('accountLogin, accountAdd, and accountLogout set ENTOMATICA_REMOTE_LOGIN on
   assert.equal(wslTerm.options.env.ENTOMATICA_REMOTE_LOGIN, undefined);
   expectClear(wslTerm.options.env);
 
-  // Closing a sign-in terminal triggers account sync for that provider.
+  // The command already checked this account. Closing should not ask the whole provider again.
+  const feed = s.fake.feeds[0], before = feed.asked.length;
   s.closeTerminal(sshTerm, 0);
   await s.settle();
-  assert.deepEqual(s.fake.sent('account').filter((c) => c[1] === 'sync'), [['account', 'sync', '--provider', 'antigravity']]);
+  assert.ok(feed.asked.slice(before).some((m) => m.type === 'refresh'));
+  assert.deepEqual(s.fake.sent('account').filter((c) => c[1] === 'sync'), []);
+});
+
+test('Add account validates names and offers to reuse a matching sign-in only for this provider', async (t) => {
+  const s = await open(t, true, { command: '0.35.2', accounts: [{ provider: 'claude', name: 'Work', found: true }] });
+  const add = (provider) => s.say({ type: 'accountAdd', provider });
+  s.answers.push(' work ', undefined);
+  await add('claude');
+  assert.match(s.shown.asked.at(-1).text, /Work is already/);
+  assert.equal(s.terminals.length, 0);
+  const check = s.shown.inputs.at(-1).validateInput;
+  for (const bad of ['.secret', 'name.', '-option', 'a.lock', 'a.LOCK', 'CON.txt', 'lpt1', 'a b', 'x'.repeat(101)]) assert.ok(check(bad), bad);
+  assert.equal(check('work+dev@example.com'), undefined);
+  s.answers.push('WORK', 'Sign in');
+  await add('claude');
+  assert.deepEqual(s.terminals.at(-1).options.shellArgs.slice(-3), ['--account', 'Work', '--pause']);
+  assert.deepEqual(s.fake.sent('account'), []);
+  s.answers.push('work');
+  await add('codex');
+  assert.deepEqual(s.fake.sent('account'), [['account', 'new', 'work', '--provider', 'codex', '--json']]);
+  assert.equal(s.terminals.length, 2);
+  s.fake.refuse.set('account', 'Unable to make the folder');
+  s.answers.push('unavailable');
+  await add('grok');
+  assert.match(s.shown.errors.at(-1), /Unable to make/);
+  assert.equal(s.terminals.length, 2, 'a failed creation never starts login');
+});
+
+test('a removed account comes back through Add or the restore picker without opening a login terminal', async (t) => {
+  const hidden = [{ provider: 'claude', name: 'Work', hidden: true }, { provider: 'grok', name: 'lab', hidden: true }, { provider: 'grok', name: '--help', hidden: true }];
+  const s = await open(t, true, { command: '0.35.2', answers: { hidden } });
+  s.answers.push('work');
+  await s.say({ type: 'accountAdd', provider: 'claude' });
+  assert.match(s.shown.info.at(-1), /Restored Work/);
+  s.answers.push((items) => {
+    assert.deepEqual(items.map((a) => a.label), ['Work', 'lab']);
+    return items[1];
+  });
+  await s.say({ type: 'accountRestore' });
+  assert.deepEqual(s.fake.sent('account').slice(-2), [['account', 'list', '--hidden', '--json'], ['account', 'restore', 'lab', '--provider', 'grok']]);
+  assert.equal(s.terminals.length, 0);
+});
+
+test('an older command is never asked to move a discovered account as a fallback for hiding it', async (t) => {
+  const s = await open(t, true, { command: '0.35.0', accounts: [{ provider: 'claude', name: 'work', found: true }] });
+  await s.say({ type: 'accountRemove', provider: 'claude', account: 'work', managed: true });
+  assert.match(s.shown.warnings.at(-1), /Update the Entomatica command/);
+  assert.deepEqual(s.fake.sent('account'), []);
+  s.fake.refuse.set('account', 'Unknown option --hidden');
+  await s.say({ type: 'accountRestore' });
+  assert.match(s.shown.warnings.at(-1), /Update.*restore/);
+  assert.deepEqual(s.shown.errors, []);
+  assert.equal(s.terminals.length, 0);
+});
+
+test('Remove explains the specific account, supports Undo and archives only on explicit confirmation', async (t) => {
+  const accounts = [
+    { provider: 'claude', name: 'work', found: true, managed: false, dir: 'studio' },
+    { provider: 'codex', name: 'work', found: true, managed: true },
+    { provider: 'grok', name: 'alias', managed: false },
+  ];
+  const s = await open(t, true, { command: '0.35.2', accounts });
+  const remove = (provider, account = 'work') => s.say({ type: 'accountRemove', provider, account, managed: true });
+  await remove('claude', '');
+  await remove('claude', '--bad');
+  assert.equal(s.shown.asked.length, 0);
+  await remove('claude');
+  assert.deepEqual(s.shown.asked.at(-1).buttons, ['Remove from list']);
+  assert.match(s.shown.asked.at(-1).detail, /keeps your login/);
+  assert.deepEqual(s.fake.sent('account'), []);
+  s.fake.answers.hidden = [{ ...accounts[0], hidden: true }];
+  s.answers.push('Remove from list', 'Undo');
+  await remove('claude');
+  assert.deepEqual(s.fake.sent('account'), [
+    ['account', 'remove', 'work', '--provider', 'claude', '--hide'],
+    ['account', 'list', '--hidden', '--json'],
+    ['account', 'restore', 'work', '--provider', 'claude'],
+  ]);
+  for (const hidden of [[], [{ ...accounts[0], hidden: true, dir: 'other' }]]) {
+    s.fake.answers.hidden = hidden;
+    s.answers.push('Remove from list', 'Undo');
+    await remove('claude');
+    assert.deepEqual(s.fake.sent('account').at(-1), ['account', 'list', '--hidden', '--json'], 'a stale Undo cannot restore a different folder or an already restored account');
+  }
+  s.answers.push('Remove from list');
+  await remove('grok', 'alias');
+  assert.deepEqual(s.fake.sent('account').at(-1), ['account', 'remove', 'alias', '--provider', 'grok', '--hide']);
+  assert.equal(s.terminals.length, 0);
+  s.client.usage = [{ provider: 'codex', accounts: ['work'], default: true }];
+  await remove('codex');
+  assert.deepEqual(s.shown.asked.at(-1).buttons, ['Remove from list']);
+  assert.match(s.shown.asked.at(-1).detail, /computer’s sign-in/);
+  s.client.usage = [];
+  s.client.board.tasks.push({ id: 1, provider: 'codex', account: 'work', state: 'running' });
+  await remove('codex');
+  assert.deepEqual(s.shown.asked.at(-1).buttons, ['Remove from list']);
+  s.client.board.tasks.pop();
+  s.answers.push('Sign out and archive');
+  await remove('codex');
+  assert.match(s.shown.asked.at(-1).detail, /moves the folder/);
+  assert.deepEqual(s.terminals.at(-1).options.shellArgs.slice(2), ['account', 'remove', 'work', '--provider', 'codex', '--logout', '--pause']);
 });
 
 test('isGitAuthFinishError classifies Git auth/credential failures accurately without false positives on non-auth errors', () => {

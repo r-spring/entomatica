@@ -529,7 +529,7 @@ pub(crate) fn forget_unbegun(db: &mut Board, task: &Task) -> Result<bool> {
 }
 
 fn saved(session: &str) -> bool {
-    let (Ok(user), Ok(accounts)) = (home::user(), home::accounts()) else { return true };
+    let (Ok(user), Ok(accounts)) = (home::user(), home::all_accounts()) else { return true };
     let mut folders = vec![user.join(".claude")];
     if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
         folders.push(PathBuf::from(dir));

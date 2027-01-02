@@ -5,19 +5,21 @@
     :is(header, footer) { display: flex; align-items: center; gap: 6px; padding: 6px 8px 6px 10px; }
     header { cursor: grab; user-select: none; touch-action: none; h3 { flex: 0 1 auto; margin: 0; font-size: 14px; color: var(--strong); white-space: nowrap; }
       .age { flex: 1 1 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right; font-size: 12px; color: var(--muted); &[hidden] + .b { margin-left: auto; } } }
-    footer { flex-wrap: wrap; border-top: 1px solid var(--hair); select { flex: 0 1 auto; height: var(--ctl-sel-h, 24px); padding: 0 6px; font-size: 12px; } > .ac-x { flex: 1 1 100%; } }
+    .ac-scroll { overflow-y: auto; min-height: 0; overscroll-behavior: contain; }
+    .ac-privacy { padding: 6px 10px; border-top: 1px solid var(--hair); }
+    footer { flex: none; border-top: 1px solid var(--hair); select { width: 100%; min-width: 0; height: var(--ctl-sel-h, 24px); padding: 0 6px; font-size: 12px; } }
     .account { display: flex; flex-direction: column; gap: 4px; padding: 7px 10px; border-top: 1px solid var(--hair); border-left: 3px solid var(--p, transparent); contain: layout style; }
     .ac-x.warn { color: var(--needs); }
   }
   .ac-h { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px; }
-  .ac-n { flex: 1 1 auto; min-width: 0; max-width: calc(100% - 24px); display: flex; flex-direction: column; line-height: 1.3;
-    > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } b { color: var(--strong); font-weight: 600; } > span { font-size: 12px; color: var(--muted); } }
+  .ac-n { flex: 1 1 0; min-width: 0; max-width: calc(100% - 24px); display: flex; flex-direction: column; line-height: 1.3;
+    > * { white-space: normal; overflow-wrap: anywhere; } b { color: var(--strong); font-weight: 600; text-wrap: balance; } > span { font-size: 12px; color: var(--muted); } }
   .ac-a { display: inline-flex; flex: none; align-items: center; gap: 8px; margin-left: auto; }
   .ac-x { margin: 0; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
   .account-order { display: inline-flex; flex: none; gap: 2px; .b-ico { width: 24px; height: 24px; } }
   .ac-m { display: grid; grid-template-columns: minmax(0, 11em) minmax(0, 1fr) 38px; align-items: center; gap: 2px 8px; font-size: 12px; color: var(--muted);
     > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } > .ac-x { grid-column: 2 / 4; } > .ac-out { color: var(--fg); }
-    > .ac-eta { grid-column: 2 / 4; font-size: 11px; line-height: 1.2; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    > .ac-eta { grid-column: 1 / -1; font-size: 11px; line-height: 1.2; color: var(--muted); text-align: right; overflow-wrap: anywhere; }
     .meter { width: auto; } b { color: var(--c); text-align: right; font-variant-numeric: tabular-nums; } &.lv-ok b { color: var(--fg); } }
   .ac-tabs { display: flex; flex-wrap: wrap; gap: 4px; padding: 4px 10px 6px; border-top: 1px solid var(--hair); }
   .ac-tab { display: inline-flex; align-items: center; height: 22px; padding: 0 6px; border: 1px solid var(--hair2); border-radius: 11px; background: none; color: var(--muted); font: inherit; font-size: 11px; font-weight: 500; cursor: pointer;
@@ -25,9 +27,9 @@
   .ac-meters { display: flex; flex-direction: column; gap: 6px; padding: 6px 10px 8px; border-top: 1px solid var(--hair); }
   .ac-mg { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; font-size: 12px; > b { flex: 0 0 76px; color: var(--p, var(--strong)); font-weight: 600; } }
   .ac-empty { margin: 0; padding: 10px; font-size: 12px; border-top: 1px solid var(--hair); }
-  .account-status { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s2); font-size: 12px; color: var(--muted);
-    > span { flex: 1 1 0; min-width: 0; overflow-wrap: anywhere; } .account-login { margin-left: auto; flex-shrink: 0; text-align: right; &[open] { flex: 1 1 100%; } } }
-  .account-login { summary { cursor: pointer; } .row { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px; margin-top: 8px; }
+  .account-status { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-size: 12px; color: var(--muted); }
+  .account-login { display: flex; max-width: 100%; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 4px; margin-left: auto;
+    .b { min-height: 24px; padding: 1px 4px; font-size: 12px; overflow-wrap: anywhere; }
     .acct-gear { width: 24px; height: 24px; min-height: 24px; padding: 0; .ic { width: 13px; height: 13px; } } }
 
   .up-pill { &.blocked .up-name { opacity: 0.75; } &.only { border-style: dashed; border-color: var(--p); } }

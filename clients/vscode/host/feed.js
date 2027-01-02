@@ -70,7 +70,7 @@ function createFeedMethods(rt) {
         has('grok') ? 'Tasks open in Grok\u2019s panel detach cleanly and re-attach automatically once Grok starts again.' : '',
         waiting ? `${waiting === 1 ? 'A task waiting' : `${waiting} tasks waiting`} to move on from a usage limit ${waiting === 1 ? 'is' : 'are'} not moved: use Carry on\u2026 on ${waiting === 1 ? 'its card' : 'their cards'} after.` : '',
         this.jobs.size ? 'A Finish or a run of checks keeps running in its terminal, but this window does not say how it ended.' : '',
-        this.signIns.size ? 'A sign-in or sign-out still open in a terminal is not read again when it closes: choose Refresh in Accounts after.' : '',
+        this.signIns.size ? 'An account operation in a terminal keeps running. Finish it there.' : '',
       ].filter(Boolean).join('\n');
       if (await this.confirmModal('Restart every extension in this window?', detail, 'Restart extensions')) {
         if (this.saveReloadState) await Promise.resolve(this.saveReloadState(true)).catch(() => undefined);
