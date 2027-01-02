@@ -188,6 +188,7 @@ const RENDER_MSG = {
         send("boardSnapshot");
         return false;
       }
+      if (state.error) state = { ...state, error: "" };
     } else {
       takeBoard(m.board); state = { ...state, trusted: m.trusted !== false, error: "" };
     }

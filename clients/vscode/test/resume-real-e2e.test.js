@@ -786,12 +786,19 @@ test('real compiled binaries + real VS Code Client execute Resume end-to-end acr
 
   // Goal badge resumeGoal on paused Codex Goal without local owner auto-attaches + focuses + sends thread/goal/set active.
   await client.handle({ type: 'resumeGoal', id: cxGoal, objective: 'Ship goal' }, webview);
+  // The stand-in logs the request before replying. Wait for the owner to apply
+  // the response before checking the database, including on a busy test host.
   await until('codex goal resumed via real thread/goal/set', () => (
-    codexServerLines().some((m) => m.method === 'thread/goal/set' && m.params?.threadId === 'thr-goal-1' && m.params?.status === 'active')
+    client.owners.get(cxGoal)?.goal?.status === 'active'
+    && codexServerLines().some((m) => m.method === 'thread/goal/set' && m.params?.threadId === 'thr-goal-1' && m.params?.status === 'active')
     && executed.some(([cmd, uri]) => cmd === 'vscode.openWith' && uri?.path === '/local/thr-goal-1')
-  ));
+  )).catch((e) => {
+    const owner = client.owners.get(cxGoal);
+    const requests = codexServerLines().filter((m) => m.params?.threadId === 'thr-goal-1').map((m) => m.method);
+    const progress = { attached: !!owner, seen: owner?.seen, thread: owner?.thread, goal: owner?.goal?.status, requests, shown };
+    throw new Error(`${e.message}\n${JSON.stringify(progress)}\n${dumpStderr()}`);
+  });
   assert.equal(JSON.parse(db.prepare("SELECT value FROM facts WHERE task=? AND key='codex.goal'").get(cxGoal).value).status, 'active');
-  await until('client owner goal active', () => client.owners.get(cxGoal)?.goal?.status === 'active');
 
   // Card Resume on the same task when goal is paused again triggers thread/goal/set active instead of turn/start.
   client.tellOwner(client.owners.get(cxGoal), { goal: 'pause', objective: 'Ship goal' });

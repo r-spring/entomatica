@@ -22,12 +22,15 @@ pageTest('patches keep unchanged rows and request a snapshot on a gap', 'layout=
     const rows = state.tasks.map(t => t._raw);
     post({ board: { version: 1, tasks: rows }, revision: 10 });
     const saved = state.tasks[1];
+    post({ type: 'error', error: 'Read failed' });
     post({ base: 10, revision: 11, patch: [{ ...rows[0], title: 'changed' }] });
+    const afterRecovery = state.error;
+    post({ type: 'error', error: 'Retrying' });
     post({ base: 12, revision: 13, patch: [rows[0]] });
     render();
-    return [state.tasks[0].title, saved === state.tasks[1], snapshotRevision];
+    return [state.tasks[0].title, saved === state.tasks[1], snapshotRevision, afterRecovery, state.error];
   });
-  assert.deepEqual(result, ['changed', true, 11]);
+  assert.deepEqual(result, ['changed', true, 11, '', 'Retrying']);
   assert.equal((await sent('boardSnapshot')).length, 1);
 });
 
