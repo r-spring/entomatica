@@ -1,7 +1,7 @@
 //! Family alias mapping, model/effort normalization, and identifier validation.
 
-use crate::error::CoreError;
-use crate::types::{EFFORTS, FAMILIES, Family};
+use crate::longhorizen_core::error::CoreError;
+use crate::longhorizen_core::types::{EFFORTS, FAMILIES, Family};
 
 /// Canonical alias table mapping historical/free-form family names onto the 12 [`Family`] values.
 pub const FAMILY_ALIASES: [(&str, Family); 34] = [
@@ -90,11 +90,10 @@ pub fn normalize_setting(model: &str, effort: &str) -> (String, String) {
     if m != "unknown" {
         for eff in EFFORTS {
             let s = eff.as_str();
-            if let Some(base) = m.strip_suffix(s).and_then(|p| p.strip_suffix('-'))
-                && !base.is_empty()
-                && (e == "unknown" || e == s)
-            {
-                return (apply_model_alias(base).to_string(), s.to_string());
+            if let Some(base) = m.strip_suffix(s).and_then(|p| p.strip_suffix('-')) {
+                if !base.is_empty() && (e == "unknown" || e == s) {
+                    return (apply_model_alias(base).to_string(), s.to_string());
+                }
             }
         }
     }

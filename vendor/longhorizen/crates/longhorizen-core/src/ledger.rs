@@ -7,12 +7,12 @@ use serde_json::{Map, Value};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::error::CoreError;
-use crate::normalize::{normalize_family_lossy, normalize_setting};
-use crate::types::{
+use crate::longhorizen_core::error::CoreError;
+use crate::longhorizen_core::normalize::{normalize_family_lossy, normalize_setting};
+use crate::longhorizen_core::types::{
     AttemptState, Cohort, EventSeq, MilliSeconds, Risk, Role, Sources, Stage, Tokens, Verdict,
 };
-use crate::util::JsonExt;
+use crate::longhorizen_core::util::JsonExt;
 
 /// One append-only row from the SQLite `events` table.
 #[derive(Debug, Clone, PartialEq)]
@@ -214,7 +214,7 @@ pub fn project_attempts(events: &[EventRecord]) -> Result<Vec<Attempt>, CoreErro
                         .or_else(|| v.as_str().and_then(|s| by_request.get(s).copied()))
                 }).ok_or_else(|| CoreError::InvalidState(format!("measurement {} missing ref", ev.seq.get())))?;
                 let att: &mut Attempt = attempts.get_mut(target_idx).ok_or_else(|| CoreError::InvalidState("measurement index out of bounds".into()))?;
-                if let Some(orig) = d.i64("original") && (att.task != ev.task || att.attempt.get() != orig) {
+                if d.i64("original").is_some_and(|orig| att.task != ev.task || att.attempt.get() != orig) {
                     return Err(CoreError::InvalidState("measurement belongs to another original".into()));
                 }
                 apply_usage_patch(att, d);
@@ -232,9 +232,9 @@ pub fn project_attempts(events: &[EventRecord]) -> Result<Vec<Attempt>, CoreErro
                 att.critical = d.bool("critical");
                 att.reopened = d.bool("reopened");
                 att.reviewed_epoch = d.opt_str("reviewed").and_then(parse_rfc3339_epoch_secs);
-                if let Some(recheck) = d.opt_str("recheck")
-                    && let Some(&prior_idx) = by_request.get(recheck)
-                    && let Some(prior) = attempts.get_mut(prior_idx)
+                if let Some(prior) = d.opt_str("recheck")
+                    .and_then(|key| by_request.get(key))
+                    .and_then(|&idx| attempts.get_mut(idx))
                 {
                     prior.verdict = Some(Verdict::Environment);
                 }

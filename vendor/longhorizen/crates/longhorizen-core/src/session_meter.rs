@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
-use crate::error::CoreError;
+use crate::longhorizen_core::error::CoreError;
 
 /// Options controlling [`parse_codex_session_lines`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -325,9 +325,9 @@ pub fn parse_codex_session_lines(lines: &[&str], opts: &SessionMeterOpts) -> Res
                     if opts.through_turn == Some(turn) { break; }
                 }
                 "thread_goal_updated" => {
-                    if let Some(goal) = data.goal && let Some(created_at) = goal.created_at {
+                    if let Some((created_at, used)) = data.goal.and_then(|g| g.created_at.map(|at| (at, g.tokens_used))) {
                         let start_turn = if active.is_some() { turn } else { turn.saturating_add(1) };
-                        goals.entry(created_at).or_insert((rows.len(), goal.tokens_used, start_turn, repeats.len(), compactions.len()));
+                        goals.entry(created_at).or_insert((rows.len(), used, start_turn, repeats.len(), compactions.len()));
                     }
                 }
                 "token_count" => {
@@ -375,7 +375,7 @@ pub fn parse_codex_session_lines(lines: &[&str], opts: &SessionMeterOpts) -> Res
     };
 
     let interrupted: Vec<u64> = closes.iter().filter_map(|(&t, &st)| (st == TurnState::Interrupted).then_some(t)).collect();
-    if let Some(&last_int) = interrupted.last() && first <= last_int {
+    if let Some(last_int) = interrupted.last().copied().filter(|&n| first <= n) {
         return Err(CoreError::InvalidState(format!(
             "Missing closing event for turn {last_int}. Usage unknown. Select --from-turn {} or later for a separate reading",
             last_int.saturating_add(1)

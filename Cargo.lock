@@ -390,6 +390,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "time",
  "vt100",
  "windows-sys",
 ]

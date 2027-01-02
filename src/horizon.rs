@@ -15,7 +15,7 @@ use crate::util::path::user_home;
 use crate::util::proc::git_cmd;
 use crate::util::text::{clip_chars, strip_bom};
 use crate::util::time::{format_utc_iso, now_u64};
-use crate::{history, home, session, usage};
+use crate::{history, home, longhorizen_embed, session, usage};
 use anyhow::{bail, ensure, Context, Result};
 use longhorizen_embed::{
     AdvisorySnapshot, EmitSummary, HorizonAttachment, HumanReviewInput, LocalCheckKind,

@@ -5,19 +5,19 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use longhorizen_core::canonical_json::canonical_py_json;
-use longhorizen_core::ledger::{EventRecord, parse_rfc3339_epoch_secs, project_attempts};
-use longhorizen_core::normalize::{
+use crate::longhorizen_core::canonical_json::canonical_py_json;
+use crate::longhorizen_core::ledger::{EventRecord, parse_rfc3339_epoch_secs, project_attempts};
+use crate::longhorizen_core::normalize::{
     normalize_effort, normalize_family_lossy, normalize_model, normalize_setting,
 };
-use longhorizen_core::types::{AttemptState, Cohort, EventSeq, MilliSeconds, Verdict};
-use longhorizen_core::util::JsonExt;
+use crate::longhorizen_core::types::{AttemptState, Cohort, EventSeq, MilliSeconds, Verdict};
+use crate::longhorizen_core::util::JsonExt;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::util::{home_dir, now_unix_secs};
+use crate::longhorizen_store::util::{home_dir, now_unix_secs};
 
 /// Projects excluded from cross-project live history and catalog snapshots.
 pub const STUDY_PROJECTS: [&str; 3] = ["study-delivery", "roadmap", "card-study"];
@@ -260,7 +260,7 @@ impl HubDb {
     /// Fetches project history up to `through`, failing if `through` does not match an event seq.
     pub fn history_at(&self, project: &str, through: Option<i64>, msg: &str) -> Result<Vec<EventRecord>> {
         let events = self.history(project, None, through)?;
-        if let Some(th) = through && th != 0 && events.last().is_none_or(|e| e.seq.get() != th) {
+        if through.is_some_and(|th| th != 0 && events.last().is_none_or(|e| e.seq.get() != th)) {
             bail!("{msg}");
         }
         Ok(events)
@@ -416,7 +416,7 @@ impl HubDb {
                     if att.worker.as_deref() == Some(actor) { bail!("a different session must review the answer"); }
                     if meta.first().is_some_and(|f| f.separate_workers) {
                         let all_meta = project_raw_attempts(&self.history(project, None, None)?)?;
-                        if let Some(hold) = crate::governance_store::review_hold_raw(&all_meta, att, actor) { bail!("{hold}"); }
+                        if let Some(hold) = crate::longhorizen_store::governance_store::review_hold_raw(&all_meta, att, actor) { bail!("{hold}"); }
                     }
                     if let Some(tid) = obj.i64("timer") {
                         let tm = self.receipt(project, tid, &["review_begin"])?;
@@ -437,7 +437,7 @@ impl HubDb {
         if let Some(reuse_seq) = obj.i64("reuse") { self.receipt(project, reuse_seq, &["note"])?; }
         let seq = self.append(project, &task, actor, request_key, kind, data)?;
         if matches!(kind, "submit" | "review" | "correct" | "retry") && self.has_table("policy_history")? {
-            let _ = crate::governance_store::pilot_check_conn(&self.conn, project, actor)?;
+            let _ = crate::longhorizen_store::governance_store::pilot_check_conn(&self.conn, project, actor)?;
         }
         Ok(seq)
     }
@@ -489,7 +489,7 @@ impl HubDb {
             });
             let elig: Vec<&RawAttemptMeta> = if rows.iter().any(|a| a.separate_workers) {
                 let held_actor = actor.unwrap_or("");
-                let e: Vec<_> = waiting.iter().copied().filter(|a| crate::governance_store::review_hold_raw(&meta, a, held_actor).is_none()).collect();
+                let e: Vec<_> = waiting.iter().copied().filter(|a| crate::longhorizen_store::governance_store::review_hold_raw(&meta, a, held_actor).is_none()).collect();
                 if let Some(obj) = res.as_object_mut() {
                     obj.insert("awaiting_pickup".into(), json!(rows.iter().filter(|a| a.separate_workers && a.claim.is_none()).count()));
                     obj.insert("held".into(), json!(waiting.len().saturating_sub(e.len())));
@@ -502,7 +502,8 @@ impl HubDb {
                 }
                 e
             };
-            if let Some(a) = elig.iter().min_by_key(|a| a.submission.unwrap_or(i64::MAX)) && let Some(obj) = res.as_object_mut() {
+            let next = elig.iter().min_by_key(|a| a.submission.unwrap_or(i64::MAX));
+            if let (Some(a), Some(obj)) = (next, res.as_object_mut()) {
                 insert_pending_fields(obj, a);
                 obj.insert("objective".into(), json!(a.objective()));
             }
@@ -566,7 +567,9 @@ impl HubDb {
         if let Some(o) = row.objective() { obj.insert("objective".into(), json!(o)); }
         if let Some(cp) = rows.iter().rev().find_map(|a| a.checkpoint.as_ref()) {
             let mut cp_obj = json!({ "seq": cp.seq, "ref": cp.attempt_ref, "progress": cp.progress, "constraints": cp.constraints, "next_step": cp.next_step });
-            if cp.attempt_ref != row.attempt && let Some(m) = cp_obj.as_object_mut() { m.insert("prior_attempt".into(), json!(true)); }
+            if cp.attempt_ref != row.attempt {
+                if let Some(m) = cp_obj.as_object_mut() { m.insert("prior_attempt".into(), json!(true)); }
+            }
             obj.insert("checkpoint".into(), cp_obj);
         }
         if let Some(fb) = row.feedback() { obj.insert("feedback".into(), json!(fb)); }
@@ -578,8 +581,8 @@ impl HubDb {
         Ok(res)
     }
 
-    /// Returns a pure `longhorizen_core::ledger::Attempt` projection for `events`.
-    pub fn project_core_attempts(events: &[EventRecord]) -> Result<Vec<longhorizen_core::ledger::Attempt>> {
+    /// Returns a pure `crate::longhorizen_core::ledger::Attempt` projection for `events`.
+    pub fn project_core_attempts(events: &[EventRecord]) -> Result<Vec<crate::longhorizen_core::ledger::Attempt>> {
         project_attempts(events).map_err(|e| anyhow!("{e}"))
     }
 }
@@ -616,7 +619,7 @@ pub(crate) fn query_events(conn: &Connection, project: &str, task: Option<&str>,
 /// Resolves the effective session actor from environment variables or the explicit `session`.
 pub fn session_actor(session: Option<&str>) -> Option<String> {
     for (var, prefix) in [("ENTOMATICAL_TASK", "card"), ("ENTOMATICA_TASK", "entomatica")] {
-        if let Ok(val) = std::env::var(var) && !val.trim().is_empty() {
+        if let Some(val) = std::env::var(var).ok().filter(|v| !v.trim().is_empty()) {
             return Some(format!("{prefix}/{}", val.trim()));
         }
     }
@@ -737,7 +740,7 @@ impl RawProjector {
                         .or_else(|| v.as_str().and_then(|s| self.by_request.get(s).copied()))
                 }).ok_or_else(|| anyhow!("measurement {} missing ref", ev.seq.get()))?;
                 let att = self.attempts.get_mut(idx).ok_or_else(|| anyhow!("measurement index out of bounds"))?;
-                if let Some(orig) = d.i64("original") && (att.task != ev.task || att.attempt != orig) {
+                if d.i64("original").is_some_and(|orig| att.task != ev.task || att.attempt != orig) {
                     bail!("measurement belongs to another original");
                 }
                 apply_raw_patch(att, d);
@@ -753,12 +756,11 @@ impl RawProjector {
                 att.defect = d.opt_str("defect").map(str::to_owned);
                 att.evidence = d.opt_str("evidence").map(str::to_owned);
                 let mut extra_touched = None;
-                if let Some(recheck) = d.opt_str("recheck")
-                    && let Some(&prev_idx) = self.by_request.get(recheck)
-                    && let Some(prev) = self.attempts.get_mut(prev_idx)
-                {
-                    prev.verdict = Some(Verdict::Environment);
-                    extra_touched = Some(prev_idx);
+                if let Some(&prev_idx) = d.opt_str("recheck").and_then(|key| self.by_request.get(key)) {
+                    if let Some(prev) = self.attempts.get_mut(prev_idx) {
+                        prev.verdict = Some(Verdict::Environment);
+                        extra_touched = Some(prev_idx);
+                    }
                 }
                 let idx = self.attempts.len();
                 self.attempts.push(att);
@@ -823,11 +825,13 @@ impl RawProjector {
                         att.state = AttemptState::Reviewed;
                         att.reviewer = Some(ev.actor.clone());
                         att.reviewed_epoch = parse_rfc3339_epoch_secs(&ev.received_iso);
-                        if let Some(tid) = d.i64("timer")
-                            && let (Some(t0), Ok(t1)) = (self.timers.get(&tid), OffsetDateTime::parse(ev.received_iso.trim(), &Rfc3339))
-                        {
-                            let diff_ms = (t1 - *t0).whole_milliseconds();
-                            if diff_ms > 0 && let Ok(ms) = u64::try_from(diff_ms) {
+                        let elapsed = d.i64("timer").and_then(|tid| {
+                            let t0 = self.timers.get(&tid)?;
+                            let t1 = OffsetDateTime::parse(ev.received_iso.trim(), &Rfc3339).ok()?;
+                            Some((tid, (t1 - *t0).whole_milliseconds()))
+                        });
+                        if let Some((tid, diff_ms)) = elapsed {
+                            if let Some(ms) = u64::try_from(diff_ms).ok().filter(|&ms| ms > 0) {
                                 att.review_seconds_val = Some(ms_to_json_seconds(MilliSeconds::new(ms)));
                                 att.review_timer = Some(tid);
                             }

@@ -1,11 +1,15 @@
 [package]
 name = "longhorizen-store"
 version = "0.1.0"
-edition = "2024"
+edition = "2021"
+publish = false
 rust-version = "1.89"
 license = "GPL-3.0-only"
 repository = "https://github.com/r-spring/entomatica"
 description = "SQLite WAL storage, outcome ingestion, catalog IO, peer exchange, governance store, and legacy sync for LongHoriZen."
+
+[lib]
+path = "lib.rs"
 
 [lints.rust]
 unsafe_code = "forbid"

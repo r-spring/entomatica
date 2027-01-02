@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ledger::{Attempt, first_scored};
-use crate::types::{AttemptState, EventSeq};
+use crate::longhorizen_core::ledger::{Attempt, first_scored};
+use crate::longhorizen_core::types::{AttemptState, EventSeq};
 
 fn known(val: Option<&str>) -> Option<&str> {
     val.filter(|s| !s.is_empty() && *s != "unknown")

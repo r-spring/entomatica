@@ -8,20 +8,20 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize, Serializer};
 
-use crate::analytics::{
+use crate::longhorizen_core::analytics::{
     RecommendQuery, RecommendResult, RecoveryStats, build_task_to_unit, collect_histories, is_known,
     laplace_fixed3, recommend, recommend_with_units, recovery_costs, unit_rollup,
     whole_units_indexed, within_age,
 };
-use crate::error::CoreError;
-use crate::governance::changed_retry;
-use crate::grouping::{linked_units, separate, unfinished_siblings, whole_groups};
-use crate::ledger::{Attempt, EventRecord, accepted, first_scored, is_holdout, pending_live, project_attempts};
-use crate::types::{
+use crate::longhorizen_core::error::CoreError;
+use crate::longhorizen_core::governance::changed_retry;
+use crate::longhorizen_core::grouping::{linked_units, separate, unfinished_siblings, whole_groups};
+use crate::longhorizen_core::ledger::{Attempt, EventRecord, accepted, first_scored, is_holdout, pending_live, project_attempts};
+use crate::longhorizen_core::types::{
     AttemptState, Cohort, EventSeq, FixedDecimal3, MAX_AGE_SECS, MIN_PASS_BPS, MIN_STARTS, POLICY,
     Risk, Stage, Verdict,
 };
-use crate::util::{div_round_u64, parse_scaled_decimal};
+use crate::longhorizen_core::util::{div_round_u64, parse_scaled_decimal};
 
 const WEEK_SECS: i64 = 7 * 86_400;
 const MIN_NEIGHBOR_MASS_MILLI: u64 = 3_000;
@@ -528,7 +528,8 @@ pub fn compare_rankers(attempts: &[Attempt]) -> CompareRankersResult {
 
     let mut paired: BTreeMap<&str, Vec<&Vec<Attempt>>> = BTreeMap::new();
     for h in &holdouts {
-        if let Some(f) = h.first() && let Some(obj) = f.objective.as_deref().filter(|s| is_known(Some(s))) && is_known(f.source_group.as_deref()) {
+        let Some(f) = h.first().filter(|f| is_known(f.source_group.as_deref())) else { continue };
+        if let Some(obj) = f.objective.as_deref().filter(|s| is_known(Some(s))) {
             paired.entry(obj).or_default().push(h);
         }
     }
@@ -568,9 +569,8 @@ pub fn compare_rankers(attempts: &[Attempt]) -> CompareRankersResult {
         if r_hit { bump(&mut avail, "rules"); }
         if n_hit { bump(&mut avail, "neighbors"); }
         if !r_hit || !n_hit { bump(&mut excluded, "no paired prediction"); continue; }
-        if let (Some((rm, re, rp)), Some((nm, ne, np))) = (r_pick, n_pick)
-            && let (Some(rh), Some(nh)) = (actual.get(&(rm.as_str(), re.as_str())), actual.get(&(nm.as_str(), ne.as_str())))
-        {
+        let (Some((rm, re, rp)), Some((nm, ne, np))) = (r_pick, n_pick) else { continue };
+        if let (Some(rh), Some(nh)) = (actual.get(&(rm.as_str(), re.as_str())), actual.get(&(nm.as_str(), ne.as_str()))) {
             rules_scores.push(score_pick(rh, rp));
             neigh_scores.push(score_pick(nh, np));
         }
@@ -969,7 +969,7 @@ fn to_u64(n: usize) -> u64 { u64::try_from(n).unwrap_or(u64::MAX) }
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::EventSeq;
+    use crate::longhorizen_core::types::EventSeq;
     use serde_json::json;
 
     fn mk_event(
@@ -1118,7 +1118,7 @@ mod tests {
         assert_eq!(out.unresolved, 1);
         assert_eq!(out.first_pass_bps, Some(0));
 
-        let until = crate::ledger::parse_rfc3339_epoch_secs("2026-12-12T00:00:00Z").unwrap_or(0);
+        let until = crate::longhorizen_core::ledger::parse_rfc3339_epoch_secs("2026-12-12T00:00:00Z").unwrap_or(0);
         let wk = weekly_report(&events, until, false, Some(100_000))?;
         assert_eq!(wk.misses, 1);
         assert_eq!(wk.measured_miss_tokens, Some(20_000));

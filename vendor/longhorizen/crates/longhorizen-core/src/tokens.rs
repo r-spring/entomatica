@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
-use crate::types::{TokenUsage, Tokens};
+use crate::longhorizen_core::types::{TokenUsage, Tokens};
 
 /// Extracted token usage and optional served model name from a provider transcript.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -108,8 +108,8 @@ pub fn parse_codex_jsonl(content: &str) -> ParsedUsage {
         let Ok(row) = serde_json::from_str::<CodexLine<'_>>(line) else { continue };
         let kind = row.kind.as_deref();
         if is_tok && kind == Some("event_msg") {
-            if let Some(p) = row.payload.filter(|p| p.kind.as_deref() == Some("token_count"))
-                && let Some(u) = p.info.and_then(|i| i.total_token_usage)
+            if let Some(u) = row.payload.filter(|p| p.kind.as_deref() == Some("token_count"))
+                .and_then(|p| p.info).and_then(|i| i.total_token_usage)
             {
                 let (inp, cached, out, tot_raw) = (
                     u.input_tokens.unwrap_or(0), u.cached_input_tokens.unwrap_or(0),
@@ -123,10 +123,10 @@ pub fn parse_codex_jsonl(content: &str) -> ParsedUsage {
                     ).ok();
                 }
             }
-        } else if is_ctx && kind == Some("turn_context")
-            && let Some(m) = row.payload.and_then(|p| p.model).filter(|s| !s.is_empty() && !s.starts_with('<'))
-        {
-            model = Some(m.into_owned());
+        } else if is_ctx && kind == Some("turn_context") {
+            if let Some(m) = row.payload.and_then(|p| p.model).filter(|s| !s.is_empty() && !s.starts_with('<')) {
+                model = Some(m.into_owned());
+            }
         }
         if usage.is_some() && model.is_some() { break; }
     }

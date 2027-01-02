@@ -2,7 +2,7 @@
 
 use serde_json::{Map, Value};
 
-use crate::error::CoreError;
+use crate::longhorizen_core::error::CoreError;
 
 /// Ergonomic zero-panic field accessors for JSON objects and values.
 pub trait JsonExt {

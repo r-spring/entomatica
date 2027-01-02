@@ -4,12 +4,12 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use longhorizen_core::normalize::{normalize_model, valid_model};
-use longhorizen_core::tokens::{
+use crate::longhorizen_core::normalize::{normalize_model, valid_model};
+use crate::longhorizen_core::tokens::{
     ParsedUsage, parse_antigravity_jsonl, parse_claude_jsonl, parse_codex_jsonl,
     parse_grok_usage_json,
 };
-use longhorizen_store::util::home_dir;
+use crate::longhorizen_store::util::home_dir;
 
 /// Default tail read limit for large JSONL transcripts (2 MiB).
 pub const DEFAULT_TAIL_MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -82,10 +82,7 @@ pub fn locate_and_read_usage(
 fn bytes_contains_any(haystack: &[u8], needles: &[&[u8]]) -> bool {
     for (i, &b) in haystack.iter().enumerate() {
         for &needle in needles {
-            if let Some(&first) = needle.first()
-                && b == first
-                && haystack.get(i..).is_some_and(|rest| rest.starts_with(needle))
-            {
+            if needle.first() == Some(&b) && haystack.get(i..).is_some_and(|rest| rest.starts_with(needle)) {
                 return true;
             }
         }
