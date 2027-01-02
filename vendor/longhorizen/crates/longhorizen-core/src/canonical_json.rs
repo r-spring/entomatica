@@ -4,8 +4,8 @@ use core::fmt::Write as _;
 
 use serde_json::Value;
 
-use crate::error::CoreError;
-use crate::types::Sha256Hex;
+use crate::longhorizen_core::error::CoreError;
+use crate::longhorizen_core::types::Sha256Hex;
 
 /// Serializes `value` into canonical Python-compatible ASCII JSON.
 pub fn canonical_py_json(value: &Value) -> Result<String, CoreError> {

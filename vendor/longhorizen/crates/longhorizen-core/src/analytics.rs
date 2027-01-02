@@ -5,14 +5,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
-use crate::error::CoreError;
-use crate::grouping::{linked_units, unfinished_siblings};
-use crate::ledger::{Attempt, EventRecord, accepted, first_scored, is_holdout, pending_live, project_attempts};
-use crate::types::{
+use crate::longhorizen_core::error::CoreError;
+use crate::longhorizen_core::grouping::{linked_units, unfinished_siblings};
+use crate::longhorizen_core::ledger::{Attempt, EventRecord, accepted, first_scored, is_holdout, pending_live, project_attempts};
+use crate::longhorizen_core::types::{
     AttemptState, Cohort, EventSeq, Family, FixedDecimal3, MAX_AGE_SECS, MIN_PASS_BPS, MIN_STARTS,
     Operation, POLICY, Risk, Stage,
 };
-use crate::util::div_round_u64;
+use crate::longhorizen_core::util::div_round_u64;
 
 /// Checks whether a timestamp epoch lies within `[now_secs - max_age_secs, now_secs]`.
 pub const fn within_age(epoch_secs: Option<i64>, now_secs: i64, max_age_secs: i64) -> Option<bool> {
@@ -200,10 +200,10 @@ pub fn recommend_with_units(
                 if a.state != AttemptState::Reviewed { pending_cnt = pending_cnt.saturating_add(1); }
                 if let Some(t) = a.tokens { metered_attempts = metered_attempts.saturating_add(1); total_tokens = total_tokens.saturating_add(t.get()); }
             }
-            if let (Some(f), Some(s)) = (h.first(), scored)
-                && q_traits.into_iter().zip(history_traits(s, f)).any(|(w, a)| is_wanted_unknown(w, a))
-            {
-                unknown_labels = unknown_labels.saturating_add(1);
+            if let (Some(f), Some(s)) = (h.first(), scored) {
+                if q_traits.into_iter().zip(history_traits(s, f)).any(|(w, a)| is_wanted_unknown(w, a)) {
+                    unknown_labels = unknown_labels.saturating_add(1);
+                }
             }
         }
         let fc = (total_attempts > 0 && metered_attempts == total_attempts && pending_cnt == 0 && accepted_units > 0)
@@ -328,9 +328,8 @@ pub fn catalog_snapshot(events: &[EventRecord], now_secs: i64) -> Result<Catalog
 
         let mut scope_map: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         for &idx in &indices {
-            if let Some(st) = pop.get(idx).and_then(|h| first_scored(h).or_else(|| h.first()))
-                && let Some(op) = st.operation.as_deref().filter(|o| Operation::parse_str(o).is_some())
-            {
+            let Some(st) = pop.get(idx).and_then(|h| first_scored(h).or_else(|| h.first())) else { continue };
+            if let Some(op) = st.operation.as_deref().filter(|o| Operation::parse_str(o).is_some()) {
                 scope_map.entry(format!("{op}/{}/{}", st.role.as_str(), st.sources.as_str())).or_default().push(idx);
             }
         }
@@ -400,7 +399,8 @@ pub(crate) fn whole_units_indexed(
     for &idx in selected {
         let Some(&uid) = task_to_unit.get(idx) else { continue; };
         if uid == usize::MAX || !seen.insert(uid) { continue; }
-        if let Some(u) = units.get(uid) && !u.is_empty() && u.iter().all(|i| selected.contains(i)) {
+        let Some(u) = units.get(uid) else { continue };
+        if !u.is_empty() && u.iter().all(|i| selected.contains(i)) {
             out.push(u.clone());
         }
     }

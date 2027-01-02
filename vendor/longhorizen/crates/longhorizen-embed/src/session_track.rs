@@ -6,11 +6,11 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::Result;
-use longhorizen_core::types::Sha256Hex;
-use longhorizen_core::util::JsonExt;
-use longhorizen_store::HubDb;
-use longhorizen_store::outcomes_io::atomic_write;
-use longhorizen_store::util::{home_dir, now_unix_secs};
+use crate::longhorizen_core::types::Sha256Hex;
+use crate::longhorizen_core::util::JsonExt;
+use crate::longhorizen_store::HubDb;
+use crate::longhorizen_store::outcomes_io::atomic_write;
+use crate::longhorizen_store::util::{home_dir, now_unix_secs};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Number, Value, json};
 
@@ -145,8 +145,12 @@ pub fn build_actor(explicit_session: Option<&str>, card_id: &str, session_id: &s
 /// Finds the matching active session entry using `lh_track.py` precedence rules.
 pub fn find_matching_entry<'a>(entries: &'a [ActiveSessionEntry], receipt: Option<i64>, session_id: &str, card_id: &str, cwd_norm: &str) -> Option<&'a ActiveSessionEntry> {
     if let Some(t) = receipt { return entries.iter().rev().find(|e| e.receipt == t); }
-    if !session_id.is_empty() && let Some(f) = entries.iter().rev().find(|e| e.session_id == session_id) { return Some(f); }
-    if !card_id.is_empty() && let Some(f) = entries.iter().rev().find(|e| e.card_id == card_id) { return Some(f); }
+    if !session_id.is_empty() {
+        if let Some(f) = entries.iter().rev().find(|e| e.session_id == session_id) { return Some(f); }
+    }
+    if !card_id.is_empty() {
+        if let Some(f) = entries.iter().rev().find(|e| e.card_id == card_id) { return Some(f); }
+    }
     let cwd_h = hash_cwd(cwd_norm);
     entries.iter().rev().find(|e| e.session_id.is_empty() && e.card_id.is_empty() && !cwd_h.is_empty() && hash_cwd(&e.cwd_hash) == cwd_h)
         .or_else(|| entries.iter().rev().find(|e| !cwd_h.is_empty() && hash_cwd(&e.cwd_hash) == cwd_h))
@@ -205,7 +209,9 @@ pub fn evaluate_stop_guard(provider_arg: Option<&str>, stdin_json: &str, state_p
     let mut dirs: Vec<String> = event.opt_str("cwd").into_iter()
         .chain(event.get("workspacePaths").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str))
         .filter(|s| !s.trim().is_empty()).map(str::to_owned).collect();
-    if dirs.is_empty() && let Ok(cwd) = std::env::current_dir() { dirs.push(cwd.to_string_lossy().into_owned()); }
+    if dirs.is_empty() {
+        if let Ok(cwd) = std::env::current_dir() { dirs.push(cwd.to_string_lossy().into_owned()); }
+    }
 
     let session_id = [event.opt_str("conversationId"), event.opt_str("session_id"), event.opt_str("sessionId")]
         .into_iter().flatten().map(str::trim).find(|s| !s.is_empty()).map(str::to_owned)
@@ -261,7 +267,7 @@ fn db_receipt_status(db_file: &Path, entry: &mut ActiveSessionEntry) -> ReceiptD
         if ev.kind == "submit" && (ref_id == Some(receipt) || ev.data.get("ref").is_none_or(Value::is_null)) { return ReceiptDbStatus::Submitted; }
         if ev.kind == "checkpoint" && ref_id == Some(receipt) { latest_chk = Some(ev.seq.get()); }
     }
-    if let Some(chk) = latest_chk && chk > entry.seen_checkpoint_seq {
+    if let Some(chk) = latest_chk.filter(|&chk| chk > entry.seen_checkpoint_seq) {
         entry.seen_checkpoint_seq = chk;
         return ReceiptDbStatus::Checkpointed;
     }
@@ -276,8 +282,12 @@ fn resolve_guard_db(entry: &ActiveSessionEntry, db_override: Option<&Path>) -> P
 }
 
 fn match_guard_entry_index(entries: &[ActiveSessionEntry], session_id: &str, card_id: &str, dirs: &[String], provider: &str, now_secs: i64) -> Option<usize> {
-    if !session_id.is_empty() && let Some(i) = entries.iter().rposition(|e| e.session_id == session_id) { return Some(i); }
-    if !card_id.is_empty() && let Some(i) = entries.iter().rposition(|e| e.card_id == card_id) { return Some(i); }
+    if !session_id.is_empty() {
+        if let Some(i) = entries.iter().rposition(|e| e.session_id == session_id) { return Some(i); }
+    }
+    if !card_id.is_empty() {
+        if let Some(i) = entries.iter().rposition(|e| e.card_id == card_id) { return Some(i); }
+    }
     let norm_hashes: Vec<String> = dirs.iter().map(|d| hash_cwd(d)).filter(|s| !s.is_empty()).collect();
     if norm_hashes.is_empty() { return None; }
     entries.iter().rposition(|e| {
@@ -325,7 +335,7 @@ fn split_worktree_path(raw: &str) -> Option<(&str, &str)> {
     let normalized = raw.replace('\\', "/");
     let lower = normalized.to_ascii_lowercase();
     for marker in ["/.entomatica/worktrees/", "/.entomatical/wt/"] {
-        if let Some(pos) = lower.find(marker) && pos > 0 {
+        if let Some(pos) = lower.find(marker).filter(|&pos| pos > 0) {
             let after = pos.saturating_add(marker.len());
             let rest = &normalized[after..];
             let card_len = rest.find('/').unwrap_or(rest.len());
@@ -345,15 +355,15 @@ fn percent_decode_utf8(input: &str) -> String {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len()
-            && let (Some(h), Some(l)) = (
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (
                 (b[i + 1] as char).to_digit(16),
                 (b[i + 2] as char).to_digit(16),
-            )
-        {
-            out.push(((h << 4) | l) as u8);
-            i += 3;
-            continue;
+            ) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
         }
         out.push(b[i]);
         i += 1;

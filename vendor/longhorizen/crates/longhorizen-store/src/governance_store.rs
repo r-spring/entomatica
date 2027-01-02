@@ -16,26 +16,26 @@ use anyhow::{Context, Result, anyhow};
 #[cfg(feature = "standalone-hub")]
 use anyhow::bail;
 #[cfg(feature = "standalone-hub")]
-use longhorizen_core::analytics::{RecommendQuery, laplace_fixed3, recommend_with_units};
-use longhorizen_core::canonical_json::canonical_py_json;
+use crate::longhorizen_core::analytics::{RecommendQuery, laplace_fixed3, recommend_with_units};
+use crate::longhorizen_core::canonical_json::canonical_py_json;
 #[cfg(feature = "standalone-hub")]
-use longhorizen_core::canonical_json::digest_value;
-use longhorizen_core::governance::{
+use crate::longhorizen_core::canonical_json::digest_value;
+use crate::longhorizen_core::governance::{
     self as core_gov, GovernanceAttempt, PilotCheckDecision, PilotPolicy, ReviewAttemptRef,
 };
 #[cfg(feature = "standalone-hub")]
-use longhorizen_core::governance::{CompareSpec, PilotBudget};
-use longhorizen_core::ledger::parse_rfc3339_epoch_secs;
+use crate::longhorizen_core::governance::{CompareSpec, PilotBudget};
+use crate::longhorizen_core::ledger::parse_rfc3339_epoch_secs;
 #[cfg(feature = "standalone-hub")]
-use longhorizen_core::ledger::{Attempt, EventRecord, accepted, first_scored, project_attempts};
+use crate::longhorizen_core::ledger::{Attempt, EventRecord, accepted, first_scored, project_attempts};
 #[cfg(feature = "standalone-hub")]
-use longhorizen_core::normalize::normalize_family_lossy;
-use longhorizen_core::types::{MilliSeconds, POLICY, Sha256Hex};
+use crate::longhorizen_core::normalize::normalize_family_lossy;
+use crate::longhorizen_core::types::{MilliSeconds, POLICY, Sha256Hex};
 #[cfg(feature = "standalone-hub")]
-use longhorizen_core::types::{
+use crate::longhorizen_core::types::{
     AttemptState, Cohort, EventSeq, MAX_AGE_SECS, Risk, Role, Sources, Stage, Tokens, Verdict,
 };
-use longhorizen_core::util::JsonExt;
+use crate::longhorizen_core::util::JsonExt;
 use rusqlite::{Connection, OptionalExtension, params};
 #[cfg(feature = "standalone-hub")]
 use serde::{Deserialize, Serialize};
@@ -48,13 +48,13 @@ use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
 
 #[cfg(feature = "standalone-hub")]
-use crate::db::HubDb;
-use crate::db::{RawAttemptMeta, now_rfc3339, project_raw_attempts, query_events};
+use crate::longhorizen_store::db::HubDb;
+use crate::longhorizen_store::db::{RawAttemptMeta, now_rfc3339, project_raw_attempts, query_events};
 #[cfg(feature = "standalone-hub")]
-use crate::db::RawProjector;
-use crate::util::now_unix_secs;
+use crate::longhorizen_store::db::RawProjector;
+use crate::longhorizen_store::util::now_unix_secs;
 #[cfg(feature = "standalone-hub")]
-use crate::util::{read_json_bom, scaled_json_num};
+use crate::longhorizen_store::util::{read_json_bom, scaled_json_num};
 
 /// Sides of a paired experiment.
 pub const SIDES: [&str; 2] = core_gov::SIDES;
@@ -157,7 +157,8 @@ pub fn ensure_governance_tables(conn: &Connection) -> Result<()> {
 
 /// Returns the deterministic runtime stamp for pilot verification.
 pub fn default_runtime_stamp() -> String {
-    Sha256Hex::hash_bytes(format!("longhorizen-store:{}:{POLICY}", env!("CARGO_PKG_VERSION")).as_bytes()).to_hex()
+    // The stamp identifies the legacy store, independently of the enclosing CLI release.
+    Sha256Hex::hash_bytes(format!("longhorizen-store:0.1.0:{POLICY}").as_bytes()).to_hex()
 }
 
 fn jget(v: &Value, k: &str) -> Value { v.get(k).cloned().unwrap_or(Value::Null) }
@@ -379,7 +380,9 @@ fn context_info(db: &HubDb, project: &str, factor: &str, source_receipt: i64, si
     };
     let enc = if payload.as_object().is_some_and(Map::is_empty) { String::new() } else { canonical_py_json(&payload).map_err(|e| anyhow!("{e}"))? };
     let mut out = json!({ "context_bytes": enc.len(), "context_digest": Sha256Hex::hash_bytes(enc.as_bytes()).to_hex(), "provenance": source_receipt });
-    if !summary && let Some(m) = out.as_object_mut() { m.insert("context".into(), payload); }
+    if !summary {
+        if let Some(m) = out.as_object_mut() { m.insert("context".into(), payload); }
+    }
     Ok(out)
 }
 
@@ -507,8 +510,10 @@ pub fn register_pair(db: &mut HubDb, req: &RegisterPairRequest<'_>) -> Result<Va
         let mut plan = if side == "baseline" { baseline_plan.clone() } else { candidate_plan.clone() };
         plan.insert("side".into(), Value::String(side.into()));
         plan.insert("paired_setting".into(), if side == "baseline" { json!([cand_model, cand_effort]) } else { json!([base_model, base_effort]) });
-        if let Some(sr) = source_receipt && let Some(cobj) = context_info(db, req.project, factor, sr, side, &rows, true)?.as_object() {
-            for (k, v) in cobj { plan.insert(k.clone(), v.clone()); }
+        if let Some(sr) = source_receipt {
+            if let Some(cobj) = context_info(db, req.project, factor, sr, side, &rows, true)?.as_object() {
+                for (k, v) in cobj { plan.insert(k.clone(), v.clone()); }
+            }
         }
         let (task_key, m_val, e_val) = (plan.str("task").to_owned(), plan.str("model").to_owned(), plan.str("effort").to_owned());
         let rec = db.record(req.project, req.actor, &format!("{}/{side}", req.key), "start", &Value::Object(plan))?;
@@ -516,7 +521,7 @@ pub fn register_pair(db: &mut HubDb, req: &RegisterPairRequest<'_>) -> Result<Va
             "receipt": rec, "task": task_key, "setting": [m_val, e_val],
             "state": existing.get(task_key.as_str()).map_or("working", |a| a.state.as_str()),
         });
-        if sep_new && let Some(m) = side_out.as_object_mut() {
+        if let Some(m) = side_out.as_object_mut().filter(|_| sep_new) {
             m.insert("claimed".into(), json!(existing.get(task_key.as_str()).is_some_and(|a| a.claim.is_some())));
         }
         assignments.insert(side.into(), side_out);
@@ -535,7 +540,8 @@ fn group_series_tasks<'a>(raw: &'a [RawAttemptMeta], name: &str) -> BTreeMap<Str
     for a in raw.iter().filter(|a| matches!(a.cohort, Cohort::Live | Cohort::Production)) { by_task.entry(a.task.as_str()).or_default().push(a); }
     let mut groups: BTreeMap<String, BTreeMap<String, Vec<&RawAttemptMeta>>> = BTreeMap::new();
     for h in by_task.into_values() {
-        if let Some(f) = h.first() && f.series() == Some(name) && let (Some(obj), Some(side)) = (f.objective(), f.side()) {
+        let Some(f) = h.first().filter(|f| f.series() == Some(name)) else { continue };
+        if let (Some(obj), Some(side)) = (f.objective(), f.side()) {
             groups.entry(obj.into()).or_default().insert(side.into(), h);
         }
     }
@@ -581,7 +587,7 @@ pub fn series_summary(events: &[EventRecord], name: &str) -> Result<Value> {
             "context_bytes": exact_sum(firsts.iter().map(|a| a.context_bytes())),
             "fresh": exact_sum(atts.iter().map(|a| a.fresh)),
         });
-        if start_meta.separate_workers && let Some(m) = s_obj.as_object_mut() {
+        if let Some(m) = s_obj.as_object_mut().filter(|_| start_meta.separate_workers) {
             let reg: Vec<_> = groups.values().filter_map(|g| g.get(side).and_then(|h| h.first().copied())).collect();
             m.insert("awaiting_pickup".into(), json!(reg.iter().filter(|a| a.claim.is_none()).count()));
             m.insert("returned_unused".into(), json!(reg.iter().map(|a| a.released_workers.len()).sum::<usize>()));
@@ -805,9 +811,8 @@ pub fn backtest_db(db: &HubDb, project: &str) -> Result<Value> {
         }
         if let Ok((a, b)) = proj.push(ev) {
             for idx in a.into_iter().chain(b) {
-                if let Some(raw) = proj.attempts.get(idx)
-                    && let Some((pop_idx, is_new)) = sync_pop_entry(raw, &mut pop, &mut task_to_pop, &mut by_bucket)
-                {
+                let Some(raw) = proj.attempts.get(idx) else { continue };
+                if let Some((pop_idx, is_new)) = sync_pop_entry(raw, &mut pop, &mut task_to_pop, &mut by_bucket) {
                     update_incremental_units(&pop, pop_idx, is_new, &mut pop_units, &mut task_to_unit, &mut seen_links, &mut unfinished);
                 }
             }

@@ -4,18 +4,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
-use longhorizen_core::canonical_json::{canonical_py_json, digest_value};
-use longhorizen_core::ledger::{is_holdout, project_attempts};
-use longhorizen_core::normalize::valid_model;
-use longhorizen_core::types::{AttemptState, Cohort, Effort, Family, Operation, Verdict};
-use longhorizen_core::util::parse_lower_hex;
+use crate::longhorizen_core::canonical_json::{canonical_py_json, digest_value};
+use crate::longhorizen_core::ledger::{is_holdout, project_attempts};
+use crate::longhorizen_core::normalize::valid_model;
+use crate::longhorizen_core::types::{AttemptState, Cohort, Effort, Family, Operation, Verdict};
+use crate::longhorizen_core::util::parse_lower_hex;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::db::{HubDb, now_rfc3339};
-use crate::outcomes_io::write_once;
-use crate::util::{random_hex, read_json_bom};
+use crate::longhorizen_store::db::{HubDb, now_rfc3339};
+use crate::longhorizen_store::outcomes_io::write_once;
+use crate::longhorizen_store::util::{random_hex, read_json_bom};
 
 /// Aggregate dimensions exported and verified in peer snapshot rows.
 pub const PEER_DIMS: [&str; 7] = ["family", "operation", "complexity", "difficulty", "model", "effort", "stage"];
@@ -174,7 +174,7 @@ pub fn share(db: &mut HubDb, project: &str, path: &Path) -> Result<ShareSummary>
     let (mut counts, mut omitted) = (BTreeMap::new(), 0usize);
     for a in attempts.iter().filter(|a| a.cohort == Cohort::Live && a.state == AttemptState::Reviewed && !is_holdout(a)) {
         let (op, comp, diff, stage) = (a.operation.as_deref().unwrap_or("unknown"), i64::from(a.complexity), i64::from(a.difficulty), a.stage.as_str());
-        if let Some(v) = a.verdict && valid_peer_key(&a.family, op, comp, diff, &a.model, &a.effort, stage) {
+        if let Some(v) = a.verdict.filter(|_| valid_peer_key(&a.family, op, comp, diff, &a.model, &a.effort, stage)) {
             let slot = counts.entry((&a.family, op, comp, diff, &a.model, &a.effort, stage, v.as_str())).or_insert(0u64);
             *slot = slot.saturating_add(1);
         } else {

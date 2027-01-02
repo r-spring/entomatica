@@ -37,6 +37,11 @@ pub mod identity;
 mod import_entomatical;
 mod limits;
 mod look;
+// Ship the compatibility adapter with the engine. The standalone workspace
+// crates exercise the same sources with the optional hub features enabled.
+#[path = "../vendor/longhorizen/mod.rs"]
+mod longhorizen;
+use longhorizen::{longhorizen_core, longhorizen_embed, longhorizen_store};
 mod measurement;
 mod models;
 mod panel;

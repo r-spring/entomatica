@@ -2,7 +2,14 @@ name: Release
 on:
   push:
     tags: ['v*']
+  release:
+    types: [published]
   workflow_dispatch:
+    inputs:
+      crates_tag:
+        description: 'Publish only the crate for an existing GitHub release (e.g. v0.36.0). Leave empty to rehearse without publishing.'
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -10,6 +17,8 @@ permissions:
 jobs:
   privacy:
     name: Privacy guard and version check
+    # A release published outside this workflow, or a crates-only retry, already has assets.
+    if: github.event_name != 'release' && !inputs.crates_tag
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -534,10 +543,12 @@ jobs:
           if ($board.tasks[0].title -ne 'Greeting') { throw 'The board does not hold the task' }
           Write-Host "Installed from the package: $said"
 
-  # What crates.io would get, packed and compiled as a user's `cargo install` does.
+  # Verify the actual archive against crates.io dependencies before releasing.
   try-crate:
-    name: Pack and compile the crates
+    name: Pack and compile the Entomatica crate
     needs: [privacy, test]
+    outputs:
+      sha256: ${{ steps.pack.outputs.sha256 }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -548,25 +559,10 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - run: cargo package --workspace --locked
-      # cargo package takes the vendored crates from this checkout, so it passes even when crates.io
-      # holds older code under the same version. Publishing would skip that crate and then fail.
-      - name: Check that vendored crates already on crates.io have this code
-        run: |
-          set -euo pipefail
-          for crate in target/package/longhorizen-*.crate; do
-            file="$(basename "$crate" .crate)"
-            name="${file%-*}"
-            code="$(curl -sSL --retry 3 --max-time 60 -A 'entomatica release workflow' -o there.crate -w '%{http_code}' "https://static.crates.io/crates/$name/$file.crate")"
-            case "$code" in
-              403 | 404) echo "$file is not on crates.io yet"; continue ;;
-              200) ;;
-              *) echo "unexpected HTTP $code for $file" >&2; exit 1 ;;
-            esac
-            rm -rf here there; mkdir here there
-            tar -xzf "$crate" -C here; tar -xzf there.crate -C there
-            diff -rq -x .cargo_vcs_info.json -x Cargo.lock here there || { echo "$file changed after it was published: raise its version" >&2; exit 1; }
-          done
+      - name: Test publication safeguards
+        run: bash packages/crates.test.sh
+      - id: pack
+        run: bash packages/crates.sh pack
 
   release:
     name: Publish GitHub Release
@@ -700,29 +696,87 @@ jobs:
           fi
           npm publish "./${tgz_files[0]}"
 
-  # crates.io trusts this workflow by name (its "trusted publishing"), so no secret is kept here. It
-  # takes that only for a crate that exists, so the first version is published by hand, and then the
-  # repository variable is set to true.
+  # GITHUB_TOKEN doesn't trigger release: published. Keep the direct dependency for
+  # releases created above, and also accept releases published in GitHub's UI/API.
   crates:
     name: Publish to crates.io
-    needs: [release]
-    if: vars.PUBLISH_CRATES == 'true'
+    needs: [release, try-crate]
+    if: >-
+      !cancelled() && github.repository == 'r-spring/entomatica' &&
+      (needs.release.result == 'success' || github.event_name == 'release' ||
+       (github.event_name == 'workflow_dispatch' && inputs.crates_tag != ''))
+    concurrency:
+      group: crates-${{ inputs.crates_tag || github.event.release.tag_name || github.ref_name }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: release
     permissions:
       contents: read
       id-token: write
+    env:
+      RELEASE_TAG: ${{ inputs.crates_tag || github.event.release.tag_name || github.ref_name }}
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
+      - name: Resolve a published GitHub release to its exact commit
+        id: target
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Expected a release tag such as v1.2.3" >&2
+            exit 1
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+            echo "Run a crates-only retry from $DEFAULT_BRANCH" >&2
+            exit 1
+          fi
+          repo="repos/$GITHUB_REPOSITORY"
+          published="$(gh api "$repo/releases/tags/$RELEASE_TAG" --jq 'select(.draft == false and .published_at != null) | .tag_name')"
+          test "$published" = "$RELEASE_TAG"
+          sha="$(gh api "$repo/commits/refs/tags/$RELEASE_TAG" --jq .sha)"
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch && "$sha" != "$GITHUB_SHA" ]]; then
+            echo "The tag moved after the release event" >&2
+            exit 1
+          fi
+          echo "Publishing $RELEASE_TAG from $sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
-        id: auth
-      - name: Publish each crate whose version is not there
+          ref: ${{ steps.target.outputs.sha }}
+      - name: Scan the tagged sources
+        run: node tools/privacy-check.js --all
+      - name: Use the current publisher when retrying older releases
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          path: .scratch/publisher
+          sparse-checkout: packages
+      - name: Verify the version and check crates.io
+        id: check
         env:
+          VERIFIED_SHA256: ${{ needs.try-crate.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          script=packages/crates.sh
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then script=.scratch/publisher/$script; fi
+          echo "script=$script" >> "$GITHUB_OUTPUT"
+          bash "$script" check
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        if: steps.check.outputs.publish == 'true'
+        id: auth
+      - name: Publish and verify the crate
+        if: steps.check.outputs.publish == 'true'
+        env:
+          SCRIPT: ${{ steps.check.outputs.script }}
+          VERIFIED_SHA256: ${{ steps.check.outputs.sha256 }}
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-        run: bash packages/crates.sh
+        run: bash "$SCRIPT" publish
 
   # Triggers r-spring/extension-publisher immediately if EXTENSION_PUBLISHER_TOKEN is configured.
   # Otherwise r-spring/extension-publisher's scheduled check publishes new releases automatically.

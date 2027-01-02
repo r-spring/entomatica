@@ -1,11 +1,15 @@
 [package]
-name = "longhorizen-embed"
-version = "0.1.1"
-edition = "2024"
+name = "longhorizen-core"
+version = "0.1.0"
+edition = "2021"
+publish = false
 rust-version = "1.89"
 license = "GPL-3.0-only"
 repository = "https://github.com/r-spring/entomatica"
-description = "In-process embedding facade for LongHoriZen with 4-provider log readers, native tracking, and Stop-guard."
+description = "Verified zero-I/O functional core for LongHoriZen routing, metering, and analytics."
+
+[lib]
+path = "lib.rs"
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -29,14 +33,15 @@ print_stdout = "deny"
 print_stderr = "deny"
 undocumented_unsafe_blocks = "deny"
 [features]
-standalone-hub = ["longhorizen-core/standalone-hub", "longhorizen-store/standalone-hub"]
+standalone-hub = []
+
+[[test]]
+name = "core_parity"
+path = "../../crates/longhorizen-core/tests/core_parity.rs"
+required-features = ["standalone-hub"]
 
 [dependencies]
-longhorizen-core = { version = "0.1.1", path = "../longhorizen-core" }
-longhorizen-store = { version = "0.1.1", path = "../longhorizen-store" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 time = { version = "0.3", features = ["formatting", "parsing"] }
-getrandom = "0.3"
-anyhow = "1"

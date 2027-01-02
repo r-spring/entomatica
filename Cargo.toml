@@ -10,13 +10,17 @@ repository = "https://github.com/r-spring/entomatica"
 readme = "README.md"
 keywords = ["agents", "claude", "codex", "kanban", "tui"]
 categories = ["command-line-utilities", "development-tools"]
-include = ["/src/**/*.rs", "/clients/vscode/media/board/parts.json", "/docs/handoff-guide.md", "/README.md", "/LICENSE"]
+include = [
+    "/src/**/*.rs", "/clients/vscode/media/board/parts.json", "/docs/handoff-guide.md",
+    "/vendor/longhorizen/mod.rs", "/vendor/longhorizen/crates/*/src/**/*.rs",
+    "/vendor/longhorizen/crates/*/LICENSE", "/README.md", "/LICENSE",
+]
 
 [workspace]
 members = [
-    "vendor/longhorizen/crates/longhorizen-core",
-    "vendor/longhorizen/crates/longhorizen-embed",
-    "vendor/longhorizen/crates/longhorizen-store",
+    "vendor/longhorizen/standalone/longhorizen-core",
+    "vendor/longhorizen/standalone/longhorizen-embed",
+    "vendor/longhorizen/standalone/longhorizen-store",
 ]
 
 [dependencies]
@@ -26,12 +30,12 @@ ed25519-dalek = { version = "2.2", default-features = false, features = ["std"] 
 sha2 = "0.10"
 getrandom = "0.3"
 interprocess = "2.4"
-longhorizen-embed = { version = "0.1.1", path = "vendor/longhorizen/crates/longhorizen-embed" }
 portable-pty = "0.9"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "unstable-rendered-line-info"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+time = { version = "0.3", features = ["formatting", "parsing"] }
 vt100 = "0.18"
 
 [target.'cfg(unix)'.dependencies]
@@ -46,6 +50,7 @@ windows-sys = { version = "0.61.2", features = [
 ] }
 
 [dev-dependencies]
+longhorizen-embed = { path = "vendor/longhorizen/standalone/longhorizen-embed" }
 tempfile = "3.20"
 
 # This test is also the stand-in for every provider's program, chosen by the name it is copied
@@ -55,7 +60,7 @@ name = "providers"
 harness = false
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(verus_keep_ghost)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(verus_keep_ghost)', 'cfg(feature, values("standalone-hub"))'] }
 
 [profile.release]
 lto = "thin"

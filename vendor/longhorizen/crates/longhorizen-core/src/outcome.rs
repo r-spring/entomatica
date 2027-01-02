@@ -2,10 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::CoreError;
-use crate::ledger::{Attempt, parse_rfc3339_epoch_secs};
-use crate::normalize::{normalize_setting, valid_model};
-use crate::types::{
+use crate::longhorizen_core::error::CoreError;
+use crate::longhorizen_core::ledger::{Attempt, parse_rfc3339_epoch_secs};
+use crate::longhorizen_core::normalize::{normalize_setting, valid_model};
+use crate::longhorizen_core::types::{
     Family, MAX_EVIDENCE_CHARS, MilliSeconds, Operation, OutcomeSource, ProjectHash, Provider,
     Resolution, Role, Score, Sha256Hex, Sources, TokenUsage, Tokens,
 };

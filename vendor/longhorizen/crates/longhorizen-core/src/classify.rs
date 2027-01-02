@@ -1,6 +1,6 @@
 //! Deterministic $O(n)$ prompt classifier with zero regex engine and zero post-hoc leakage.
 
-use crate::types::{Family, Operation, Role, Score, Sha256Hex, Sources, TaskBucket};
+use crate::longhorizen_core::types::{Family, Operation, Role, Score, Sha256Hex, Sources, TaskBucket};
 
 /// Opening marker of an attached Long Horizon plan block.
 pub const HORIZON_PREFIX: &str = "\n\n[Long Horizon v1]\n";

@@ -2,8 +2,8 @@
 
 use std::collections::BTreeMap;
 
-use crate::error::CoreError;
-use crate::types::Rational128;
+use crate::longhorizen_core::error::CoreError;
+use crate::longhorizen_core::types::Rational128;
 
 /// Motion rule variants supported by [`check_position`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

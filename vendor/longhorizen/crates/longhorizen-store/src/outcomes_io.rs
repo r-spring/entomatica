@@ -7,20 +7,20 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
-use longhorizen_core::canonical_json::digest_value;
-use longhorizen_core::ledger::{EventRecord, project_attempts};
-use longhorizen_core::normalize::{normalize_model, normalize_setting};
-use longhorizen_core::outcome::{
+use crate::longhorizen_core::canonical_json::digest_value;
+use crate::longhorizen_core::ledger::{EventRecord, project_attempts};
+use crate::longhorizen_core::normalize::{normalize_model, normalize_setting};
+use crate::longhorizen_core::outcome::{
     OutcomeDisposition, PreparedOutcome, RawAdvisory, RawHumanReview, RawLabels, RawOutcomeReceipt,
     compute_late_patch, prepare_card_outcome,
 };
-use longhorizen_core::types::{MilliSeconds, OutcomeSource, Resolution};
-use longhorizen_core::util::{JsonExt, parse_scaled_decimal};
+use crate::longhorizen_core::types::{MilliSeconds, OutcomeSource, Resolution};
+use crate::longhorizen_core::util::{JsonExt, parse_scaled_decimal};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::db::{HubDb, ms_to_json_seconds};
-use crate::util::{read_json_bom, scaled_json_num, write_temp_synced};
+use crate::longhorizen_store::db::{HubDb, ms_to_json_seconds};
+use crate::longhorizen_store::util::{read_json_bom, scaled_json_num, write_temp_synced};
 
 const CARD_HOLDS: &[&str] = &[
     "incomplete cost or review", "below quality floor", "sparse evidence", "unknown setting",
@@ -226,7 +226,7 @@ fn build_late_patch(prior: &[EventRecord], prep: &PreparedOutcome, submit_no_ref
     if let Some(mp) = compute_late_patch(cur, prep) {
         if let Some(t) = mp.tokens { patch.insert("tokens".into(), json!(t.get())); }
         // Enforce `fresh <= existing.tokens` (or newly patched tokens) invariant.
-        if let Some(f) = mp.fresh && cur.tokens.or(mp.tokens).is_some_and(|tot| f.get() <= tot.get()) {
+        if let Some(f) = mp.fresh.filter(|f| cur.tokens.or(mp.tokens).is_some_and(|tot| f.get() <= tot.get())) {
             patch.insert("fresh".into(), json!(f.get()));
         }
         if let Some(dur) = mp.duration {
@@ -236,10 +236,10 @@ fn build_late_patch(prior: &[EventRecord], prep: &PreparedOutcome, submit_no_ref
         if let Some(m) = mp.model { patch.insert("model".into(), Value::String(m)); }
         if let Some(e) = mp.effort { patch.insert("effort".into(), Value::String(e)); }
     }
-    if !prior.iter().any(|e| e.data.get("quota_delta_pct").is_some_and(|v| !v.is_null()))
-        && let Some(q) = submit_no_ref.get("quota_delta_pct").filter(|v| !v.is_null())
-    {
-        patch.insert("quota_delta_pct".into(), q.clone());
+    if !prior.iter().any(|e| e.data.get("quota_delta_pct").is_some_and(|v| !v.is_null())) {
+        if let Some(q) = submit_no_ref.get("quota_delta_pct").filter(|v| !v.is_null()) {
+            patch.insert("quota_delta_pct".into(), q.clone());
+        }
     }
     Ok((!patch.is_empty()).then_some(patch))
 }
@@ -298,8 +298,8 @@ pub fn collect_card_outcomes(db: &mut HubDb, outcomes_dir: &Path) -> Result<Coll
     ensure_ingested_table(db)?;
     let seen: HashMap<String, (i64, i64)> = {
         let mut stmt = db.conn().prepare_cached("SELECT filename, mtime_ns, size FROM ingested_receipts")?;
-        stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))))?
-            .collect::<rusqlite::Result<_>>()?
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))))?;
+        rows.collect::<rusqlite::Result<_>>()?
     };
     let mut paths: Vec<PathBuf> = fs::read_dir(outcomes_dir)
         .with_context(|| format!("failed to read {}", outcomes_dir.display()))?
@@ -324,7 +324,7 @@ pub fn collect_card_outcomes(db: &mut HubDb, outcomes_dir: &Path) -> Result<Coll
         }
         let (mtime_ns, size) = receipt_file_sig(&meta);
         let fname = path.file_name().and_then(|n| n.to_str()).map(str::to_owned);
-        if mtime_ns > 0 && let Some(ref f) = fname && seen.get(f) == Some(&(mtime_ns, size)) {
+        if mtime_ns > 0 && fname.as_ref().is_some_and(|f| seen.get(f) == Some(&(mtime_ns, size))) {
             totals.files = totals.files.saturating_add(1);
             totals.unchanged = totals.unchanged.saturating_add(1);
             continue;
@@ -357,7 +357,7 @@ fn ingest_outcome_entries(
         };
         let OutcomeDisposition::Ingest(prep) = disp else {
             totals.unfinished = totals.unfinished.saturating_add(1);
-            if let Some(f) = fname && mtime_ns > 0 { cursor_updates.push((f, mtime_ns, size)); }
+            if let Some(f) = fname.filter(|_| mtime_ns > 0) { cursor_updates.push((f, mtime_ns, size)); }
             continue;
         };
         let (start, submit_no_ref) = (build_start_payload(&raw, &prep), build_submit_payload(&prep, &raw_value));
@@ -369,7 +369,7 @@ fn ingest_outcome_entries(
             let needs_review = prep.human_review.is_some() && !prior.iter().any(|e| e.kind == "review");
             if !needs_patch && !needs_review {
                 totals.unchanged = totals.unchanged.saturating_add(1);
-                if let Some(f) = fname && mtime_ns > 0 { cursor_updates.push((f, mtime_ns, size)); }
+                if let Some(f) = fname.filter(|_| mtime_ns > 0) { cursor_updates.push((f, mtime_ns, size)); }
                 continue;
             }
         }
@@ -385,7 +385,8 @@ fn ingest_outcome_entries(
             let (same, same_card) = is_same_submission(&prior, &start, &submit_no_ref);
             if !same && !same_card { totals.conflict = totals.conflict.saturating_add(1); continue; }
             let mut measured = false;
-            if !same && let Some(mut patch) = build_late_patch(&prior, &prep, &submit_no_ref)? {
+            let late_patch = if same { None } else { build_late_patch(&prior, &prep, &submit_no_ref)? };
+            if let Some(mut patch) = late_patch {
                 let mkey = format!("{task}/measure/{}", digest_value(&Value::Object(patch.clone())).map_err(|e| anyhow!("{e}"))?.to_hex());
                 if !prior.iter().any(|e| e.request == mkey) {
                     let orig_seq = prior[0].seq.get();
@@ -395,7 +396,7 @@ fn ingest_outcome_entries(
                     measured = true;
                 }
             }
-            if let Some(ref hr) = prep.human_review && !prior.iter().any(|e| e.kind == "review") {
+            if let Some(hr) = prep.human_review.as_ref().filter(|_| !prior.iter().any(|e| e.kind == "review")) {
                 db.record("longhorizen", &hr.reviewer, &format!("{task}/review"), "review", &json!({ "ref": prior[1].seq.get(), "verdict": hr.verdict, "evidence": hr.evidence }))?;
                 totals.reviewed = totals.reviewed.saturating_add(1);
             } else if measured {
@@ -403,7 +404,7 @@ fn ingest_outcome_entries(
             } else {
                 totals.unchanged = totals.unchanged.saturating_add(1);
             }
-            if let Some(f) = fname && mtime_ns > 0 { cursor_updates.push((f, mtime_ns, size)); }
+            if let Some(f) = fname.filter(|_| mtime_ns > 0) { cursor_updates.push((f, mtime_ns, size)); }
             continue;
         }
         let start_seq = db.record("longhorizen", &actor, &format!("{task}/start"), "start", &start)?;
@@ -415,7 +416,7 @@ fn ingest_outcome_entries(
         } else {
             totals.pending = totals.pending.saturating_add(1);
         }
-        if let Some(f) = fname && mtime_ns > 0 { cursor_updates.push((f, mtime_ns, size)); }
+        if let Some(f) = fname.filter(|_| mtime_ns > 0) { cursor_updates.push((f, mtime_ns, size)); }
     }
     if !cursor_updates.is_empty() {
         let mut stmt = tx.conn().prepare_cached(

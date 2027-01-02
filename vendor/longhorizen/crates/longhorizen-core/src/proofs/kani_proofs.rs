@@ -2,16 +2,16 @@
 //!
 //! Run in remote CI with: `cargo kani -Z function-contracts -p longhorizen-core`.
 
-use crate::analytics::{RecommendQuery, laplace_meets_floor, recommend};
-use crate::checks::{check_hours, check_remaining};
-use crate::classify::{HORIZON_PREFIX, HORIZON_SUFFIX, classify_prompt};
-use crate::governance::{GovernanceAttempt, PilotBudget, pilot_budget_reserve, review_hold};
-use crate::grouping::linked_units;
-use crate::ledger::Attempt;
-use crate::normalize::normalize_setting;
-use crate::outcome::{OutcomeDisposition, RawLabels, RawOutcomeReceipt, prepare_card_outcome};
-use crate::tokens::parse_codex_jsonl;
-use crate::types::{
+use crate::longhorizen_core::analytics::{RecommendQuery, laplace_meets_floor, recommend};
+use crate::longhorizen_core::checks::{check_hours, check_remaining};
+use crate::longhorizen_core::classify::{HORIZON_PREFIX, HORIZON_SUFFIX, classify_prompt};
+use crate::longhorizen_core::governance::{GovernanceAttempt, PilotBudget, pilot_budget_reserve, review_hold};
+use crate::longhorizen_core::grouping::linked_units;
+use crate::longhorizen_core::ledger::Attempt;
+use crate::longhorizen_core::normalize::normalize_setting;
+use crate::longhorizen_core::outcome::{OutcomeDisposition, RawLabels, RawOutcomeReceipt, prepare_card_outcome};
+use crate::longhorizen_core::tokens::parse_codex_jsonl;
+use crate::longhorizen_core::types::{
     AttemptState, Cohort, EventSeq, Family, Operation, OutcomeSource, Resolution, Risk, Role,
     Sources, Stage, TokenUsage, Tokens, Verdict,
 };

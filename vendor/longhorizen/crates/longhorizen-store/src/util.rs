@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, anyhow};
-use longhorizen_core::util::{encode_lower_hex, format_scaled_decimal};
+use crate::longhorizen_core::util::{encode_lower_hex, format_scaled_decimal};
 use serde_json::Value;
 use time::OffsetDateTime;
 

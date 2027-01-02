@@ -9,26 +9,26 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow, bail};
-use longhorizen_core::classify::{classify_prompt, has_any_word};
-use longhorizen_core::ledger::parse_rfc3339_epoch_secs;
-use longhorizen_core::normalize::{normalize_effort, normalize_model, valid_model};
-use longhorizen_core::outcome::normalize_profile;
-use longhorizen_core::types::{
+use crate::longhorizen_core::classify::{classify_prompt, has_any_word};
+use crate::longhorizen_core::ledger::parse_rfc3339_epoch_secs;
+use crate::longhorizen_core::normalize::{normalize_effort, normalize_model, valid_model};
+use crate::longhorizen_core::outcome::normalize_profile;
+use crate::longhorizen_core::types::{
     AttemptState, Cohort, Effort, Family, MAX_LOCAL_MAGNITUDE, MAX_QUESTION_CHARS, MIN_STARTS,
     Operation, Rational128, Resolution, Role, Score, Sha256Hex, Sources, TaskBucket,
 };
-use longhorizen_core::util::{JsonExt, format_scaled_decimal};
-pub use longhorizen_store::HubDb;
-use longhorizen_store::catalog_io::{read_fresh_catalog, refresh_catalog};
-use longhorizen_store::outcomes_io::{atomic_write, ingest_single_outcome, write_once};
-use longhorizen_store::util::{now_unix_secs, random_hex, read_json_bom};
+use crate::longhorizen_core::util::{JsonExt, format_scaled_decimal};
+pub use crate::longhorizen_store::HubDb;
+use crate::longhorizen_store::catalog_io::{read_fresh_catalog, refresh_catalog};
+use crate::longhorizen_store::outcomes_io::{atomic_write, ingest_single_outcome, write_once};
+use crate::longhorizen_store::util::{now_unix_secs, random_hex, read_json_bom};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 /// Opening marker of an attached Long Horizon plan block.
-pub const HORIZON_PREFIX: &str = longhorizen_core::classify::HORIZON_PREFIX;
+pub const HORIZON_PREFIX: &str = crate::longhorizen_core::classify::HORIZON_PREFIX;
 /// Closing marker of an attached Long Horizon plan block.
-pub const HORIZON_SUFFIX: &str = longhorizen_core::classify::HORIZON_SUFFIX;
+pub const HORIZON_SUFFIX: &str = crate::longhorizen_core::classify::HORIZON_SUFFIX;
 /// Canonical outcome receipt source identifier emitted by Entomatica.
 pub const SOURCE: &str = "entomatica";
 
@@ -237,7 +237,9 @@ pub fn plan(prompt: &str, selection: Option<SelectionOverride>, horizon_dir: &Pa
                         } else if let Some(pick) = family_pick {
                             advisory = format_pick_advisory("Matched family estimate", &pick);
                             (snap.model, snap.effort) = (Some(pick.model), Some(pick.effort));
-                        } else if let Some(r) = scoped.and_then(|s| s.opt_str("reason")) && let Some(msg) = hold_message(r) {
+                        } else if let Some((r, msg)) = scoped.and_then(|s| s.opt_str("reason"))
+                            .and_then(|r| hold_message(r).map(|msg| (r, msg)))
+                        {
                             snap.hold_reason = Some(r.into());
                             advisory = msg.into();
                         } else {
@@ -505,7 +507,7 @@ pub fn emit_and_ingest_with_db(
     let latest_seq = db.latest_live_seq()?;
     let cached_cat = read_fresh_catalog(horizon_dir, now_unix_secs());
     let cached_through = cached_cat.as_ref().and_then(|c| c.i64("through"));
-    let (catalog_refreshed, catalog_through) = if refresh_cat && let Some(latest) = latest_seq && cached_through != Some(latest) {
+    let (catalog_refreshed, catalog_through) = if refresh_cat && latest_seq.is_some() && cached_through != latest_seq {
         (true, Some(refresh_catalog(db, horizon_dir, false)?.through))
     } else {
         (false, cached_through)
@@ -642,7 +644,7 @@ fn format_pick_advisory(heading: &str, p: &ValidatedPick) -> String {
     if p.linked_tasks > 0 && p.linked_tasks <= p.task_starts { s.push_str(&format!(" · {} related tasks grouped", p.linked_tasks)); }
     if p.unlinked_tasks > 0 { s.push_str(&format!(" · {} without a parent or input key", p.unlinked_tasks)); }
     s.push_str(&format!(" · {} tokens per acceptance · {}/{} needed another attempt", p.tokens_per_accept, p.retried, p.starts));
-    if p.retried > 0 && let Some(m) = p.mean_when_retried { s.push_str(&format!(" averaging {m} extra tokens")); }
+    if let Some(m) = p.mean_when_retried.filter(|_| p.retried > 0) { s.push_str(&format!(" averaging {m} extra tokens")); }
     if p.before_first_tokens > 0 { s.push_str(&format!(" · {} tokens on earlier interruptions", p.before_first_tokens)); }
     if p.excluded_tasks > 0 { s.push_str(&format!(" · {} tasks excluded to keep objectives whole", p.excluded_tasks)); }
     s.push_str(". Your settings stay unchanged.");
@@ -668,8 +670,8 @@ fn merge_existing_receipt(path: &Path, incoming: &Map<String, Value>) -> Result<
     let Ok(Value::Object(mut existing)) = serde_json::from_str::<Value>(raw.strip_prefix('\u{feff}').unwrap_or(&raw)) else {
         return Ok(incoming.clone());
     };
-    if let Some(p) = existing.opt_str("profile").filter(|s| s.starts_with("strict:")).map(str::to_owned)
-        && let Ok(scrubbed) = normalize_profile(&p)
+    if let Some(scrubbed) = existing.opt_str("profile").filter(|s| s.starts_with("strict:"))
+        .and_then(|p| normalize_profile(p).ok())
     {
         existing.insert("profile".into(), json!(scrubbed));
     }
@@ -687,24 +689,33 @@ fn is_unfinished(r: &Map<String, Value>) -> bool {
 
 fn merge_receipts(mut existing: Map<String, Value>, incoming: &Map<String, Value>) -> Map<String, Value> {
     for &key in IMMUTABLE_KEYS {
-        if !existing.contains_key(key) && let Some(v) = incoming.get(key) { existing.insert(key.into(), v.clone()); }
+        if existing.contains_key(key) { continue; }
+        if let Some(v) = incoming.get(key) { existing.insert(key.into(), v.clone()); }
     }
     let eff_tokens = match (existing.u64("tokens_measured"), incoming.u64("tokens_measured")) {
         (None, Some(t)) => { existing.insert("tokens_measured".into(), json!(t)); Some(t) }
         (Some(t), _) => Some(t),
         (None, None) => None,
     };
-    if existing.get("fresh_tokens_measured").is_none_or(Value::is_null)
-        && let (Some(f), Some(tot)) = (incoming.u64("fresh_tokens_measured"), eff_tokens) && f <= tot
-    { existing.insert("fresh_tokens_measured".into(), json!(f)); }
-    if existing.opt_str("served_model").is_none_or(|s| s.is_empty() || s == "unknown")
-        && let Some(m) = incoming.opt_str("served_model").filter(|s| !s.is_empty() && *s != "unknown")
-    { existing.insert("served_model".into(), json!(m)); }
-    for &k in LATE_KEYS {
-        if existing.get(k).is_none_or(Value::is_null) && let Some(v) = incoming.get(k) && !v.is_null() { existing.insert(k.into(), v.clone()); }
+    if existing.get("fresh_tokens_measured").is_none_or(Value::is_null) {
+        if let Some(f) = incoming.u64("fresh_tokens_measured").filter(|&f| eff_tokens.is_some_and(|tot| f <= tot)) {
+            existing.insert("fresh_tokens_measured".into(), json!(f));
+        }
     }
-    if existing.u64("usage_runs").unwrap_or(0) == 0 && let Some(r) = incoming.u64("usage_runs").filter(|&n| n > 0) {
-        existing.insert("usage_runs".into(), json!(r));
+    if existing.opt_str("served_model").is_none_or(|s| s.is_empty() || s == "unknown") {
+        if let Some(m) = incoming.opt_str("served_model").filter(|s| !s.is_empty() && *s != "unknown") {
+            existing.insert("served_model".into(), json!(m));
+        }
+    }
+    for &k in LATE_KEYS {
+        if existing.get(k).is_none_or(Value::is_null) {
+            if let Some(v) = incoming.get(k).filter(|v| !v.is_null()) { existing.insert(k.into(), v.clone()); }
+        }
+    }
+    if existing.u64("usage_runs").unwrap_or(0) == 0 {
+        if let Some(r) = incoming.u64("usage_runs").filter(|&n| n > 0) {
+            existing.insert("usage_runs".into(), json!(r));
+        }
     }
     existing
 }
@@ -789,7 +800,7 @@ fn sanitize_card_segment(raw: &str, fallback: &str) -> String {
     if cleaned.is_empty() { fallback.into() } else { cleaned }
 }
 fn bps_to_json_number(bps: i32) -> Option<Value> { serde_json::from_str::<Value>(&format_scaled_decimal(i64::from(bps), 2, true)).ok() }
-fn now_rfc3339_fallback() -> String { longhorizen_store::now_rfc3339().unwrap_or_else(|_| "1970-01-01T00:00:00Z".into()) }
+fn now_rfc3339_fallback() -> String { crate::longhorizen_store::now_rfc3339().unwrap_or_else(|_| "1970-01-01T00:00:00Z".into()) }
 
 #[cfg(test)]
 mod tests {

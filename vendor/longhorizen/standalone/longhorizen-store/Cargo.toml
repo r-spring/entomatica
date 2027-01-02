@@ -1,11 +1,15 @@
 [package]
 name = "longhorizen-store"
-version = "0.1.1"
-edition = "2024"
+version = "0.1.0"
+edition = "2021"
+publish = false
 rust-version = "1.89"
 license = "GPL-3.0-only"
 repository = "https://github.com/r-spring/entomatica"
 description = "SQLite WAL storage, outcome ingestion, catalog IO, peer exchange, governance store, and legacy sync for LongHoriZen."
+
+[lib]
+path = "lib.rs"
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -32,7 +36,7 @@ undocumented_unsafe_blocks = "deny"
 standalone-hub = ["longhorizen-core/standalone-hub"]
 
 [dependencies]
-longhorizen-core = { version = "0.1.1", path = "../longhorizen-core" }
+longhorizen-core = { version = "0.1.0", path = "../longhorizen-core" }
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -5,15 +5,15 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
-use longhorizen_core::canonical_json::digest_value;
-use longhorizen_core::ledger::{EventRecord, parse_rfc3339_epoch_secs};
-use longhorizen_core::session_meter::{SessionMeterOpts, parse_codex_session_lines};
-use longhorizen_core::types::{Cohort, Verdict};
-use longhorizen_core::util::JsonExt;
+use crate::longhorizen_core::canonical_json::digest_value;
+use crate::longhorizen_core::ledger::{EventRecord, parse_rfc3339_epoch_secs};
+use crate::longhorizen_core::session_meter::{SessionMeterOpts, parse_codex_session_lines};
+use crate::longhorizen_core::types::{Cohort, Verdict};
+use crate::longhorizen_core::util::JsonExt;
 use serde_json::{Map, Value, json};
 
-use crate::db::{HubDb, project_raw_attempts};
-use crate::util::read_json_bom;
+use crate::longhorizen_store::db::{HubDb, project_raw_attempts};
+use crate::longhorizen_store::util::read_json_bom;
 
 const REVIEW_LABELS: &[&str] = &["operation", "role", "sources", "risk"];
 const IMPORT_FIELDS: &[&str] = &[
@@ -178,14 +178,15 @@ pub fn reconcile_legacy(db: &mut HubDb, project: &str, source: Option<&Path>, pi
             "fresh": if has_cache { json!(inp.saturating_sub(cached)) } else { Value::Null },
             "output_tokens": out, "worker_digest": digest_value(&w).map_err(|e| anyhow!("{e}"))?.to_hex(),
         });
-        if let (Some(st), Some(fin)) = (w.opt_str("started"), w.opt_str("finished"))
-            && let (Some(st_s), Some(fin_s), Some(rev_s)) = (
+        if let (Some(st), Some(fin)) = (w.opt_str("started"), w.opt_str("finished")) {
+            if let (Some(st_s), Some(fin_s), Some(rev_s)) = (
                 parse_rfc3339_epoch_secs(st), parse_rfc3339_epoch_secs(fin), data.opt_str("reviewed").and_then(parse_rfc3339_epoch_secs),
-            )
-            && fin_s >= st_s && fin_s <= rev_s && let Some(obj) = m.as_object_mut()
-        {
-            obj.insert("started".into(), json!(st));
-            obj.insert("finished".into(), json!(fin));
+            ) {
+                if let Some(obj) = m.as_object_mut().filter(|_| fin_s >= st_s && fin_s <= rev_s) {
+                    obj.insert("started".into(), json!(st));
+                    obj.insert("finished".into(), json!(fin));
+                }
+            }
         }
         meters.insert(key.clone(), (task.clone(), m));
     }

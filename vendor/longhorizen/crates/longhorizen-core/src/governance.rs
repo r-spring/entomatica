@@ -8,10 +8,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::canonical_json::digest_value;
-use crate::error::CoreError;
-use crate::ledger::Attempt;
-use crate::types::{AttemptState, Cohort, MAX_AGE_SECS, POLICY, Sha256Hex, Verdict};
+use crate::longhorizen_core::canonical_json::digest_value;
+use crate::longhorizen_core::error::CoreError;
+use crate::longhorizen_core::ledger::Attempt;
+use crate::longhorizen_core::types::{AttemptState, Cohort, MAX_AGE_SECS, POLICY, Sha256Hex, Verdict};
 
 /// Canonical side labels for paired evaluations.
 pub const SIDES: [&str; 2] = ["baseline", "candidate"];
@@ -367,8 +367,10 @@ pub fn compare_gate(
         } else if env_blocked {
             reasons.insert("unresolved environment");
             unfinished = unfinished.saturating_add(1);
-        } else if !drift && let (Some(tb), Some(tc), Some(db), Some(dc)) = (tb, tc, db, dc) {
-            obs.push((base_h.last().is_some_and(GovernanceAttempt::is_accepted), tb, db, cand_h.last().is_some_and(GovernanceAttempt::is_accepted), tc, dc));
+        } else if !drift {
+            if let (Some(tb), Some(tc), Some(db), Some(dc)) = (tb, tc, db, dc) {
+                obs.push((base_h.last().is_some_and(GovernanceAttempt::is_accepted), tb, db, cand_h.last().is_some_and(GovernanceAttempt::is_accepted), tc, dc));
+            }
         }
     }
 
@@ -393,7 +395,7 @@ pub fn compare_gate(
     if src_len < MIN_SOURCE_GROUPS || obs_len < MIN_PAIRS { reasons.insert("need 30 complete paired objectives across two source groups"); }
     let fresh_input = sum_pair_metric(&fresh_pairs, "fresh_input regression", &mut reasons);
     let review_seconds = sum_pair_metric(&review_pairs, "review_seconds regression", &mut reasons);
-    let (baseline, candidate) = if settings.len() == 1 && let Some(s) = settings.first() {
+    let (baseline, candidate) = if let Some(s) = settings.first().filter(|_| settings.len() == 1) {
         if s.base_model == s.cand_model && s.base_effort == s.cand_effort { reasons.insert("no distinct routing change"); }
         (Some((s.base_model.to_owned(), s.base_effort.to_owned())), Some((s.cand_model.to_owned(), s.cand_effort.to_owned())))
     } else { (None, None) };

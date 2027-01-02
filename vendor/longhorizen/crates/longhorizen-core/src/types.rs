@@ -7,8 +7,8 @@ use core::str::FromStr;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::error::CoreError;
-use crate::util::{encode_lower_hex, format_scaled_decimal, parse_lower_hex, parse_scaled_decimal};
+use crate::longhorizen_core::error::CoreError;
+use crate::longhorizen_core::util::{encode_lower_hex, format_scaled_decimal, parse_lower_hex, parse_scaled_decimal};
 
 /// Active routing policy identifier.
 pub const POLICY: &str = "shadow-3";
@@ -94,7 +94,7 @@ macro_rules! hex_hash {
                 parse_lower_hex::<$n>(raw).map(Self)
             }
             /// Encodes as a lowercase hexadecimal string.
-            pub fn to_hex(&self) -> String { encode_lower_hex(&self.0) }
+            pub fn to_hex(self) -> String { encode_lower_hex(&self.0) }
         }
         impl fmt::Display for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(&self.to_hex()) }
@@ -278,9 +278,7 @@ pub struct TokenUsage {
 impl TokenUsage {
     /// Constructs a validated [`TokenUsage`], rejecting `fresh > total`.
     pub fn new(total: Tokens, fresh: Option<Tokens>) -> Result<Self, CoreError> {
-        if let Some(f) = fresh
-            && f.get() > total.get()
-        {
+        if let Some(f) = fresh.filter(|f| f.get() > total.get()) {
             return Err(CoreError::InvalidTokenUsage(format!(
                 "fresh tokens ({}) exceed total tokens ({})", f.get(), total.get()
             )));
