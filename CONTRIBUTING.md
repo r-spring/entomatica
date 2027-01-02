@@ -40,3 +40,21 @@ Run focused checks that cover what you changed, and note in your PR what remaine
 - Rust engine: `cargo check --workspace --locked --tests` (and the specific test covering your change)
 - VS Code client: `npm test` in `clients/vscode`
 - Privacy guard: `node tools/privacy-check.js --all`
+
+## Publishing the Rust command
+
+Keep the versions in `Cargo.toml` and `clients/vscode/package.json` in sync.
+Pushing a `vX.Y.Z` tag runs the release checks, compiles the crate and creates
+the GitHub release. The same workflow then publishes `entomatica` immediately.
+Publishing a release directly on GitHub also triggers the crates.io job.
+The package includes its LongHoriZen sources. Its standalone test crates stay private.
+
+The crates.io trusted publisher for `entomatica` is `r-spring/entomatica`,
+workflow `release.yml`, environment `release`. GitHub supplies a short-lived
+credential after the package checks pass. No stored Cargo token is needed.
+
+Running **Release** by hand with an empty input rehearses the build without
+publishing. To retry just crates.io for a published release, run
+`gh workflow run release.yml --ref main -f crates_tag=vX.Y.Z`. This checks out
+the released tag, leaves GitHub assets alone and skips an already published
+version. Run `bash packages/crates.test.sh` to exercise the safeguards offline.

@@ -22,6 +22,8 @@ jobs:
         run: node tools/privacy-check.js --self-test
       - name: Scan tracked files
         run: node tools/privacy-check.js --all
+      - name: Test publication safeguards
+        run: bash packages/crates.test.sh
 
   test:
     name: Build and test on ${{ matrix.target }}
