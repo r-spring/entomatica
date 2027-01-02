@@ -220,18 +220,17 @@ function signInOrder(r, account, id, peers) {
   const arrow = (by, ic, label, tip) => { const b = iconButton(label, ic, () => send("accountMove", { provider: r.provider, ...(account ? { account } : {}), by })); b.title = tip; b.disabled = place + by < 0 || place + by >= list.length; b.dataset.focusKey = `${id}:${by}`; return b; };
   return el("span", { cls: "account-order" }, arrow(-1, "up", "Move up the list", "Move this account higher in priority so it is chosen earlier when switching at a usage limit."), arrow(1, "down", "Move down the list", "Move this account lower in priority so other accounts are tried before it."));
 }
-const runningNow = () => (state.tasks || []).filter((t) => renderLiveSet.has(t.id) || isEffectivelyRunning(t));
+const runningNow = () => (state.tasks || []).filter((t) => renderLiveSet.has(t.id));
 const runWord = (t) => {
   const why = runningWhyOf(t);
   return t.ticket ? "Waiting for its panel to open"
     : t.attention === "asked" ? "Waiting for your answer"
     : heldForWork(t) ? waitsWords(t)
-    : why ? runningWhyWords(why)
-    : t.attention === "idle" ? "Turn ended"
+    : t.attention === "idle" ? why ? `Turn ended · ${runningWhyWords(why)}` : "Turn ended"
     : t.state === "starting" ? "Starting" : t.provider ? "Working" : "Running";
 };
 const runSig = (t) => [t.id, t.title, t.provider, t.account, columnOf(t), runWord(t), agentModel(t)];
-const runningList = (tasks, where) => el("div", { cls: "ac-run", ariaLabel: "Running", attr: { role: "group" } }, el("span", { cls: "ac-run-h", text: tasks.length === 1 ? "Running: 1 task" : `Running: ${tasks.length} tasks` }),
+const runningList = (tasks, where) => el("div", { cls: "ac-run", ariaLabel: "Open sessions", attr: { role: "group" } }, el("span", { cls: "ac-run-h", text: tasks.length === 1 ? "1 open session" : `${tasks.length} open sessions` }),
   tasks.map((t) => el("button", { type: "button", cls: "ac-task", title: `Open #${t.id} ${t.title}`, data: { focusKey: `ac-task:${t.id}` }, onclick: () => eaPeek(t) },
     statusIcon(columnOf(t)), el("span", { cls: "ac-task-t" }, el("b", { text: `#${t.id}` }), ` ${t.title}`), el("span", { cls: "ac-task-s", text: [agentModel(t), where ? where(t) : "", runWord(t)].filter(Boolean).join(" · ") }))));
 const looseRunning = (k, tasks) => {
@@ -242,10 +241,11 @@ function signInEl(r, now, mine = [], peers) {
   const provider = r.provider, name = PROVIDER_NAMES[provider], own = isOwnSignIn(r), account = signInAccount(r), id = `${provider}:${r.dir}`, lim = signInLimit(r, now), read = shownReadings(r, now), at = usageMs(r.at), who = signInWho(r), reachable = own || !!account, signedIn = r.signed_in === true;
   const names = Array.isArray(r.accounts) ? r.accounts.filter((n) => typeof n === "string" && n) : [];
   const act = (label, type, tip, target = account) => {
-    const b = button(label, () => send(type, { provider, ...(target ? { account: target } : {}) }), tip, "b-sec");
+    const b = button(label, () => send(type, { provider, ...(target || type === "accountSync" ? { account: target } : {}) }), tip, "b-sec");
     b.dataset.focusKey = `${id}:${type}:${target}`; return b;
   };
   const actions = [
+    !r.missing && reachable && asPart("acct.refresh", act("Refresh usage", "accountSync", `Ask ${name} about this sign-in only. No model is called.`)),
     !r.missing && signedIn && (provider === "claude" || provider === "codex") && accountSettingsButton({ provider }),
     !r.missing && reachable && act(signedIn ? "Sign in again" : "Sign in", "accountLogin", `Open ${name} sign-in in a terminal.`),
     !r.missing && reachable && signedIn && act("Log out", "accountLogout", `Sign out with ${name} in a terminal after confirmation.`),
@@ -269,8 +269,8 @@ function signInEl(r, now, mine = [], peers) {
 function paintSignIns() {
   if (!usageOn() || !boardUi.accounts) return;
   const now = Date.now(), busy = state.usageBusy === true;
-  signInRefresh.disabled = busy; signInRefresh.ariaLabel = busy ? "Asking each program" : "Refresh";
-  signInRefresh.title = busy ? "Asking each sign-in\u2019s own program\u2026" : "Ask each sign-in\u2019s own program who is signed in and how much is used. No prompt is sent and no model is called.";
+  signInRefresh.disabled = busy; signInRefresh.ariaLabel = busy ? "Refreshing usage" : "Refresh";
+  signInRefresh.title = busy ? "Refreshing usage…" : "Ask each sign-in\u2019s own program who is signed in and how much is used. No prompt is sent and no model is called.";
   signInRefresh.querySelector?.(".ic")?.classList.toggle("spin", busy);
   const filter = boardUi.accountsProvider || "", rows = shownSignIns(), visible = filter ? rows.filter((r) => r.provider === filter) : rows;
   const ageRows = filter && filter !== "none" ? visible : state.usage;
@@ -293,7 +293,7 @@ function paintSignIns() {
   const present = new Set(rows.map((r) => r.provider)), terminal = filter === "none" || live.some((t) => providerKey(t) === "none"), showTabs = present.size > 1 || !!filter || terminal;
   signInTabs.hidden = !showTabs;
   signInTabs.replaceChildren(...(showTabs ? [["", "All"], ...AGENT_PROVIDERS.filter(([k]) => present.has(k) || filter === k), ...(terminal ? [["none", "Terminal"]] : [])].map(([k, lbl]) => el("button", {
-    type: "button", cls: filter === k ? "ac-tab on" : "ac-tab", text: lbl, title: k ? `Show only ${lbl} accounts and running tasks.` : "Show accounts and running tasks for every provider.",
+    type: "button", cls: filter === k ? "ac-tab on" : "ac-tab", text: lbl, title: k ? `Show only ${lbl} accounts and open sessions.` : "Show accounts and open sessions for every provider.",
     data: { ...(k ? { provider: k } : {}), focusKey: `ac-tab:${k || "all"}` }, attr: { role: "tab", "aria-selected": String(filter === k) }, onclick: () => setUi({ accountsProvider: k }),
   })) : []));
   paintMeters(rows, filter);
@@ -306,10 +306,10 @@ function paintSignIns() {
     if (row && visSet.has(row)) acPush(tasksByRow, row, t);
     else if (!filter || filter === pk) acPush(looseByProv, pk, t);
   }
-  const n = countByProv.get(filter) || 0, nm = PROVIDER_NAMES[filter], cnt = n === 1 ? "1 task is" : `${n} tasks are`;
+  const n = countByProv.get(filter) || 0, nm = PROVIDER_NAMES[filter], cnt = n === 1 ? "1 open session" : `${n} open sessions`;
   const entries = [];
   if (filter) {
-    const sumText = nm ? (n ? `${cnt} running on ${nm}.` : `Nothing is running on ${nm}.`) : n ? `${cnt} running with no agent.` : "Nothing is running with no agent.";
+    const sumText = nm ? `${cnt} on ${nm}.` : `${cnt} with no agent.`;
     entries.push({ key: "sum", sig: sumText, render: () => acNote(sumText, "ac-sum") });
   }
   for (const r of visible) {

@@ -547,8 +547,9 @@ const noticeText = el("span", {});
 const noticeBox = el("div", { cls: "note err", role: "status", hidden: true }, icon("alert"), el("div", { cls: "note-body" }, noticeText), iconButton("Dismiss", "x", () => setUi({ dismissed: noticeText.textContent })));
 function syncNotice() {
   const text = state.error || (state.trusted === false ? "This board came from somewhere else, so nothing starts from it yet. If it is yours, run  entomatica trust  in a terminal in this folder."
-    : state.pushed === false && state.mode === "board" ? "This command is older than the board page, so the board is read every two seconds. Install the current command for live updates." : "");
-  setText(noticeText, text); noticeBox.classList.toggle("err", !!state.error); noticeBox.classList.toggle("info", !state.error); noticeBox.hidden = !text || text === boardUi.dismissed;
+    : state.accountsError || (state.pushed === false && state.mode === "board" ? "This command is older than the board page, so the board is read every two seconds. Install the current command for live updates." : ""));
+  const failed = !!state.error || !!state.accountsError;
+  setText(noticeText, text); noticeBox.classList.toggle("err", failed); noticeBox.classList.toggle("info", !failed); noticeBox.hidden = !text || text === boardUi.dismissed;
 }
 
 const slotsPill = el("button", { type: "button", cls: "up-pill slots-pill", data: { provider: "none", focusKey: "slots" }, onclick: () => send("limit") }, el("span", { cls: "up-name" }), el("span", { cls: "up-bars", data: { count: "1" } }, el("span", { cls: "up-bar" }, el("i", {}))));

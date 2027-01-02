@@ -135,12 +135,20 @@ function createFeedMethods(rt) {
     startFeed(at) {
       clearTimeout(this.retry); this.retry = undefined; this.pushed = undefined;
       // Why the last feeds could not open the board stays on the page until one can.
-      this.setState(this.refused > 1 ? { folder: at.folder } : { mode: this.board ? 'board' : 'loading', folder: at.folder, error: '' });
+      this.setState(this.refused > 1 || this.retries > 0 ? { folder: at.folder } : { mode: this.board ? 'board' : 'loading', folder: at.folder, error: '' });
       let child;
       try { child = cp.spawn(at.cli, ['--project', at.root, 'follow', '--events', String(LIM.backlog)], { cwd: at.root, env: cliEnv(), windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] }); }
       catch (e) { return this.feedRefused('The entomatica command could not be started: ' + reason(e)); }
       const feed = { child, root: at.root, cli: at.cli, installed: installed(at.cli), greeted: false, live: false, said: '', lastBoardLine: '' };
       this.feed = feed; this.starting = true; this.watching = ''; this.detailing = ''; this.processing = '';
+      // A remote extension host can lose a pipe without getting a child exit.
+      // Restart only the reader. A quiet board needs no timer after its first snapshot.
+      const disconnected = (why) => {
+        if (this.feed !== feed) return;
+        this.feedEnded(feed, why);
+        endChild(child, 1500);
+      };
+      feed.startup = setTimer(() => disconnected('Timed out waiting for the first board snapshot.'), 30000);
       pipeJsonLines(child.stdout, (raw) => {
         if (feed !== this.feed) return;
         if (raw === feed.lastBoardLine && this.state?.mode === 'board') return;
@@ -149,10 +157,14 @@ function createFeedMethods(rt) {
         if (m.type === 'board' && m.board && m.board.version === 1 && Array.isArray(m.board.tasks)) feed.lastBoardLine = raw;
         this.line(feed, m);
       }, (err) => {
-        if (feed === this.feed) this.panelLog('feed', 'Entomatica: Feed', `stream warning: ${reason(err)}`);
-      }, 4 * 1024 * 1024, { raw: true });
+        if (feed !== this.feed) return;
+        this.panelLog('feed', 'Entomatica: Feed', `stream warning: ${reason(err)}`);
+        if (err.code === 'EOVERFLOW') this.setState({ error: 'A board update exceeded the feed limit. The displayed information may be out of date.' });
+      }, 32 * 1024 * 1024, { raw: true });
       child.stderr.setEncoding('utf8'); child.stderr.on('data', (c) => { feed.said = (feed.said + c).slice(-2000); });
-      child.stdin.on('error', () => {}); child.on('error', (e) => this.feedEnded(feed, reason(e))); child.on('close', () => this.feedEnded(feed));
+      for (const pipe of [child.stdin, child.stdout, child.stderr]) pipe.on('error', (e) => disconnected(reason(e)));
+      child.on('error', (e) => this.feedEnded(feed, reason(e)));
+      child.on('close', (_, signal) => this.feedEnded(feed, signal ? `Reader stopped by ${signal}` : undefined));
       this.watch();
     },
 
@@ -167,6 +179,7 @@ function createFeedMethods(rt) {
           this.readPrompts(); this.readModels(); this.readChat(true); this.claudeByItself(); this.grokByItself();
           return;
         case 'board': {
+          clearTimeout(feed.startup);
           this.starting = false;
           if (!m.board || m.board.version !== 1 || !Array.isArray(m.board.tasks)) return this.setState({ mode: 'error', error: 'This board was written by a different version of the entomatica command. Update this extension.' });
           this.retries = 0; this.refused = 0; this.doneInPanel(this.board, m.board); this.readAtRuns(this.board, m.board);
@@ -206,7 +219,13 @@ function createFeedMethods(rt) {
         case 'look':
           if (this.lookBusy || !this.takeLook(m.look)) return;
           break;
-        case 'accounts': this.accounts = Array.isArray(m.accounts) ? m.accounts : []; feed.live = true; break;
+        case 'accounts':
+          this.accountsError = typeof m.error === 'string' ? m.error : '';
+          if (Array.isArray(m.accounts)) this.accounts = m.accounts;
+          else if (this.accountsError) m = { ...m, accounts: this.accounts };
+          else return;
+          feed.live = true;
+          break;
         case 'limits': if (!Array.isArray(m.limits)) return; this.limits = m.limits; break;
         case 'usage': if (!Array.isArray(m.usage)) return; this.usage = m.usage; if (!feed.paced) this.paceReading(feed); break;
         case 'screen': if (!positive(m.id)) return; this.screens.set(m.id, m); break;
@@ -273,11 +292,12 @@ function createFeedMethods(rt) {
 
     feedEnded(feed, why) {
       if (feed !== this.feed) return;
+      clearTimeout(feed.startup);
       this.feed = undefined; this.starting = false; this.stopReading(feed);
-      const isUnsupportedFollow = !why && (!feed.said.trim() || /unknown|unrecognized|not a command|usage:/i.test(feed.said));
+      const isUnsupportedFollow = !why && ((!this.command && !feed.said.trim()) || /unknown (?:command|subcommand)|unrecognized (?:command|subcommand)|not a command|usage:/i.test(feed.said));
       if (!feed.greeted && isUnsupportedFollow) { this.pushed = false; this.command = ''; this.swapped = false; this.noFeed = installed(feed.cli); return void this.refresh(); }
       const said = stripErr(why || feed.said);
-      if (!feed.greeted) return this.feedRefused(said);
+      if (!feed.greeted) return this.feedRefused(said || 'The board reader closed before sending its first update. Trying again.');
       this.retries += 1;
       this.setState({ error: 'The entomatica command stopped following this board' + (said ? ': ' + said : '.') + ' Trying again.' });
       clearTimeout(this.retry);
@@ -296,7 +316,7 @@ function createFeedMethods(rt) {
     stopFeed() {
       const feed = this.feed;
       this.feed = undefined; this.starting = false; clearTimeout(this.retry); this.retry = undefined; this.stopReading(feed);
-      if (feed) endChild(feed.child, 1500);
+      if (feed) { clearTimeout(feed.startup); endChild(feed.child, 1500); }
     },
 
     ask(req) { if (this.feed) try { this.feed.child.stdin.write(JSON.stringify(req) + '\n'); } catch { /* gone */ } },

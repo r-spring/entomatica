@@ -147,6 +147,7 @@ function pruneDeletedTasks(ids) {
   if (typeof BoardTime === "object") BoardTime.prune(ids);
 }
 function clearBoardRuntime() {
+  state.accounts = []; state.accountsError = "";
   state.addon = null; state.addonStore = null; state.addonSlots = []; state.addonSlotsSig = ""; state.addonSlotsRev = (state.addonSlotsRev || 0) + 1; state.measure = null;
   snapshotReady = false; bumpBoardTasksRev(); indexedBoardRev = -1; indexedAgentsRunRev = -1; renderRunningWhy = new Map();
   for (const c of [timelines, adapted, changesAsked, delegationSeen, delegationAsked, detailRevs, changesRevs, openPrompts, showAll, detailOpen, briefOpen, turnsAll, openTimelines, openDelegationLogs, typeof openLoose !== "undefined" ? openLoose : null, partsOpen, cardTermFellBack, typeDrafts, typeSent, dailySignIns]) c?.clear?.();
@@ -179,7 +180,10 @@ const RENDER_MSG = {
   events: (m) => { if (typeof BoardTime === "object") BoardTime.take(m.events); return refreshTasks(takeEvents(m.events)); },
   history: byId((m) => { if (typeof BoardTime === "object") BoardTime.takeHistory(m); }),
   prefs: (m) => takePrefs(m.prefs), look: (m) => takeLook(m.look), daily: (m) => takeDaily(m),
-  accounts: (m) => { state = { ...state, accounts: Array.isArray(m.accounts) ? m.accounts.filter((a) => a && typeof a.name === "string") : [] }; },
+  accounts: (m) => {
+    const accounts = Array.isArray(m.accounts) ? m.accounts.filter((a) => a && typeof a.name === "string") : state.accounts;
+    state = { ...state, accounts, accountsError: typeof m.error === "string" ? m.error : "" };
+  },
   prompts: (m) => { state = { ...state, prompts: Array.isArray(m.prompts) ? m.prompts.filter((p) => p && typeof p.id === "string" && typeof p.name === "string") : [] }; },
   models: (m) => { state = { ...state, models: m.providers && typeof m.providers === "object" && !Array.isArray(m.providers) ? m.providers : {}, modelAsks: Array.isArray(m.asking) ? m.asking : [], modelFails: m.failed && typeof m.failed === "object" ? m.failed : {} }; modelsRev += 1; },
   usage: (m) => { state = { ...state, usage: filterProv(m.usage) }; }, limits: (m) => { state = { ...state, limits: filterProv(m.limits) }; },

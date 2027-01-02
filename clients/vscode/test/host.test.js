@@ -717,6 +717,60 @@ test('a command that cannot be started while it is being replaced is tried again
   assert.equal(s.fake.kept.prefs['ui.pins'], '[2]');
 });
 
+test('lost feed pipes reconnect once, retain accounts and ignore stale frames', async (t) => {
+  const s = await open(t, true, { command: '0.36.1' });
+  const page = s.page();
+  await page.tell({ type: 'ready' });
+  const first = s.fake.feeds[0], accounts = [{ provider: 'codex', name: 'work', dir: 'example' }];
+  first.say({ type: 'accounts', accounts });
+  first.stdout.emit('error', new Error('remote pipe closed'));
+  first.stdin.emit('error', new Error('write failed'));
+  assert.equal(s.client.retries, 1);
+  assert.match(page.last('state').state.error, /remote pipe closed/);
+  await s.client.refresh();
+  await s.settle();
+  const second = s.client.feed.child;
+  first.say({ type: 'board', board: { version: 1, tasks: [{ id: 999 }] } });
+  assert.equal(s.client.task(999), undefined);
+  assert.equal(s.client.retries, 0);
+  assert.equal(page.last('state').state.error, '');
+  second.say({ type: 'accounts', accounts });
+  second.say({ type: 'accounts', accounts: null, error: 'Retrying' });
+  const other = s.page();
+  await other.tell({ type: 'ready' });
+  assert.deepEqual(other.last('accounts'), { type: 'accounts', accounts, error: 'Retrying' });
+  second.say({ type: 'accounts', accounts });
+  assert.equal(other.last('accounts').error, undefined);
+  assert.equal(s.fake.sent('start').length, 0);
+});
+
+test('a stalled snapshot retries only the reader and can recover a board over 4 MiB', async (t) => {
+  const s = await open(t, true, { command: '0.36.1' });
+  const follow = s.fake.follow;
+  s.fake.feeds[0].emit('close', 0);
+  let timeout;
+  const timer = global.setTimeout;
+  const mock = t.mock.method(global, 'setTimeout', (fn, ms, ...args) => {
+    if (ms === 30000) { timeout = fn; return undefined; }
+    return timer(fn, ms, ...args);
+  });
+  s.fake.follow = () => fakeChild();
+  await s.client.refresh();
+  mock.mock.restore();
+  s.client.feed.child.say({ type: 'hello', protocol: 1, command: '0.36.1' });
+  timeout();
+  assert.match(s.client.state.error, /Timed out/);
+  assert.ok(s.client.retry);
+  s.fake.follow = follow;
+  await s.client.refresh();
+  await s.settle();
+  const tasks = Array.from({ length: 1100 }, (_, i) => ({ id: i + 1, title: 'x', state: 'done', said: 'x'.repeat(4000) }));
+  s.client.feed.child.say({ type: 'board', trusted: true, board: { version: 1, tasks, occupied: 0, limit: 4 } });
+  assert.equal(s.client.board.tasks.length, tasks.length);
+  assert.equal(s.client.state.error, '');
+  assert.equal(s.fake.sent('start').length, 0);
+});
+
 test('a feed that cannot open the board for a moment is tried again, and its command is not taken for one that has no feed', async (t) => {
   const s = await open(t, true, { command: '0.28.1' });
   const page = s.page();
@@ -2077,6 +2131,8 @@ test('sign-ins set to be asked every month are not asked without a pause', async
   await s.page().tell({ type: 'ready' });
   s.config.entomatica['usage.refreshMinutes'] = 43200;
   const delays = [];
+  // Inspect the timer only. No pending CLI callback should survive this fixture.
+  t.mock.method(s.client, 'syncSignIns', async () => {});
   t.mock.method(global, 'setInterval', (_use, delay) => void delays.push(delay));
   t.mock.method(global, 'setTimeout', (use) => void setImmediate(use));
   s.client.paceReading(s.client.feed);
@@ -2761,6 +2817,49 @@ test('with 0.6.0 the sign-ins and their limits reach every page, and Refresh ask
   s.client.seen();
   await s.settle();
   assert.deepEqual(s.fake.sent('account').slice(3), [['account', 'sync', '--fresh', '840']]);
+});
+
+test('usage refresh distinguishes own, named and provider-wide requests, including queued ones', async (t) => {
+  const s = await open(t, true, { command: '0.16.0' });
+  const provider = 'codex', type = 'accountSync';
+  const page = s.page();
+  await page.tell({ type: 'ready' });
+  await page.tell({ type, provider, account: '' });
+  await page.tell({ type, provider, account: 'work' });
+  await page.tell({ type, provider });
+  await page.tell({ type, provider, account: null });
+  await page.tell({ type, account: '' });
+  const args = ['account', 'sync', '--provider', provider];
+  assert.deepEqual(s.fake.sent('account'), [[...args, '--account', ''], [...args, '--account', 'work'], args]);
+
+  const first = s.client.syncSignIns({ provider, account: '' });
+  await s.client.syncSignIns({ provider, account: 'work' });
+  await first;
+  assert.deepEqual(s.fake.sent('account').slice(3), [[...args, '--account', ''], [...args, '--account', 'work']]);
+
+  s.config.entomatica['usage.refreshMinutes'] = 15;
+  await s.context.globalState.update('usageReadingTold', true);
+  const read = (before, after) => s.client.readAtRuns({ tasks: before }, { tasks: after });
+  const running = { id: 1, provider, state: 'running' };
+  const previous = { id: 2, provider, account: 'studio', state: 'running' };
+  read([{ ...running, state: 'queued' }, previous], [running, { ...previous, state: 'queued', account: 'other' }]);
+  for (let i = 0; i < 20 && s.client.syncing; i++) await s.settle();
+  assert.equal(s.client.syncing, false);
+  assert.deepEqual(s.fake.sent('account').slice(5), [
+    [...args, '--account', '', '--fresh', '60'],
+    [...args, '--account', 'studio', '--fresh', '60'],
+  ]);
+});
+
+test('a disposed usage reader starts no more work even when its last sync finishes', async (t) => {
+  const s = await open(t, true, { command: '0.16.0' });
+  const pending = s.client.syncSignIns({ provider: 'codex', account: '' });
+  await s.client.syncSignIns({ provider: 'claude' });
+  s.client.dispose();
+  await pending;
+  assert.deepEqual(s.fake.sent('account'), [['account', 'sync', '--provider', 'codex', '--account', '']]);
+  assert.equal(s.client.syncQueue.length, 0);
+  assert.equal(s.client.syncing, false);
 });
 
 test('with 0.6.0 a live stop at a usage limit asks once, and Move ends the session, carries the task on and starts it', async (t) => {

@@ -9,14 +9,20 @@ mod desk;
 fn interactive() -> bool { io::stdout().is_terminal() && env::var_os("TERM").is_none_or(|v| v != "dumb") }
 
 fn label(t: &Task) -> &str {
-    match (t.state.as_str(), t.attention.as_str(), t.running_via) {
-        (_, _, Some("agents")) if t.group == "running" => "subagents",
-        (_, _, Some("subcards")) if t.group == "running" => "subtasks",
-        (_, _, Some("parent")) if t.group == "running" => "parent runs",
-        ("running" | "starting", "asked", _) => "needs you",
-        ("running" | "starting", "idle", _) => "turn ended",
-        ("starting", _, _) if t.ticket => "opening",
-        (state, _, _) => state,
+    match (t.state.as_str(), t.attention.as_str()) {
+        ("running" | "starting", "asked") => "needs you",
+        ("running" | "starting", "idle") => "turn ended",
+        ("starting", _) if t.ticket => "opening",
+        (state, _) => state,
+    }
+}
+
+fn related_activity(t: &Task) -> Option<&'static str> {
+    match t.running_via? {
+        "agents" => Some("Active subagents or swarm workers"),
+        "subcards" => Some("Active subtasks"),
+        "parent" => Some("Related task active"),
+        _ => None,
     }
 }
 
@@ -24,7 +30,7 @@ fn tag(name: &str, color: bool) -> String {
     let padded = format!("{name:<12}");
     if !color { return padded; }
     let code = match name {
-        "running" | "starting" | "opening" | "subagents" | "subtasks" | "parent runs" => "1;96",
+        "running" | "starting" | "opening" => "1;96",
         "review" | "turn ended" => "1;92",
         "interrupted" | "failed" | "needs you" => "1;91",
         "queued" => "1;93",
@@ -65,6 +71,7 @@ pub fn show(board: &Snapshot) -> Result<()> {
         writeln!(out, "{:>6}   {}  {pid:<10} {folder:<11} {:<10} {}{with}{res}", t.id, tag(label(t), color), t.place, clean(&t.title))?;
         for sub in [
             (!t.line.is_empty() && matches!(t.state.as_str(), "running" | "starting")).then(|| clean(&t.line)),
+            related_activity(t).map(str::to_owned),
             swarm_line(t),
             flag(t),
             (t.state == "queued" && !t.ready).then(|| format!("Waits for {}", numbered(&t.needs))),
@@ -224,14 +231,7 @@ pub fn detail(t: &Task, events: &[Event], more: &Value) -> Result<()> {
         if !parts.is_empty() { fields.push(("orchestrator", clean(&parts.join(" · ")))); }
     }
     for opt in [
-        t.running_via.map(|via| {
-            ("running via", match via {
-                "agents" => "active subagents or swarm workers",
-                "subcards" => "active subtasks",
-                "parent" => "active parent task",
-                _ => via,
-            }.to_owned())
-        }),
+        related_activity(t).map(|hint| ("related work", hint.to_owned())),
         swarm_line(t).map(|s| ("swarm", s)),
         t.background.as_ref().map(|b| {
             let o = b["output"].as_u64().map(|at| format!("; output last written {}", crate::cli::ago(at))).unwrap_or_default();

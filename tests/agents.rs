@@ -572,11 +572,12 @@ fn antigravity_swarm_phases_nested_swarm_record_flag_and_review_liveness() {
     drop(db);
     let _ = coord_tx;
 
-    // `list --json` hydrates Task.swarm and promotes coordinator from review -> running via agents.
+    // The coordinator's own turn ended. The active swarm remains visible separately.
     let snap: Value = serde_json::from_str(&place.ok(&["list", "--json"])).unwrap();
     let t1 = &snap["tasks"][0];
     assert_eq!(t1["state"], "review");
-    assert_eq!(t1["group"], "running", "active swarm keeps review coordinator in running group: {t1}");
+    assert_eq!(t1["group"], "review", "{t1}");
+    assert_eq!(snap["occupied"], 0);
     assert_eq!(t1["running_via"], "agents");
     assert_eq!(t1["swarm"]["state"], "active");
     assert_eq!(t1["swarm"]["workers"], 7, "excludes coordinator and monitor: {}", t1["swarm"]);

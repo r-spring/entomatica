@@ -515,9 +515,7 @@ fn details(
 
 fn is_active_board(snap: &Snapshot) -> bool {
     snap.occupied > 0 || snap.tasks.iter().any(|t| {
-        matches!(t.state.as_str(), "starting" | "running" | "interrupted")
-            || t.group == "running"
-            || t.swarm.as_ref().is_some_and(crate::agy_swarm::is_active)
+        t.watches_agents()
             || t.held
             || t.ticket
             || t.schedule.is_some()
@@ -633,7 +631,23 @@ fn run(db: &mut Board, backlog: u32, requests: &Receiver<Vec<u8>>, feed: &mut Fe
     let prefs_val = |db: &Board| db.prefs("ui.").map(|m| Value::Object(m.into_iter().map(|(k, v)| (k, Value::String(v))).collect()));
     let push_uniq = |dst: &mut Vec<u32>, ids: Vec<u32>| { dst.clear(); for id in ids { if !dst.contains(&id) && dst.len() < MOST_WATCHED { dst.push(id); } } };
     let (mut prefs_t, mut horizon_t) = (Tracked::new("prefs"), Tracked::new("horizon"));
-    let (mut look_t, mut accounts_t, mut limits_t, mut usage_t) = (Tracked::new("look"), Tracked::new("accounts"), Tracked::new("limits"), Tracked::new("usage"));
+    let (mut look_t, mut accounts_t, mut limits_t, mut usage_t) = (Tracked::new("look"), Tracked::<Value>::new("accounts"), Tracked::new("limits"), Tracked::new("usage"));
+    // These three frames describe one set of sign-ins. Keep them together across a
+    // transient read failure, including when the repaired list is byte-identical.
+    let mut read_accounts = |feed: &mut Feed, stale: bool| -> io::Result<bool> {
+        let Ok(accounts) = home::accounts() else {
+            if !stale {
+                feed.send_coalesced("accounts", "accounts".into(), &json!({
+                    "accounts": accounts_t.sent, "error": "Cannot read accounts.json. Check its permissions and JSON format. Retrying automatically."
+                }))?;
+            }
+            return Ok(true);
+        };
+        accounts_t.emit_if(limits::accounts_for(&accounts), stale, |v| feed.send_keyed("accounts", "accounts", v, Some("accounts".into())))?;
+        limits_t.update(feed, limits::rows_for(&accounts))?;
+        usage_t.update(feed, usage::rows_for(&accounts))?;
+        Ok(false)
+    };
     prefs_t.update_res(feed, prefs_val(db), "Cannot read the board's preferences")?;
 
     // LH-01: gate all LongHoriZen filesystem/DB polling behind the board's opt-in horizon preference.
@@ -653,10 +667,7 @@ fn run(db: &mut Board, backlog: u32, requests: &Receiver<Vec<u8>>, feed: &mut Fe
     let mut sign_in_stamp: Vec<_> = sign_in_files.iter().map(|f| stamp(Some(f))).collect();
     let mut limits_stamp = dir_stamp(limits_dir.as_ref());
     look_t.update_res(feed, home::look(), "")?;
-    let initial_accounts = home::accounts().unwrap_or_default();
-    accounts_t.update(feed, limits::accounts_for(&initial_accounts))?;
-    limits_t.update(feed, limits::rows_for(&initial_accounts))?;
-    usage_t.update(feed, usage::rows_for(&initial_accounts))?;
+    let mut accounts_stale = read_accounts(feed, false)?;
 
     let (mut watched, mut opened, mut lines) = (Vec::new(), Vec::new(), 0u16);
     let (mut screens, mut screened) = (Screens::new(), Instant::now());
@@ -752,7 +763,7 @@ fn run(db: &mut Board, backlog: u32, requests: &Receiver<Vec<u8>>, feed: &mut Fe
             let now_sign: Vec<_> = sign_in_files.iter().map(|f| stamp(Some(f))).collect();
             let now_limits = dir_stamp(limits_dir.as_ref());
             let now_usage = dir_stamp(usage_dir.as_ref());
-            if refresh || now_sign != sign_in_stamp || now_limits != limits_stamp || now_usage != usage_stamp {
+            if refresh || accounts_stale || now_sign != sign_in_stamp || now_limits != limits_stamp || now_usage != usage_stamp {
                 sign_in_stamp = now_sign;
                 limits_stamp = now_limits;
                 if now_usage != usage_stamp {
@@ -762,10 +773,7 @@ fn run(db: &mut Board, backlog: u32, requests: &Receiver<Vec<u8>>, feed: &mut Fe
                         (reopened, detail_version_changed, sourced) = (true, true, false);
                     }
                 }
-                let accts = home::accounts().unwrap_or_default();
-                accounts_t.update(feed, limits::accounts_for(&accts))?;
-                limits_t.update(feed, limits::rows_for(&accts))?;
-                usage_t.update(feed, usage::rows_for(&accts))?;
+                accounts_stale = read_accounts(feed, accounts_stale)?;
             }
             if horizon_auto {
                 let now = Some(crate::horizon::feed_stamp(db));

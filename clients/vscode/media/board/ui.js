@@ -69,10 +69,9 @@ const statusPill = (key) => el("span", { cls: `pill ${STATUS_INFO[key].cls}`, ti
 const runningWhyOf = (t) => (t && typeof renderRunningWhy !== "undefined" ? renderRunningWhy.get(t.id) || null : null);
 const runningWhyWords = (why) => {
   if (!why) return "";
-  if (why.kind === "agents") return why.count === 1 ? "1 agent running" : why.count > 1 ? `${why.count} agents running` : "Subagents running";
-  if (why.kind === "subcards") return why.count === 1 ? "1 subtask running" : why.count > 1 ? `${why.count} subtasks running` : "Subtasks running";
-  if (why.kind === "parent") return "Parent task running";
-  return "Running";
+  if (why.kind === "agents") return why.count === 1 ? "1 subagent running" : why.count > 1 ? `${why.count} subagents running` : "Subagents running";
+  if (why.kind === "subcards") return why.count === 1 ? "1 subtask active" : why.count > 1 ? `${why.count} subtasks active` : "Subtask activity";
+  return "Related task active";
 };
 function computeRunningWhy(tasks, kidsByParent, agentRunningCount = () => 0) {
   const list = Array.isArray(tasks) ? tasks : [], byId = new Map(list.map((t) => [t.id, t])), kids = kidsByParent instanceof Map ? kidsByParent : new Map();
@@ -83,7 +82,7 @@ function computeRunningWhy(tasks, kidsByParent, agentRunningCount = () => 0) {
     const canHaveAgents = t.state !== "done" && t.state !== "queued" && t.state !== "failed";
     const ac = canHaveAgents ? Math.max(0, Number(agentRunningCount(t.id)) || 0) : 0;
     if (ac > 0) agentCount.set(t.id, ac);
-    if ((t.status === "running" && !t.runningVia) || (runState(t) && t.attention === "background") || (runState(t) && t.attention !== "idle" && t.attention !== "asked") || ac > 0) ownActive.add(t.id);
+    if ((runState(t) && t.attention !== "idle" && t.attention !== "asked") || ac > 0 || t.runningVia === "agents") ownActive.add(t.id);
   }
   const activeDescCount = new Map();
   const countActiveDesc = (rootId) => {
@@ -114,7 +113,7 @@ function computeRunningWhy(tasks, kidsByParent, agentRunningCount = () => 0) {
   };
   const why = new Map();
   for (const t of list) {
-    if (!(t.status === "review" || (t.status === "running" && !!t.runningVia))) continue;
+    if (t.status !== "review") continue;
     const ac = agentCount.get(t.id) || 0, dc = activeDescCount.get(t.id) || 0;
     if (ac > 0 || t.runningVia === "agents") why.set(t.id, { kind: "agents", count: ac });
     else if (dc > 0 || t.runningVia === "subcards") why.set(t.id, { kind: "subcards", count: dc });
@@ -122,7 +121,7 @@ function computeRunningWhy(tasks, kidsByParent, agentRunningCount = () => 0) {
   }
   return why;
 }
-const columnOf = (t) => (t && runningWhyOf(t) ? "running" : t.status);
+const columnOf = (t) => t.status;
 const isEffectivelyRunning = (t) => !!t && columnOf(t) === "running";
 const turnEnded = (t) => columnOf(t) === "review" || columnOf(t) === "needs-input";
 

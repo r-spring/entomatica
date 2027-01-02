@@ -4314,6 +4314,13 @@ fn accounts() {
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("Only the user"), "{out:?}");
     assert!(bench.seen("claude.json").is_none() && bench.seen("grok.json").is_none());
 
+    // Passing an empty account explicitly asks only the provider's own sign-in.
+    let own = read(ok(&["account", "sync", "--provider", "claude", "--account", "", "--json"]));
+    let asked: Vec<_> = own.as_array().unwrap().iter().filter(|row| row["asked"] != 0).collect();
+    assert_eq!(asked.len(), 1, "{own}");
+    assert_eq!(asked[0]["provider"], "claude");
+    assert_eq!(asked[0]["default"], true);
+
     let said = ok(&["account", "sync"]);
     let rows = read(ok(&["account", "usage", "--json"]));
     let row = |provider: &str, of: &str| -> Value {

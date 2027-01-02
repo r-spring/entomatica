@@ -1110,9 +1110,7 @@ impl Sources {
         self.kept.retain(|id, _| present.contains(id));
         let mut all = Vec::new();
         for t in board.tasks.iter().filter(|t| !t.provider.is_empty() && t.attempt > 0) {
-            let live = matches!(t.state.as_str(), "starting" | "running" | "interrupted")
-                || t.group == "running"
-                || t.swarm.as_ref().is_some_and(crate::agy_swarm::is_active);
+            let live = t.watches_agents();
             if !self.kept.get(&t.id).is_some_and(|(s, a, u, f)| *s == t.session && *a == t.attempt && (f.is_some() || (!live && *u == t.updated))) {
                 self.kept.insert(t.id, (t.session.clone(), t.attempt, t.updated, record(db, t.id)));
             }
@@ -1337,14 +1335,9 @@ pub fn list(db: &Board, id: u32, live: bool) -> Vec<Value> { Kept::default().lis
 enum ToldRow { Task { task: u32, depth: usize, title: String, state: String, provider: String, model: String, doing: String }, Agent(Box<AgentView>) }
 
 pub fn told(db: &mut Board, id: u32, agent: Option<&str>, as_json: bool) -> Result<String> {
-    let is_task_live = |t: &crate::board::Task| {
-        matches!(t.state.as_str(), "starting" | "running" | "interrupted")
-            || t.group == "running"
-            || t.swarm.as_ref().is_some_and(crate::agy_swarm::is_active)
-    };
     if let Some(agent) = agent {
         let task = db.task(id)?;
-        let entries = log(db, id, is_task_live(&task), agent)?;
+        let entries = log(db, id, task.watches_agents(), agent)?;
         if as_json { return Ok(serde_json::to_string(&entries)? + "\n"); }
         let mut out = String::new();
         for e in entries {
@@ -1364,7 +1357,7 @@ pub fn told(db: &mut Board, id: u32, agent: Option<&str>, as_json: bool) -> Resu
         let Some(&idx) = by_id.get(&tid).filter(|_| seen.insert(tid)) else { continue };
         let t = &board.tasks[idx];
         rows.push(ToldRow::Task { task: t.id, depth, title: t.title.clone(), state: t.state.clone(), provider: t.provider.clone(), model: t.model.clone(), doing: t.line.clone() });
-        for mut a in list_views(&mut Kept::default(), db, tid, is_task_live(t), &mut rollouts) { a.task = Some(tid); a.depth = Some(depth + 1 + a.depth.unwrap_or(0)); rows.push(ToldRow::Agent(Box::new(a))); }
+        for mut a in list_views(&mut Kept::default(), db, tid, t.watches_agents(), &mut rollouts) { a.task = Some(tid); a.depth = Some(depth + 1 + a.depth.unwrap_or(0)); rows.push(ToldRow::Agent(Box::new(a))); }
         for &kid in kids.get(&tid).into_iter().flatten().rev() { open.push((kid, depth + 1)); }
     }
     anyhow::ensure!(!rows.is_empty(), "Unknown task #{id}");

@@ -158,6 +158,31 @@ fn millis(from: Instant, to: Instant) -> i128 {
 }
 
 #[test]
+fn accounts_survive_read_errors_and_identical_repair() {
+    use std::io::Write;
+    let temp = scratch("follow-accounts-");
+    let place = Place { project: temp.path().join("project"), home: temp.path().join("home") };
+    std::fs::create_dir(&place.project).unwrap();
+    ok(&place, &["init", "2"]);
+    let path = place.home.join("accounts.json");
+    let data = json!([{"name":"work","provider":"codex","dir":"example"}]).to_string();
+    std::fs::write(&path, &data).unwrap();
+    let mut feed = Feed::start(&place);
+    let (_, first) = feed.find("accounts", |m| m["accounts"][0]["name"] == "work");
+    std::fs::write(&path, "{").unwrap();
+    writeln!(feed.input.as_mut().unwrap(), "{}", json!({"type":"wake"})).unwrap();
+    let (_, failed) = feed.find("accounts", |m| m["error"].is_string());
+    assert_eq!(failed["accounts"], first["accounts"]);
+    let mut other = Feed::start(&place);
+    other.find("accounts", |m| m["accounts"].is_null() && m["error"].is_string());
+    std::fs::write(&path, data).unwrap();
+    for f in [&mut feed, &mut other] {
+        writeln!(f.input.as_mut().unwrap(), "{}", json!({"type":"wake"})).unwrap();
+        f.find("accounts", |m| m == &first);
+    }
+}
+
+#[test]
 fn a_client_follows_the_board() {
     let temp = scratch("follow-");
     let place = Place {
@@ -434,7 +459,9 @@ fn follow_detects_newly_created_updated_and_removed_swarm_without_db_write() {
     assert_eq!(sw_active["swarm"]["counts"]["working"], 1, "{sw_active}");
     assert_eq!(sw_active["swarm"]["posts"].as_array().unwrap().len(), 1);
     let (_, b_active) = feed.find_within("board", |v| v["board"]["tasks"][0]["swarm"]["state"] == "active", wait);
-    assert_eq!(b_active["board"]["tasks"][0]["group"], "running", "{b_active}");
+    assert_eq!(b_active["board"]["tasks"][0]["group"], "review", "{b_active}");
+    assert_eq!(b_active["board"]["tasks"][0]["running_via"], "agents", "{b_active}");
+    assert_eq!(b_active["board"]["occupied"], 0);
 
     // Transition swarm to done on disk without touching board.sqlite3.
     std::fs::write(

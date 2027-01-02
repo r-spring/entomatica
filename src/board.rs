@@ -99,10 +99,20 @@ pub struct Task {
     #[serde(skip_serializing_if = "Option::is_none")] pub swarm: Option<crate::agy_swarm::SwarmSummary>,
     #[serde(skip_serializing_if = "String::is_empty")] pub grade: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")] pub reattaching: bool,
+    /// Related activity for cards in Review. It never changes this card's lane or reserves a slot.
     #[serde(skip_serializing_if = "Option::is_none")] pub running_via: Option<&'static str>,
     #[serde(skip)] hold: Option<Value>, #[serde(skip)] agents: Value, #[serde(skip)] held_by: Option<String>,
     #[serde(skip)] reports: bool, #[serde(skip)] counted: Count, #[serde(skip)] turn_over: bool, #[serde(skip)] agents_open: i64,
     #[serde(skip)] detached_at: Option<i64>, #[serde(skip)] external_session: bool,
+}
+
+impl Task {
+    /// Keep reading this session's own agents while they finish, even after its turn ends.
+    pub fn watches_agents(&self) -> bool {
+        matches!(self.state.as_str(), "starting" | "running" | "interrupted")
+            || self.running_via == Some("agents")
+            || self.swarm.as_ref().is_some_and(crate::agy_swarm::is_active)
+    }
 }
 
 #[derive(Serialize, Deserialize, Default, Clone, PartialEq)]
@@ -398,7 +408,6 @@ struct GraphNode<'a> {
     id: u32,
     parent: Option<u32>,
     state: &'a str,
-    attention: &'a str,
     provider: &'a str,
     session: &'a str,
     agents_open: i64,
@@ -418,7 +427,7 @@ fn compute_running_via(nodes: &[GraphNode<'_>], agy_active: impl Fn(&GraphNode<'
                     && agy_active(t)))
     }).collect();
     let own_active: Vec<bool> = nodes.iter().enumerate().map(|(i, t)| {
-        (matches!(t.state, "starting" | "running") && t.attention != "idle")
+        t.base_group == "running"
             || (t.state == "interrupted" && t.reattaching)
             || has_live_agents[i]
     }).collect();
@@ -460,9 +469,9 @@ fn compute_running_via(nodes: &[GraphNode<'_>], agy_active: impl Fn(&GraphNode<'
     out
 }
 
-type GraphRow = (u32, Option<u32>, String, String, String, String, i64, bool, &'static str);
+type GraphRow = (u32, Option<u32>, String, String, String, i64, bool, &'static str);
 
-fn load_graph_rows(conn: &Connection, state_dir: &Path, now: i64) -> Result<Vec<GraphRow>> {
+fn load_graph_rows(conn: &Connection, state_dir: &Path, now: i64, parent: Option<u32>) -> Result<Vec<GraphRow>> {
     let raw = query_vec(
         conn,
         "SELECT id,parent,state,attention,provider,place,session,attempt,pid,\
@@ -471,8 +480,8 @@ fn load_graph_rows(conn: &Connection, state_dir: &Path, now: i64) -> Result<Vec<
                 (SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='panel.detached' AND json_valid(f.value) AND json_extract(f.value,'$.attempt')=tasks.attempt),\
                 (SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='pid.start'),\
                 (SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='external.session')\
-         FROM tasks ORDER BY id",
-        [],
+         FROM tasks WHERE ?1 IS NULL OR parent=?1 ORDER BY id",
+        [parent],
         |r| Ok((
             r.get::<_, u32>(0)?, r.get::<_, Option<u32>>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?,
             r.get::<_, String>(4)?, r.get::<_, String>(5)?, r.get::<_, String>(6)?, r.get::<_, u32>(7)?,
@@ -499,7 +508,7 @@ fn load_graph_rows(conn: &Connection, state_dir: &Path, now: i64) -> Result<Vec<
         let agents_val = parse_obj(agents_raw).unwrap_or_else(|| json!({}));
         let agents_open = background::live(&agents_val, now);
         let base_group = group(&state, &attention);
-        rows.push((id, parent, state, attention, provider, session, agents_open, reattaching, base_group));
+        rows.push((id, parent, state, provider, session, agents_open, reattaching, base_group));
     }
     Ok(rows)
 }
@@ -1461,22 +1470,15 @@ impl Board {
             .filter_map(|t| t.swarm.as_ref().map(|s| (t.id, crate::agy_swarm::is_active(s))))
             .collect();
         let nodes: Vec<GraphNode<'_>> = tasks.iter().map(|t| GraphNode {
-            id: t.id, parent: t.parent, state: &t.state, attention: &t.attention,
+            id: t.id, parent: t.parent, state: &t.state,
             provider: &t.provider, session: &t.session, agents_open: t.agents_open,
             reattaching: t.reattaching, base_group: t.group,
         }).collect();
-        let promoted = compute_running_via(&nodes, |n| {
+        let related = compute_running_via(&nodes, |n| {
             swarm_active_by_id.get(&n.id).copied().unwrap_or(false)
                 || crate::discover::agy_has_active_work_in(&agy_stores, n.session)
         });
-        for (t, via) in tasks.iter_mut().zip(promoted) {
-            if let Some(reason) = via {
-                t.group = "running";
-                t.running_via = Some(reason);
-            } else {
-                t.running_via = None;
-            }
-        }
+        for (t, via) in tasks.iter_mut().zip(related) { t.running_via = via; }
         let unfinished: HashSet<u32> = tasks.iter().filter(|t| t.state != "done").map(|t| t.id).collect();
         for t in &mut tasks { t.ready = !t.needs.iter().any(|n| unfinished.contains(n)); }
         if tasks.iter().any(|t| t.delegation.is_some()) {
@@ -1522,7 +1524,7 @@ impl Board {
         Ok(self.snapshot_readonly()?.tasks.iter().any(|t| match t.state.as_str() {
             "starting" | "running" => true,
             "interrupted" => pid_alive_verified(t.pid, None),
-            _ => t.group == "running",
+            _ => t.watches_agents(),
         }))
     }
 
@@ -1678,9 +1680,9 @@ impl Board {
             None
         };
         if t.group == "review" {
-            let rows = load_graph_rows(db, state, now)?;
+            let rows = load_graph_rows(db, state, now, None)?;
             let stores = agy_stores.unwrap_or_else(|| {
-                if rows.iter().any(|r| r.4 == "antigravity" && !r.5.is_empty()) {
+                if rows.iter().any(|r| r.3 == "antigravity" && !r.4.is_empty()) {
                     crate::agy_swarm::stores()
                 } else {
                     Vec::new()
@@ -1688,18 +1690,15 @@ impl Board {
             });
             let self_swarm_active = t.swarm.as_ref().is_some_and(crate::agy_swarm::is_active);
             let nodes: Vec<GraphNode<'_>> = rows.iter().map(|r| GraphNode {
-                id: r.0, parent: r.1, state: &r.2, attention: &r.3,
-                provider: &r.4, session: &r.5, agents_open: r.6,
-                reattaching: r.7, base_group: r.8,
+                id: r.0, parent: r.1, state: &r.2,
+                provider: &r.3, session: &r.4, agents_open: r.5,
+                reattaching: r.6, base_group: r.7,
             }).collect();
-            let promoted = compute_running_via(&nodes, |n| {
+            let related = compute_running_via(&nodes, |n| {
                 (n.id == t.id && self_swarm_active)
                     || crate::discover::agy_has_active_work_in(&stores, n.session)
             });
-            if let Some(Some(reason)) = rows.iter().position(|r| r.0 == t.id).and_then(|i| promoted.get(i).copied()) {
-                t.group = "running";
-                t.running_via = Some(reason);
-            }
+            t.running_via = rows.iter().zip(related).find(|(r, _)| r.0 == t.id).and_then(|(_, via)| via);
         }
         if !t.needs.is_empty() {
             t.ready = !db.prepare(&format!("SELECT EXISTS(SELECT 1 FROM tasks WHERE state<>'done' AND id IN ({}))", placeholders(t.needs.len())))?.query_row(params_from_iter(t.needs.iter()), |r| r.get::<_, bool>(0))?;
@@ -2263,21 +2262,8 @@ impl Board {
     }
     pub fn children(&self, parent: u32) -> Result<Vec<Child>> {
         let now = crate::util::time::now_i64();
-        let rows = load_graph_rows(&self.db, &self.state, now)?;
-        let nodes: Vec<GraphNode<'_>> = rows.iter().map(|r| GraphNode {
-            id: r.0, parent: r.1, state: &r.2, attention: &r.3,
-            provider: &r.4, session: &r.5, agents_open: r.6,
-            reattaching: r.7, base_group: r.8,
-        }).collect();
-        let agy_stores = if rows.iter().any(|r| r.4 == "antigravity" && !r.5.is_empty()) {
-            crate::agy_swarm::stores()
-        } else {
-            Vec::new()
-        };
-        let promoted = compute_running_via(&nodes, |n| crate::discover::agy_has_active_work_in(&agy_stores, n.session));
-        let eff_group: HashMap<u32, (String, &'static str)> = rows.iter().zip(promoted).map(|(r, via)| {
-            (r.0, (r.2.clone(), if via.is_some() { "running" } else { r.8 }))
-        }).collect();
+        let rows = load_graph_rows(&self.db, &self.state, now, Some(parent))?;
+        let eff_group: HashMap<_, _> = rows.into_iter().map(|r| (r.0, (r.2, r.7))).collect();
         let raw = query_vec(&self.db, "SELECT id,parent,title,state,line FROM tasks WHERE parent=?1 ORDER BY id", [parent],
             |r| Ok((r.get::<_, u32>(0)?, r.get::<_, Option<u32>>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?)))?;
         let kids = raw.into_iter().map(|(id, parent, title, fallback_state, line)| {
@@ -2640,13 +2626,13 @@ mod tests {
 
     fn mk_node<'a>(id: u32, parent: Option<u32>, state: &'a str, attention: &'a str, agents_open: i64, reattaching: bool) -> GraphNode<'a> {
         GraphNode {
-            id, parent, state, attention, provider: "claude", session: "s",
+            id, parent, state, provider: "claude", session: "s",
             agents_open, reattaching, base_group: group(state, attention),
         }
     }
 
     #[test]
-    fn running_via_promotes_review_families_without_promoting_other_lanes() {
+    fn running_via_describes_related_activity_on_review_cards_only() {
         // Parent review/idle + running subcard; review sibling; deep grandparent/grandchild.
         let nodes = vec![
             mk_node(1, None, "review", "", 0, false),
@@ -2663,7 +2649,7 @@ mod tests {
             vec![Some("subcards"), Some("subcards"), None, Some("parent"), None, None, None, None]
         );
 
-        // Active parent promotes review child and grandchild; done parent does NOT bridge siblings.
+        // A review child and grandchild see the active parent. Done parents do not bridge siblings.
         let nodes = vec![
             mk_node(10, None, "running", "working", 0, false),
             mk_node(11, Some(10), "review", "", 0, false),
@@ -2680,10 +2666,10 @@ mod tests {
             vec![None, Some("parent"), Some("parent"), None, None, None, Some("subcards"), None, None]
         );
 
-        // Priority: agents > subcards > parent; needs-input subcard is own_active; reattaching interrupted counts.
+        // Agents take priority over subcards. An interrupted session counts only while reattaching.
         let nodes = vec![
             mk_node(40, None, "review", "", 1, false),
-            mk_node(41, Some(40), "running", "asked", 0, false),
+            mk_node(41, Some(40), "running", "working", 0, false),
             mk_node(42, None, "review", "", 0, false),
             mk_node(43, Some(42), "interrupted", "", 0, true),
             mk_node(44, None, "review", "", 0, false),
@@ -2724,17 +2710,28 @@ mod tests {
         let snap = db.snapshot_readonly().unwrap();
         let tp = snap.tasks.iter().find(|t| t.id == parent).unwrap();
         let ts = snap.tasks.iter().find(|t| t.id == sibling).unwrap();
-        assert_eq!((tp.group, tp.running_via, tp.said.as_deref()), ("running", Some("subcards"), Some("Parent summary")));
-        assert_eq!((ts.group, ts.running_via, ts.said.as_deref()), ("running", Some("parent"), Some("Sibling summary")));
+        assert_eq!(snap.occupied, 1);
+        assert_eq!((tp.group, tp.running_via, tp.said.as_deref()), ("review", Some("subcards"), Some("Parent summary")));
+        assert_eq!((ts.group, ts.running_via, ts.said.as_deref()), ("review", Some("parent"), Some("Sibling summary")));
+        assert!(!tp.watches_agents() && !ts.watches_agents());
 
         let shown_p = db.task_readonly(parent).unwrap();
         let shown_s = db.task_readonly(sibling).unwrap();
-        assert_eq!((shown_p.group, shown_p.running_via, shown_p.said.as_deref()), ("running", Some("subcards"), Some("Parent summary")));
-        assert_eq!((shown_s.group, shown_s.running_via, shown_s.said.as_deref()), ("running", Some("parent"), Some("Sibling summary")));
+        assert_eq!((shown_p.group, shown_p.running_via, shown_p.said.as_deref()), ("review", Some("subcards"), Some("Parent summary")));
+        assert_eq!((shown_s.group, shown_s.running_via, shown_s.said.as_deref()), ("review", Some("parent"), Some("Sibling summary")));
 
         let kids = db.children(parent).unwrap();
         let ks = kids.iter().find(|k| k.id == sibling).unwrap();
-        assert_eq!(ks.group, "running");
+        assert_eq!(ks.group, "review");
+        for (attention, lane) in [("asked", "needs-input"), ("idle", "review")] {
+            db.db.execute("UPDATE tasks SET attention=?1 WHERE id=?2", params![attention, child]).unwrap();
+            let waiting = db.snapshot_readonly().unwrap();
+            assert_eq!(waiting.occupied, 1, "a live waiting session still has its slot");
+            assert!(waiting.tasks.iter().all(|t| t.running_via.is_none()));
+            assert_eq!(db.task_readonly(parent).unwrap().running_via, None);
+            assert_eq!(db.task_readonly(child).unwrap().group, lane);
+            assert_eq!(db.children(parent).unwrap().iter().find(|c| c.id == child).unwrap().group, lane);
+        }
     }
 
     #[test]

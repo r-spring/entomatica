@@ -20,6 +20,26 @@ const rows = (page) => page.evaluate(() => {
   }));
 });
 
+pageTest('a legacy family shows one worker and two reviews and exposes the guarded Finish under More', 'command=0.36.1&view=editor&layout=lanes', async (page, { sent }) => {
+  const state = await page.evaluate(() => {
+    const tasks = [
+      { id: 201, title: 'Coordinator', state: 'running', attention: 'idle', group: 'running', running_via: 'subcards', provider: 'claude', place: 'panel', session: 'coord' },
+      { id: 202, title: 'Worker', state: 'running', attention: 'working', group: 'running', parent: 201 },
+      { id: 203, title: 'Finished sibling', state: 'review', group: 'running', running_via: 'parent', parent: 201 },
+    ];
+    window.dispatchEvent(new MessageEvent('message', { data: { type: 'board', trusted: true, board: { version: 1, tasks, occupied: 2, limit: 4 } } }));
+    render();
+    const m = boardModel(mounted.look, mounted.mode);
+    return { running: m.counts.running, review: m.counts.review, open: runningNow().map((t) => t.id) };
+  });
+  assert.deepEqual(state, { running: 1, review: 2, open: ['201', '202'] });
+  const card = page.locator('.s-review[data-id="201"]').first();
+  assert.match(await card.innerText(), /Turn ended · 1 subtask active/);
+  await card.getByRole('button', { name: 'More actions for Coordinator' }).click();
+  await page.getByRole('menuitem', { name: 'Finish…', exact: true }).click();
+  assert.deepEqual((await sent('finish')).at(-1), { type: 'finish', id: 201, related: true });
+});
+
 // Linux's own fonts are wider than Segoe UI, about as wide as Verdana.
 const WIDE = 'Verdana, "DejaVu Sans", sans-serif';
 for (const [view, layout, width, font] of [['sidebar', 'lanes', 300], ['sidebar', 'lanes', 680], ['editor', 'lanes', 1200], ['editor', 'control', 1000], ['editor', 'control', 1600],

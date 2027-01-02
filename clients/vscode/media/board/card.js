@@ -137,9 +137,7 @@ const backgroundFacts = (t) => {
   if (heldForWork(t)) return ["Still in Running", t.background ? el("span", { text: backgroundSentences(t.background, waitsWords(t)), data: backgroundData(t, "sentences") }) : `Its turn ended, and it is ${waitsLower(waitsWords(t))}.`, "Why it is still in Running: its turn ended with work still running. Nothing here stops it or moves it."];
   const why = typeof runningWhyOf === "function" ? runningWhyOf(t) : null;
   if (!why) return null;
-  const text = why.kind === "parent" ? "Its turn ended, and its parent task is still active, so it stays in Running."
-    : `Its turn ended, and ${runningWhyWords(why).toLowerCase()} keep it in Running.`;
-  return ["Still in Running", text, "Why it is still in Running: active related work or subagents are still running. Nothing here stops it or moves it."];
+  return ["Related work", runningWhyWords(why), "This turn has ended. Check the related work before finishing this task."];
 };
 
 const limitText = (t) => (typeof detailOf(t)?.limit?.text === "string" ? detailOf(t).limit.text.trim() : "");
@@ -168,20 +166,20 @@ function statusLine(t) {
     return line("err", t.exitCode == null ? "It could not start, or ended without an exit code" : `Ended with exit code ${t.exitCode}`);
   }
   if (closingNow(t)) return line("plain", "Its terminal was closed: ending its program…", "Its terminal was closed. The command ends its program and what it started, and the task moves to Review within a few seconds.");
+  if (columnOf(t) === "review") {
+    const why = typeof runningWhyOf === "function" && runningWhyOf(t);
+    const note = why ? ` · ${runningWhyWords(why)}` : "";
+    return line("plain", (why ? "Turn ended" : said || "Turn ended") + note, (t.line || "Turn ended") + note);
+  }
   if (isRunning(t)) {
     if (t.ticket) return line("warn", `Waiting for ${t.place === "panel" ? panelName(t) : "its panel"} to open it`);
     if (t.attention === "asked") return line("warn", said || "Waiting for your answer", t.line || "Waiting for your answer");
     if (heldForWork(t)) return backgroundLine(t);
-    const why = typeof runningWhyOf === "function" ? runningWhyOf(t) : null;
-    if (why) { const text = runningWhyWords(why); return line("live", text, t.line ? `${text}. Last said: ${t.line}` : text); }
     if (t.attention === "idle") return line("plain", said || "Turn ended", t.line || "Turn ended");
     if (t.state === "starting") return line("plain", "Starting…");
     if (said) return { ...line("live", said, t.line), at: t.updatedAt };
     return t.held || renderOwnSet.has(t.id) ? line("live", "Working") : line("plain", t.place === "panel" ? `Running in ${panelName(t)}` : "Running in a terminal outside this window");
   }
-  const why = typeof runningWhyOf === "function" ? runningWhyOf(t) : null;
-  if (why) { const text = runningWhyWords(why); return line("live", text, t.line ? `${text}. Last said: ${t.line}` : text); }
-  if (columnOf(t) === "review") return line("plain", said || "Turn ended", t.line || "Turn ended");
   if (scheduledNow(t)) {
     const w = scheduleWords(t), held = scheduleHeldWhy(t), also = waiting(t) ? ` · waits for ${numbered(waitsFor(t))}` : "";
     if (held) return line("warn", `${w} · waits for your Start`, `Its time has come, but ${held} It waits for your Start, and its schedule is kept.`);
@@ -240,7 +238,7 @@ function resumeHint(t) {
 const grading = () => state.longHorizon === true && state.horizon?.auto === true && state.horizon?.grading === true;
 function cardActions(t, full) {
   const main = [], card = [], rest = [], asks = isRunning(t) && t.attention === "asked", lead = asks ? "b-pri" : "b-sec";
-  const inReview = columnOf(t) === "review", needsYou = columnOf(t) === "needs-input", promoted = typeof runningWhyOf === "function" && !!runningWhyOf(t), stage = finishing() && state.finishing?.[t.id];
+  const inReview = columnOf(t) === "review", needsYou = columnOf(t) === "needs-input", related = typeof runningWhyOf === "function" && !!runningWhyOf(t), stage = finishing() && state.finishing?.[t.id];
   const act = (label, type, title, kind = "b-sec", ic, extra) => taskAction(t, label, type, title, kind, ic, extra);
   const resume = (kind = "b-sec") => { const b = act("Resume", "resume", stage ? "Not while its Finish is under way" : resumeHint(t), kind); b.disabled = !!stage; return b; };
 
@@ -265,7 +263,7 @@ function cardActions(t, full) {
     if (t.place === "panel" && t.sessionId) main.push(act("Open panel", "show", `Show this conversation in ${panelName(t)}`, lead));
   } else if (t.state === "failed") main.push(resume("b-pri"));
   else if (t.state === "review" || t.state === "done") {
-    if ((inReview || (promoted && t.state === "review")) && t.place === "panel" && t.sessionId) main.push(act("Open panel", "show", t.provider === "grok"
+    if (inReview && t.place === "panel" && t.sessionId) main.push(act("Open panel", "show", t.provider === "grok"
       ? "Open Grok’s panel, at the conversation it has in front. Resume opens this one again."
       : `Open this conversation in ${panelName(t)}, to read it or to write to it. Nothing is sent.`));
     main.push(resume());
@@ -282,12 +280,12 @@ function cardActions(t, full) {
   if (stage) main[inReview ? "push" : "unshift"](act("Finishing…", "finish", `Finish in progress: ${stage}. Click to show what it says.`, "b-pri", "spin"));
   else if (pendingFin) main.push(act("Cancel auto-finish", "cancelPendingFinish", "Stop waiting to automatically finish this card once its conflicts are committed", "b-sec", "stop"));
   else if (finishing() && (needsYou || inReview)) {
-    const push = finishPush(), fin = act(t.isolated && push === "ask" ? "Finish…" : "Finish", "finish", (asks ? "Its question is left unanswered. " : "") + (!t.isolated
+    const push = finishPush(), fin = act(related || (t.isolated && push === "ask") ? "Finish…" : "Finish", "finish", (related ? "Related work is active. You confirm first. " : asks ? "Its question is left unanswered. " : "") + (!t.isolated
       ? "End its session, close its panel and mark it done. It worked in the project folder, so nothing is merged or pushed."
       : `End its session and close its panel, commit its work, merge it once its checks pass${push === "push" ? ", push" : ""}${pruneWorktreeOnFinish() ? ", remove its folder and branch" : ""} and mark it done.${push === "local" ? " Nothing is pushed." : push === "ask" ? " You choose first whether to push." : ""}`),
-      needsYou ? "b-sec" : "b-pri", "done");
-    main.push(fin);
-  } else if (finishing() && !promoted && t.isolated && !inSession(t) && (branch === true || (branch === undefined && t.runs >= 1 && t.state !== "done"))) {
+      needsYou || related ? "b-sec" : "b-pri", "done", related ? { related: true } : undefined);
+    (related ? rest : main).push(fin);
+  } else if (finishing() && t.isolated && !inSession(t) && (branch === true || (branch === undefined && t.runs >= 1 && t.state !== "done"))) {
     card.push(act("Finish…", "finish", "Commit its work, merge it once its checks pass and mark it done. You confirm first, and choose whether to push."));
   }
 
@@ -295,9 +293,7 @@ function cardActions(t, full) {
   const canReview = commandAtLeast("0.21.0") && t.isolated && t.runs >= 1 && !(c && c.has_branch === false);
   const pushAll = (list) => { for (const [on, dest, make] of list) if (on) dest.push(make()); };
   pushAll([
-    [finishing() && promoted && !stage && !pendingFin && (t.state === "review" || t.attention === "idle"), rest,
-      () => act(t.isolated && finishPush() === "ask" ? "Finish…" : "Finish", "finish", "Finish this task now even though related subtasks or subagents are still active.", "b-sec", "done")],
-    [t.state === "review" || (stopsAnywhere() && (t.state === "queued" || t.state === "failed")), onlyDone && !confirms && !promoted ? main : rest,
+    [t.state === "review" || (stopsAnywhere() && (t.state === "queued" || t.state === "failed")), onlyDone && !confirms && !related ? main : rest,
       () => act(confirms ? "Mark done…" : "Mark done", "done", `Change its status to Done and nothing else. Nothing is committed, merged, deleted or published${t.isolated ? ", and its folder and branch stay" : ""}.${confirms ? " You confirm first." : ""}`, onlyDone && !confirms ? "b-pri" : "b-sec", "done")],
     [carryOn && limited && !inReview, main, () => carryOn],
     [carryOn && !limited && partOn("act.carryOn"), rest, () => asPart("act.carryOn", carryOn)],
@@ -383,7 +379,7 @@ document.addEventListener("keydown", (e) => { if (!e.defaultPrevented && !e.ctrl
 // ---- Chips, summaries, watches, delivery & nowBlocks --------------------------------------------
 const QUIET_FLAGS = new Set(["quiet", "quiet_severe", "unstarted"]);
 function quietSince(t) {
-  if (!QUIET_FLAGS.has(t.flag) || !isRunning(t) || t.ticket || t.attention === "asked" || heldForWork(t) || (typeof runningWhyOf === "function" && runningWhyOf(t))) return 0;
+  if (!QUIET_FLAGS.has(t.flag) || !isRunning(t) || t.ticket || t.attention === "asked" || t.attention === "idle" || heldForWork(t)) return 0;
   return t.updatedAt || 0;
 }
 const quietWhy = (t) => (t.beganAt ? "Nothing reported since then. A long tool call can be this quiet." : "No word from the session since it started. It may be waiting at a question of its own: look at its terminal.");

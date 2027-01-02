@@ -61,10 +61,10 @@ function createUsageAccountsMethods(rt) {
           const fewer = 'Only when I ask', every = minutes === 1 ? 'every minute' : `every ${minutes} minutes`;
           this.telling = (async () => {
             const ans = await vscode.window.showInformationMessage(`Entomatica asks each sign-in's own program how much is used, ${every} while a board is open. No prompt is sent and no model is called.`, fewer, 'OK');
-            if (ans === undefined) return; // closed without an answer: it is asked again in the next window
+            if (ans === undefined || this.gone) return; // closed without an answer: it is asked again in the next window
             await this.context.globalState.update('usageReadingTold', true);
-            if (ans === fewer) await vscode.workspace.getConfiguration('entomatica').update('usage.refreshMinutes', 0, vscode.ConfigurationTarget.Global);
-            if (this.state) this.setState();
+            if (!this.gone && ans === fewer) await vscode.workspace.getConfiguration('entomatica').update('usage.refreshMinutes', 0, vscode.ConfigurationTarget.Global);
+            if (!this.gone && this.state) this.setState();
           })().finally(() => { this.telling = undefined; });
         }
         ask();
@@ -75,19 +75,25 @@ function createUsageAccountsMethods(rt) {
 
     readAtRuns(before, after) {
       if (!Array.isArray(before?.tasks) || !Array.isArray(after?.tasks) || !this.has('scheduling') || !this.readingAllowed() || !this.on()) return;
-      const was = new Map(before.tasks.filter((t) => t && positive(t.id)).map((t) => [t.id, t.state]));
+      const was = new Map(before.tasks.filter((t) => t && positive(t.id)).map((t) => [t.id, t]));
       for (const t of after.tasks) {
-        if (!t || !positive(t.id) || !Object.hasOwn(PROVIDERS, t.provider) || !was.has(t.id) || (was.get(t.id) === 'running') === (t.state === 'running')) continue;
-        const account = typeof t.account === 'string' && RE.account.test(t.account) ? t.account : '', key = `${t.provider}:${account}`;
+        const prev = t && was.get(t.id);
+        if (!prev || (prev.state === 'running') === (t.state === 'running')) continue;
+        // A requeued task can already have a different account from the run that just ended.
+        const signIn = signInOf(t.state === 'running' ? t : prev);
+        if (!signIn) continue;
+        const key = `${signIn.provider}:${signIn.account}`;
         if (Date.now() - (this.runReads.get(key) || 0) < 60000) continue;
         this.runReads.delete(key);
         this.runReads.set(key, Date.now());
         while (this.runReads.size > MAX_RUN_READS) this.runReads.delete(this.runReads.keys().next().value);
-        this.syncSignIns({ provider: t.provider, account, fresh: 60, quiet: true, wait: true });
+        this.syncSignIns({ ...signIn, fresh: 60, quiet: true, wait: true });
       }
     },
 
-    async syncSignIns({ provider, account = '', fresh, quiet = false, wait = false } = {}) {
+    // An omitted account means every sign-in of this provider. An empty name means its own sign-in.
+    async syncSignIns({ provider, account, fresh, quiet = false, wait = false } = {}) {
+      if (this.gone) return;
       if (this.syncing) {
         const req = { provider, account, ...(fresh !== undefined ? { fresh } : {}), ...(quiet ? { quiet } : {}) };
         if (!wait && syncCoveredBy(this.syncActive, req)) {
@@ -111,26 +117,35 @@ function createUsageAccountsMethods(rt) {
       }
       const root = this.root(), cli = cliPath();
       if (!root || !cli || !this.on()) return;
-      const args = ['--project', root, 'account', 'sync', ...(provider ? ['--provider', provider] : []), ...(provider && account ? ['--account', account] : []), ...(fresh !== undefined ? ['--fresh', String(fresh)] : [])];
+      const args = ['--project', root, 'account', 'sync', ...(provider ? ['--provider', provider] : []), ...(provider && account !== undefined ? ['--account', account] : []), ...(fresh !== undefined ? ['--fresh', String(fresh)] : [])];
       this.syncing = true; this.syncActive = { provider, account, ...(fresh !== undefined ? { fresh } : {}), quiet }; this.post({ type: 'usageBusy', busy: true });
       try {
         const out = await exec(cli, args, MS.usage);
+        if (this.gone) return;
         if (!out.ok && !(this.syncActive ? this.syncActive.quiet : quiet)) this.warn((/^Command failed/.test(out.error) ? '' : out.error) || 'none of the accounts asked could be read. The Accounts list says why for each one.');
         if (this.feed) this.ask({ type: 'wake' });
         else if (this.has('signing')) {
           const res = await this.cliJson(['account', 'usage', '--json'], { kind: 'array', quiet: true });
+          if (this.gone) return;
           if (res.ok) { this.usage = res.data; this.post({ type: 'usage', usage: res.data }); }
         }
-      } finally { this.syncing = false; this.syncActive = null; this.post({ type: 'usageBusy', busy: false }); }
+      } finally {
+        this.syncing = false; this.syncActive = null;
+        if (this.gone) this.syncQueue.length = 0;
+        else this.post({ type: 'usageBusy', busy: false });
+      }
       if (!quiet || !this.models || Date.now() - (this.modelsReadAt || 0) >= MS.modelsAgain) this.readModels();
       const next = this.syncQueue.shift();
       if (next) await this.syncSignIns({ ...next, wait: true });
     },
 
     async refreshSignIns(m) {
-      let w = { provider: undefined, account: '' };
-      if (m && m.provider !== undefined && m.provider !== '') { if (!(w = signInOf(m))) return; }
-      else if (m && m.account) return;
+      let w = {};
+      if (m && m.provider !== undefined && m.provider !== '') {
+        const row = signInOf(m);
+        if (!row || m.account === null) return;
+        w = m.account === undefined ? { provider: row.provider } : row;
+      } else if (m && m.account !== undefined) return;
       if (this.guard(VER.signing, 'Refresh')) await this.syncSignIns(w);
     },
 

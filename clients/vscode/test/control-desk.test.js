@@ -192,7 +192,7 @@ test('Control Desk: podKids shows active subtasks by default, all when expanded,
   assert.deepEqual(ctx.podKids('1', kids).map((k) => k.id), ['2'], 'collapsed keeps only needs-input');
 });
 
-// Running promotion across parent/subcard hierarchies and BoardAgents.
+// Separate activity elsewhere in the family from a task's own state.
 {
   const boardDir = here('media', 'board');
   const readBoard = (rel) => fs.readFileSync(path.join(boardDir, rel), 'utf8').replace(/\r\n/g, '\n');
@@ -251,17 +251,20 @@ test('Control Desk: podKids shows active subtasks by default, all when expanded,
     return ctx;
   };
 
-  test('adaptTask hydrates running_via and preserves reply on promoted cards', () => {
+  test('the host and page keep replies in Review even on old commands that promote related work', () => {
+    const { laneOf } = require('../host/helpers');
     const coreSrc = readBoard('core.js');
     const ctx = vm.createContext({ Map, Set, Array, Number, String, Boolean, Object, Math, JSON, Date, timelines: new Map(), adapted: new Map(), globalThis: {} });
     vm.runInContext(extract(coreSrc, 'const swarmSig =') + '\n' + coreSrc.slice(coreSrc.indexOf('const LANE_OF_STATE ='), coreSrc.indexOf('function takeBoard(')), ctx);
     const t = ctx.adaptTask({ id: 10, title: 'Coord', state: 'review', group: 'running', running_via: 'agents', provider: 'antigravity', place: 'panel', line: 'Waiting for workers', said: 'Initial plan done', updated: 50 });
-    assert.deepEqual([t.status, t.runningVia, t.reply], ['running', 'agents', 'Initial plan done']);
+    assert.deepEqual([laneOf(t._raw), t.status, t.runningVia, t.reply], ['review', 'review', 'agents', 'Initial plan done']);
     const idle = ctx.adaptTask({ id: 11, title: 'Idle Coord', state: 'running', attention: 'idle', group: 'running', running_via: 'subcards', provider: 'antigravity', place: 'panel', line: 'Paused', said: 'Handed off', updated: 60 });
-    assert.deepEqual([idle.status, idle.runningVia, idle.reply], ['running', 'subcards', 'Handed off']);
+    assert.deepEqual([laneOf(idle._raw), idle.status, idle.runningVia, idle.reply], ['review', 'review', 'subcards', 'Handed off']);
+    const asked = ctx.adaptTask({ ...idle._raw, attention: 'asked' });
+    assert.deepEqual([laneOf(asked._raw), asked.status, asked.reply], ['needs', 'needs-input', '']);
   });
 
-  test('computeRunningWhy promotes review parent/subcard, keeps live presentation, and preserves done/needs-input/queued boundaries', () => {
+  test('a working subtask adds context while its parent and sibling remain in Review', () => {
     const ctx = loadHelpers();
     const tasks = [
       task('1', { status: 'review', state: 'review', flag: 'quiet' }),
@@ -278,36 +281,36 @@ test('Control Desk: podKids shows active subtasks by default, all when expanded,
     const why = ctx.computeRunningWhy(tasks, null, () => 0);
     ctx.renderRunningWhy = why;
     assert.deepEqual(plain(why.get('1')), { kind: 'subcards', count: 1 });
-    assert.equal(ctx.columnOf(tasks[0]), 'running');
-    assert.equal(ctx.isEffectivelyRunning(tasks[0]), true);
-    assert.equal(ctx.statusLine(tasks[0]).kind, 'live');
-    assert.equal(ctx.statusLine(tasks[0]).text, '1 subtask running');
-    assert.equal(ctx.cardHeadEl(tasks[0]).kids[0].kids[1].form, 'live');
+    assert.equal(ctx.columnOf(tasks[0]), 'review');
+    assert.equal(ctx.isEffectivelyRunning(tasks[0]), false);
+    assert.equal(ctx.statusLine(tasks[0]).kind, 'plain');
+    assert.equal(ctx.statusLine(tasks[0]).text, 'Turn ended · 1 subtask active');
+    assert.equal(ctx.cardHeadEl(tasks[0]).kids[0].kids[1].form, 'review');
     assert.equal(ctx.quietSince(task('1', { state: 'running', attention: 'idle', flag: 'quiet' })), 0);
-    assert.equal(ctx.runWord(task('1', { state: 'running', attention: 'idle' })), '1 subtask running');
-    assert.match(ctx.backgroundFacts(tasks[0])[1], /1 subtask running keep it in Running/);
+    assert.equal(ctx.runWord(task('1', { state: 'running', attention: 'idle' })), 'Turn ended · 1 subtask active');
+    assert.equal(ctx.backgroundFacts(tasks[0])[1], '1 subtask active');
     assert.deepEqual(plain(why.get('3')), { kind: 'parent' });
-    assert.equal(ctx.columnOf(tasks[2]), 'running');
-    assert.equal(ctx.statusLine(tasks[2]).text, 'Parent task running');
+    assert.equal(ctx.columnOf(tasks[2]), 'review');
+    assert.equal(ctx.statusLine(tasks[2]).text, 'Turn ended · Related task active');
     assert.deepEqual([ctx.columnOf(tasks[3]), ctx.columnOf(tasks[4]), ctx.columnOf(tasks[5])], ['needs-input', 'queued', 'done']);
     assert.equal(why.has('8'), false);
     assert.equal(ctx.columnOf(tasks[7]), 'review');
     assert.deepEqual([why.has('9'), why.has('10')], [false, false]);
   });
 
-  test('Antigravity BoardAgents running flips review card to running and back cleanly once agents complete', () => {
+  test('agent activity is shown and cleared independently of an idle session’s Review status', () => {
     const ctx = loadHelpers();
     const coord = task('1', { status: 'review', state: 'running', attention: 'idle' });
     ctx.renderRunningWhy = ctx.computeRunningWhy([coord], null, (id) => (id === '1' ? 2 : 0));
-    assert.equal(ctx.columnOf(coord), 'running');
-    assert.deepEqual(plain(ctx.statusLine(coord)), { kind: 'live', text: '2 agents running', title: '2 agents running. Last said: Last reply text' });
-    assert.equal(ctx.runWord(coord), '2 agents running');
-    assert.equal(ctx.turnEnded(coord), false);
+    assert.equal(ctx.columnOf(coord), 'review');
+    assert.deepEqual(plain(ctx.statusLine(coord)), { kind: 'plain', text: 'Turn ended · 2 subagents running', title: 'Last reply text · 2 subagents running' });
+    assert.equal(ctx.runWord(coord), 'Turn ended · 2 subagents running');
+    assert.equal(ctx.turnEnded(coord), true);
     ctx.renderRunningWhy = ctx.computeRunningWhy([coord], null, () => 0);
     assert.deepEqual([ctx.columnOf(coord), ctx.statusLine(coord).kind, ctx.runWord(coord), ctx.turnEnded(coord)], ['review', 'plain', 'Turn ended', true]);
   });
 
-  test('Control Desk pod root renders s-running and counts effectively running members when root is idle with active subcard', () => {
+  test('Control Desk counts only the working member of a family with an idle root', () => {
     const controlSrc = readBoard('looks/control.js');
     const root = task('1', { status: 'review', state: 'review' }), kid = task('2', { parentId: '1', status: 'running', state: 'running', attention: 'working' });
     const helperCtx = loadHelpers(), why = helperCtx.computeRunningWhy([root, kid], null, () => 0);
@@ -323,7 +326,7 @@ test('Control Desk: podKids shows active subtasks by default, all when expanded,
       Map, Set, Array, Number, String, Boolean, Object, Math, JSON, Date,
       document: { createElement: () => ({}) }, registerLook: () => {}, boardUi: { sel: null, subtasks: {} },
       STATUS_INFO: { 'needs-input': { cls: 's-needs', word: 'Needs you' }, running: { cls: 's-running', word: 'Running' }, review: { cls: 's-review', word: 'Review' }, queued: { cls: 's-queued', word: 'Queued' }, done: { cls: 's-done', word: 'Done' } },
-      columnOf: (t) => (why.has(t.id) ? 'running' : t.status), isEffectivelyRunning: (t) => (why.has(t.id) ? true : t.status === 'running'),
+      columnOf: helperCtx.columnOf, isEffectivelyRunning: helperCtx.isEffectivelyRunning,
       runningWhyOf: (t) => why.get(t.id) || null, providerKey: (t) => t.provider || 'antigravity', providerLabel: () => 'Antigravity',
       modelName: () => '', effortName: (_p, e) => e, permissionAbout: () => '', permissionName: (_p, p) => p,
       noticeChips: () => [], modeMarks: () => [], asPart: (_k, n) => n, el: madeNode,
@@ -347,9 +350,9 @@ test('Control Desk: podKids shows active subtasks by default, all when expanded,
       controlSrc.slice(start, end), 'globalThis.cardOrPodEl = cardOrPodEl;',
     ].join('\n'), ctx);
     const pod = ctx.cardOrPodEl(root, [kid]);
-    assert.match(pod.props.cls, /\bcd-pod\b.*\bs-running\b/);
-    assert.equal(pod.props.data.status, 'running');
-    assert.equal(findByCls(pod, 'cd-pod-track').props.title, '0 of 2 done · 2 running');
-    assert.equal(findByCls(pod, 'cd-line').props.text, '1 subtask running');
+    assert.match(pod.props.cls, /\bcd-pod\b.*\bs-review\b/);
+    assert.equal(pod.props.data.status, 'review');
+    assert.equal(findByCls(pod, 'cd-pod-track').props.title, '0 of 2 done · 1 running');
+    assert.equal(findByCls(pod, 'cd-line').props.text, 'Turn ended · 1 subtask active');
   });
 }

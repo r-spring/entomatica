@@ -449,7 +449,10 @@ function adaptTask(raw) {
   const rSig = rawHash(raw), sig = `${rSig}|${evSig}${sw ? `|${sw}` : ""}`;
   if (prev && prev._sig === sig) { prev._raw = raw; return prev; }
   const running = raw.state === "running" || raw.state === "starting";
-  const status = LANES.includes(raw.group) ? raw.group : LANE_OF_STATE[raw.state] || "queued";
+  // Older commands grouped a finished turn under Running when a relative was active.
+  const status = running && raw.attention === "asked" ? "needs-input"
+    : raw.state === "review" || (running && raw.attention === "idle") ? "review"
+    : LANES.includes(raw.group) ? raw.group : LANE_OF_STATE[raw.state] || "queued";
   const line = typeof raw.line === "string" ? raw.line : "", updated = toMs(raw.updated), turned = toMs(raw.turned), said = trimStr(raw.said);
   const t = {
     id, n: raw.id, title: raw.title || "Task " + id, status, state: raw.state, attention: raw.attention || "",
@@ -472,7 +475,7 @@ function adaptTask(raw) {
     said, grade: raw.grade === "pass" || raw.grade === "fail" ? raw.grade : "", goalMode: raw.goal_mode === true, swarmMode: raw.swarm_mode === true, swarm,
     runningVia: typeof raw.running_via === "string" ? raw.running_via : "",
     agyOrchestrator: raw.agy_orchestrator && typeof raw.agy_orchestrator === "object" && !Array.isArray(raw.agy_orchestrator) ? raw.agy_orchestrator : null,
-    reply: ((running ? raw.attention === "idle" : status === "review" || status === "done") || (typeof raw.running_via === "string" && !!raw.running_via) || raw.state === "review") ? said || line : "",
+    reply: status === "review" || status === "done" ? said || line : "",
     doing: running && raw.attention !== "idle" && line ? { text: line, at: updated } : null,
     timeline: list, lastEventAt: tail ? tail.t : 0, _raw: raw, _rawSig: rSig, _evSig: evSig, _sig: sig,
   };

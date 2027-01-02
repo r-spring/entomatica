@@ -58,7 +58,15 @@ function createFinishMethods(rt) {
       if (!task || !this.guard(VER.finishing, 'Finish')) return;
       if (this.finishingIds.has(id)) return this.finishOutput().show(true);
       const review = ['review', 'needs'].includes(laneOf(task)), wanted = this.finishPush();
+      const related = task.running_via || opts.related;
+      const caution = 'Related tasks or subagents are still active. Finishing may interrupt their work.';
       if (review && (wanted !== 'ask' || !task.isolated)) {
+        if (related) {
+          const effect = task.isolated ? `Finish will end this session, commit and merge the changes after checks pass${wanted === 'push' ? ', then push' : ''}.` : 'Finish will end this session and mark the task done.';
+          if (!await this.confirmModal(`Finish #${id} while related work is active?`, [caution, effect], 'Finish anyway')) return;
+          const current = this.task(id);
+          if (!current || current.attempt !== task.attempt || current.state !== task.state || current.attention !== task.attention || current.isolated !== task.isolated) return this.warn('The task changed. Review it before finishing.');
+        }
         const verdict = await this.askGrade(task, opts.verdict);
         return verdict === undefined ? undefined : this.finishReview(id, { push: wanted === 'push', verdict });
       }
@@ -67,6 +75,7 @@ function createFinishMethods(rt) {
       const streams = review || this.has('finishVerbose'), checks = Array.isArray(this.details.get(id)?.checks) ? this.details.get(id).checks.length : 0;
       const [yes, push, passBtn, missBtn] = ['Finish, no push', 'Finish and push', 'Finish \u00b7 Pass', 'Finish \u00b7 Miss'];
       const detail = [
+        ...(related ? [caution, ''] : []),
         ...(IN_SESSION.includes(task.state) ? ['Its session is ended and its panel closed first.', ''] : []),
         streams ? 'What it says is in the output channel Entomatica: Finish. It:' : 'In a terminal you can watch, it:',
         '\u2022 commits what is not committed in the task\u2019s folder',

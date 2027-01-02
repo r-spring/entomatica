@@ -49,7 +49,7 @@ function createBoardHtmlMethods(rt) {
       if (want('prList')) send(this.prCache ? this.prListMessage() : { type: 'prConfig', refreshSeconds: this.prRefreshSeconds() });
       if (want('prefs')) send({ type: 'prefs', prefs: this.prefs });
       if (want('look')) send({ type: 'look', look: this.look || {} });
-      if (want('accounts')) send({ type: 'accounts', accounts: this.accounts });
+      if (want('accounts')) send({ type: 'accounts', accounts: this.accounts, ...(this.accountsError ? { error: this.accountsError } : {}) });
       for (const [k, v] of [['limits', this.limits], ['usage', this.usage], ['prompts', this.prompts], ['horizon', this.horizonStatus]]) if (want(k) && v) send({ type: k, [k]: v });
       if (want('chat') && this.chatMessages) send({ type: 'chat', messages: this.chatMessages });
       if (greet ? this.syncing : flush) send({ type: 'usageBusy', busy: this.syncing });

@@ -1182,10 +1182,7 @@ fn cmd_show(db: &mut Board, args: &[OsString]) -> Result<()> {
             if let Ok((cursor, moved)) = transcripts::TranscriptCursor::resume(facts.get(session::TRANSCRIPT_READER).map(String::as_str), &path, kind) {
                 if moved { let _ = db.set_fact(id, session::TRANSCRIPT_READER, &serde_json::to_string(&cursor)?); }
                 cursor.fill_card(&mut more);
-                let live = matches!(task.state.as_str(), "starting" | "running" | "interrupted")
-                    || task.group == "running"
-                    || task.swarm.as_ref().is_some_and(crate::agy_swarm::is_active);
-                more["subagents"] = Value::Array(agents::list(db, id, live));
+                more["subagents"] = Value::Array(agents::list(db, id, task.watches_agents()));
             }
         }
         if task.state == "running" {

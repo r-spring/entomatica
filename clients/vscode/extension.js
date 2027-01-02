@@ -342,7 +342,7 @@ class Client {
     Object.assign(this, {
       board: undefined, command: '', dueAsked: new Set(), dueRunning: new Set(), taskById: new Map(), taskByIdBoard: undefined, trusted: false, events: [], prefs: {}, policySynced: new Map(), look: undefined, lookStable: '', accounts: [],
       screens: new Map(), details: new Map(), conflicts: null, conflictsPending: false, conflictsTimer: undefined, conflictsSig: '', agents: new Map(), swarms: new Map(), foldedWorkers: new Set(), processes: new Map(), prompts: undefined, models: undefined, modelsReadAt: 0,
-      modelAsks: new Map(), modelFails: new Map(), limits: undefined, usage: undefined, moved: new Set(),
+      modelAsks: new Map(), modelFails: new Map(), limits: undefined, usage: undefined, accountsError: '', moved: new Set(),
       pendingMoves: new Map(), pendingFinishes: new Map(), horizonStatus: undefined, closing: new Map(), scheduleTimer: undefined,
       reconcileTimer: undefined, agyFollow: undefined, followingPanels: false, followPanelsAgain: false,
       syncingTabs: false, lastAgySyncAt: 0, lastDiscoverCliAt: 0, reloadResumeChecked: false, reloadResumeQueue: null,
@@ -683,7 +683,7 @@ const MESSAGE_HANDLERS = {
   create(m) { return this.create(positive(m.limit)); },
   showFinishOutput() { this.finishOutput().show(true); },
   edit(m, w, id) { return id ? this.edit(id, m.changes, w) : undefined; },
-  finish(m, _, id) { return id ? this.finishTask(id, { verdict: m.verdict }) : undefined; },
+  finish(m, _, id) { return id ? this.finishTask(id, { verdict: m.verdict, related: m.related === true }) : undefined; },
   async finishLocal(m, _, id) {
     const task = id && this.task(id), verdict = task && !this.finishingIds.has(id) ? await this.askGrade(task, m.verdict) : '';
     return task && verdict !== undefined ? this.finishReview(id, { push: false, verdict }) : undefined;

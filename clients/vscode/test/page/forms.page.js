@@ -35,6 +35,14 @@ pageTest('Add and restore stay visible above a long list and account buttons tar
   assert.deepEqual((await sent('accountAdd')).at(-1), { type: 'accountAdd', provider: 'codex' });
   assert.equal((await sent('accountRestore')).length, 1);
   const work = box.locator('.account').filter({ hasText: 'work@example.com' });
+  await work.getByRole('button', { name: 'Refresh usage' }).click();
+  await box.locator('.account[data-provider="codex"]').filter({ hasText: 'you@example.com' }).getByRole('button', { name: 'Refresh usage' }).click();
+  await box.locator('header').getByRole('button', { name: 'Refresh', exact: true }).click();
+  assert.deepEqual(await sent('accountSync'), [
+    { type: 'accountSync', provider: 'claude', account: 'work' },
+    { type: 'accountSync', provider: 'codex', account: '' },
+    { type: 'accountSync' },
+  ]);
   await work.getByRole('button', { name: 'Remove', exact: true }).click();
   assert.deepEqual((await sent('accountRemove')).at(-1), { type: 'accountRemove', provider: 'claude', account: 'work' });
   const home = box.locator('.account').filter({ hasText: 'Signed out' });
@@ -46,6 +54,8 @@ pageTest('Add and restore stay visible above a long list and account buttons tar
   assert.ok(await box.locator('.ac-privacy').isVisible());
   await page.evaluate(() => savePart('acct.note', false));
   assert.ok(await box.locator('.ac-privacy').isHidden());
+  await page.evaluate(() => savePart('acct.refresh', false));
+  assert.equal(await box.getByRole('button', { name: 'Refresh usage' }).count(), 0);
   assert.ok(await visible());
 }, { width: 360, height: 680 });
 

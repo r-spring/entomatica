@@ -183,17 +183,39 @@ test('Resume is never dead: with no slot it queues, and Finish says what the boa
   assert.match(page()({ state: 'review' }).tip('Finish'), /nothing is merged or pushed/);
 });
 
-test('when promoted to Running, Finish leaves the primary row and stays accessible under More without duplicating', () => {
-  const promoted = page({ set: { runningWhyOf: (t) => (t.id === '1' ? { kind: 'subcards', count: 1 } : null), columnOf: () => 'running' } });
+test('when related work is active, Finish stays under More without duplicating or hiding Resume', () => {
+  const related = page({ set: { runningWhyOf: (t) => (t.id === '1' ? { kind: 'subcards', count: 1 } : null), columnOf: () => 'review' } });
   const panel = { place: 'panel', sessionId: 'session-7', isolated: true };
-  const fromReview = promoted({ state: 'review', ...panel });
+  const fromReview = related({ state: 'review', ...panel });
   assert.deepEqual(fromReview.main, ['Open panel', 'Resume']);
-  assert.equal(fromReview.more.filter((l) => l === 'Finish').length, 1);
-  const fromIdle = promoted({ state: 'running', attention: 'idle', ...panel });
-  assert.deepEqual(fromIdle.main, ['Open panel']);
-  assert.equal(fromIdle.more.filter((l) => l === 'Finish').length, 1);
-  const askPush = page({ set: { push: 'ask', runningWhyOf: () => ({ kind: 'agents', count: 2 }), columnOf: () => 'running' } });
+  assert.equal(fromReview.more.filter((l) => l === 'Finish…').length, 1);
+  assert.match(fromReview.tip('Finish…'), /Related work is active/);
+  const fromIdle = related({ state: 'running', attention: 'idle', ...panel });
+  assert.deepEqual(fromIdle.main, ['Open panel', 'Resume']);
+  assert.equal(fromIdle.more.filter((l) => l === 'Finish…').length, 1);
+  const askPush = page({ set: { push: 'ask', runningWhyOf: () => ({ kind: 'agents', count: 2 }), columnOf: () => 'review' } });
   const asked = askPush({ state: 'review', isolated: true });
   assert.ok(!asked.main.some((l) => l.startsWith('Finish')));
   assert.deepEqual(asked.more.filter((l) => l.startsWith('Finish')), ['Finish…']);
+});
+
+test('Finish confirms related work and never finishes a changed attempt', async () => {
+  const { createFinishMethods } = require('../host/finish');
+  let task = { id: 7, attempt: 1, state: 'review', group: 'running', running_via: 'subcards', isolated: true };
+  let answer = false, asked = 0, finished = 0;
+  const client = {
+    ...createFinishMethods({}), prefs: {}, finishingIds: new Set(), task: () => task, guard: () => true,
+    async confirmModal(title, detail) { asked++; assert.match(title, /related work/); assert.match(detail.join(' '), /push/); return answer; },
+    askGrade: () => '', finishReview: () => { finished++; }, warn: (text) => assert.match(text, /changed/),
+  };
+  await client.finishTask(7);
+  assert.equal(finished, 0);
+  answer = true;
+  const pending = client.finishTask(7);
+  task = { ...task, attempt: 2 };
+  await pending;
+  assert.equal(finished, 0);
+  task = { ...task, group: 'review', running_via: undefined };
+  await client.finishTask(7, { related: true });
+  assert.deepEqual([asked, finished], [3, 1]);
 });

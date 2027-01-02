@@ -133,6 +133,13 @@ fn panel_detach_keeps_task_live_and_attach_resumes_same_attempt_without_prompt()
     assert_eq!(ready2["ready"]["prompt"], "", "re-attach must never send a duplicate prompt");
     assert_eq!(ready2["ready"]["conversation"], "conv-reload-1");
 
+    // Another restored tab can report first. Keep the original session and permit a retry.
+    writeln!(p2_in, "{}", json!({ "conversation": "unrelated-tab" })).unwrap();
+    p2_in.flush().unwrap();
+    let refused = read_json_line(&mut p2_out);
+    assert!(refused["error"].is_string(), "{refused}");
+    assert_eq!(env.task(1)["session"], "conv-reload-1");
+
     writeln!(p2_in, "{}", json!({ "conversation": "conv-reload-1" })).unwrap();
     p2_in.flush().unwrap();
     assert_eq!(read_json_line(&mut p2_out)["recorded"], "conv-reload-1");
@@ -152,6 +159,39 @@ fn panel_detach_keeps_task_live_and_attach_resumes_same_attempt_without_prompt()
     p2_in.flush().unwrap();
     let _ = read_json_line(&mut p2_out);
     assert!(p2.wait().unwrap().success());
+}
+
+#[test]
+fn attaching_a_restored_tab_cannot_consume_a_new_start_ticket() {
+    let env = Env::new("reload-pending-start-");
+    env.ok(&["add", "--provider", "antigravity", "--place", "panel", "Resume pending"]);
+    let db = Connection::open(env.root.join("project/.entomatica/board.sqlite3")).unwrap();
+    db.execute("UPDATE tasks SET state='review',attempt=1,session='original-tab' WHERE id=1", []).unwrap();
+    drop(db);
+    env.ok(&["requeue", "1"]);
+    env.ok(&["start", "1"]);
+    let ticketed = env.task(1);
+    assert_eq!(ticketed["ticket"], true);
+    let adopted = env.json(&[
+        "adopt", "--provider", "antigravity", "--place", "panel",
+        "--session", "original-tab", "--state", "running", "--json",
+    ]);
+    assert_eq!(adopted["action"], "unchanged");
+    let refused = env.cmd(&["panel", "1", "--attach"]).output().unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("waiting to start"));
+    let after = env.task(1);
+    assert_eq!(after["attempt"], ticketed["attempt"]);
+    assert_eq!(after["ticket"], true);
+    assert_eq!(after["session"], "original-tab");
+    // The real ticket holder can still bind the same session and attempt.
+    let mut panel = env.cmd(&["panel", "1"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut out = BufReader::new(panel.stdout.take().unwrap());
+    let ready = read_json_line(&mut out);
+    assert_eq!(ready["ready"]["attempt"], ticketed["attempt"]);
+    assert_eq!(ready["ready"]["conversation"], "original-tab");
+    writeln!(panel.stdin.as_mut().unwrap(), "{}", json!({ "end": "closed" })).unwrap();
+    assert!(panel.wait().unwrap().success());
 }
 
 #[test]
@@ -340,7 +380,7 @@ fn agy_child_conversations_propagate_activity_and_appear_as_subtasks() {
 }
 
 #[test]
-fn agy_swarm_members_propagate_without_sqlite_parents_and_promote_board_task() {
+fn agy_swarm_members_propagate_without_sqlite_parents_and_keep_task_in_review() {
     let env = Env::new("reload-agy-swarm-");
     let store = env.root.join("user").join(".gemini").join("antigravity");
     let daemon = store.join("daemon");
@@ -403,7 +443,7 @@ fn agy_swarm_members_propagate_without_sqlite_parents_and_promote_board_task() {
     assert_eq!(report.sessions.len(), 1, "swarm worker must not duplicate as top-level: {:?}", report.sessions);
     assert_eq!((report.sessions[0].session_id.as_str(), report.sessions[0].status), (parent_id, FoundStatus::Running));
 
-    // Seed a review Antigravity task with session=parent_id and a reply -> promoted to running via agents with `said` intact.
+    // The parent keeps its reply and review lane while workers run.
     env.ok(&["add", "--provider", "antigravity", "--place", "panel", "Swarm parent card"]);
     let bconn = Connection::open(env.root.join("project/.entomatica/board.sqlite3")).unwrap();
     bconn.execute("UPDATE tasks SET state='review',attempt=1,session=?1 WHERE id=1", [parent_id]).unwrap();
@@ -414,20 +454,20 @@ fn agy_swarm_members_propagate_without_sqlite_parents_and_promote_board_task() {
     let t_list = &listed["tasks"][0];
     let t_show = env.task(1);
     for t in [t_list, &t_show] {
-        assert_eq!((t["group"].as_str(), t["running_via"].as_str(), t["said"].as_str()), (Some("running"), Some("agents"), Some("Waiting on swarm")), "{t}");
+        assert_eq!((t["group"].as_str(), t["running_via"].as_str(), t["said"].as_str()), (Some("review"), Some("agents"), Some("Waiting on swarm")), "{t}");
     }
     let text_list = env.ok(&["list"]);
-    assert!(text_list.contains("subagents") && text_list.contains("0 to review"), "{text_list}");
+    assert!(text_list.contains("subagents") && text_list.contains("1 to review"), "{text_list}");
 
-    // 2. Parked worker (wake_mode=mentions) + idle SQLite -> drops back to review!
+    // 2. A parked worker with idle SQLite clears the activity hint.
     write_members("RUNNING", "mentions", false);
     let t_parked = env.task(1);
     assert_eq!((t_parked["group"].as_str(), t_parked.get("running_via")), (Some("review"), None), "{t_parked}");
 
-    // 3. Parked worker + SQLite busy -> promoted back to running via agents!
+    // 3. The hint returns when SQLite reports work.
     conn.execute("UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_RUNNING',not_fully_idle=1 WHERE conversation_id=?1", [worker_id]).unwrap();
     let t_woke = env.task(1);
-    assert_eq!((t_woke["group"].as_str(), t_woke["running_via"].as_str()), (Some("running"), Some("agents")), "{t_woke}");
+    assert_eq!((t_woke["group"].as_str(), t_woke["running_via"].as_str()), (Some("review"), Some("agents")), "{t_woke}");
 
     // 4. Killed parent never revives even with busy worker!
     conn.execute("UPDATE conversation_summaries SET killed=1 WHERE conversation_id=?1", [parent_id]).unwrap();

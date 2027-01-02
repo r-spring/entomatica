@@ -1,5 +1,5 @@
 //! Interactive view of the same snapshot used by list and the editor feed.
-use super::{clean, flag, label, numbered, scheduled, swarm_compact_tag, swarm_line};
+use super::{clean, flag, label, numbered, related_activity, scheduled, swarm_compact_tag, swarm_line};
 use crate::board::{Board, Snapshot, Task};
 use crate::util::{fsx, hash};
 use anyhow::Result;
@@ -162,6 +162,7 @@ fn inspector(db: &Board, t: &Task, desk: &Desk) -> Result<Vec<Line<'static>>> {
     ];
     for opt in [
         t.pid.map(|n| format!("Process {n}")),
+        related_activity(t).map(str::to_owned),
         t.exit_signal.as_ref().map(|sig| format!("Killed by {sig}")),
         t.exit_code.map(|n| format!("Exit {n}")),
         (!t.account.is_empty()).then(|| format!("Account  {}", clean(&t.account))),
@@ -214,8 +215,7 @@ enum Action { Quit, Terminated(i32), New, Command(&'static str, u32) }
 
 pub(super) fn needs_live_poll(board: &Snapshot) -> bool {
     board.tasks.iter().any(|t| {
-        matches!(t.state.as_str(), "starting" | "running" | "interrupted")
-            || t.group == "running"
+        t.watches_agents()
             || t.held
             || t.ticket
             || t.background.is_some()

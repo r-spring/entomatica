@@ -159,7 +159,12 @@ const PANEL_SPECS = {
   },
 };
 const LANE_MAP = { 'needs-input': 'needs', interrupted: 'needs', failed: 'needs', review: 'review', starting: 'running', running: 'running', queued: 'queued', done: 'done' };
-const laneOf = (t) => LANE_MAP[t.group] || LANE_MAP[t.state] || 'queued';
+const laneOf = (t) => {
+  const live = t.state === 'running' || t.state === 'starting';
+  if (live && t.attention === 'asked') return 'needs';
+  if (t.state === 'review' || (live && t.attention === 'idle')) return 'review';
+  return LANE_MAP[t.group] || LANE_MAP[t.state] || 'queued';
+};
 const isExec = (p) => isFile(p, true);
 const positive = (v) => (isPosInt(v) ? v : undefined);
 const checkCount = (t) => (/^[1-9]\d{0,3}$/.test(String(t).trim()) ? undefined : 'Type a whole number, 1 or more.');
@@ -778,7 +783,7 @@ async function newerInstalledAsync(running, folder, id) {
 
 function syncCoveredBy(active, req) {
   if (!active || !req) return false;
-  const scopeCovered = !active.provider || (active.provider === req.provider && (!active.account || active.account === req.account));
+  const scopeCovered = !active.provider || (active.provider === req.provider && (active.account === undefined || active.account === req.account));
   const freshCovered = active.fresh === undefined || (req.fresh !== undefined && active.fresh <= req.fresh);
   return scopeCovered && freshCovered;
 }

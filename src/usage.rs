@@ -419,7 +419,7 @@ fn read(s: &SignIn) -> (Reading, Option<Vec<models::Model>>) {
 }
 
 pub fn sync(only: Option<&str>, account: Option<&str>, fresh: u64) -> Result<Vec<(SignIn, Reading, bool)>> {
-    let mut wanted: Vec<SignIn> = sign_ins().into_iter().filter(|s| only.is_none_or(|p| s.provider == p)).collect();
+    let mut wanted: Vec<SignIn> = sign_ins_from(&home::accounts()?).into_iter().filter(|s| only.is_none_or(|p| s.provider == p)).collect();
     if let Some(name) = account {
         let provider = only.context("Name the provider the account is for with --provider")?;
         let dir = limits::of(provider, name)?;
@@ -440,7 +440,10 @@ pub fn sync(only: Option<&str>, account: Option<&str>, fresh: u64) -> Result<Vec
                 let Some((idx, s)) = next else { break };
                 let (p, d, a) = (s.provider.clone(), s.dir.clone(), s.account.clone());
                 let item = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                    let _lock = sync_lock(&s.provider, &s.dir).ok();
+                    let _lock = match sync_lock(&s.provider, &s.dir) {
+                        Ok(lock) => lock,
+                        Err(e) => return (s, Reading::default(), false, None, Err(e.context("Could not lock account usage for refresh"))),
+                    };
                     let check_at = time::now_u64();
                     match kept(&s.provider, &s.dir).filter(|r| is_fresh(r, check_at, fresh)) {
                         Some(r) => (s, r, false, None, Ok(())),
@@ -613,6 +616,7 @@ mod tests {
             fs::write(&decoy, b"x").unwrap();
             std::os::unix::fs::symlink(&decoy, &lock_path).unwrap();
             assert!(sync_lock("grok", "").is_err());
+            assert!(matches!(sync(Some("grok"), Some(""), 60), Err(e) if e.to_string().contains("Could not lock")));
         }));
 
         match prev_home { Some(v) => std::env::set_var("ENTOMATICA_HOME", v), None => std::env::remove_var("ENTOMATICA_HOME") }
