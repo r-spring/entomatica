@@ -216,7 +216,7 @@
     { "id": "acct.running", "name": "Tasks running on each account", "css": ".ac-run" },
     { "id": "acct.order", "name": "Arrows for the order they are tried in", "css": ".account-order" },
     { "id": "acct.site", "name": "Account settings on the web", "css": ".acct-gear" },
-    { "id": "acct.note", "name": "What Entomatica keeps of a sign-in", "css": ".accounts > footer > .ac-x" },
+    { "id": "acct.note", "name": "What Entomatica keeps of a sign-in", "css": ".accounts .ac-privacy" },
     { "id": "acct.warm", "name": "A meter is getting full at (%)", "kind": "number", "default": 75, "min": 1, "max": 100 },
     { "id": "acct.hot", "name": "A meter is nearly full at (%)", "kind": "number", "default": 85, "min": 1, "max": 100 },
 

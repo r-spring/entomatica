@@ -179,11 +179,16 @@ pub(crate) fn token_remove(board_id: &str, task: u32, attempt: Option<u32>) {
         }
     }
 }
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct Account {
     pub name: String, pub provider: String,
     #[serde(default)] pub dir: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub found: bool,
+    /// Removed from account choices. Existing tasks can still resolve this name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub hidden: bool,
+}
+impl Account {
+    fn same_folder(&self, other: &Account) -> bool { self.provider == other.provider && spelled(&self.dir) == spelled(&other.dir) }
 }
 pub fn accounts_file() -> Result<PathBuf> { Ok(dir()?.join("accounts.json")) }
 pub fn order_file() -> Result<PathBuf> { Ok(dir()?.join("sign-in-order.json")) }
@@ -191,9 +196,10 @@ pub fn look_file() -> Result<PathBuf> { Ok(dir()?.join("look.json")) }
 
 fn named() -> Result<Vec<Account>> {
     let f = accounts_file()?;
-    if !f.exists() { return Ok(Vec::new()); }
+    if !f.try_exists()? { return Ok(Vec::new()); }
     let mut all: Vec<Account> = serde_json::from_str(&fs::read_to_string(&f)?).with_context(|| format!("{} is not a list of accounts", f.display()))?;
-    for a in &mut all { a.found = false; }
+    // The only stored "found" entries are filters for discovery, never folder definitions.
+    for a in &mut all { if !a.hidden { a.found = false; } }
     Ok(all)
 }
 
@@ -209,7 +215,7 @@ fn nameable(name: &str) -> bool {
         && name != ".."
         && !name.ends_with('.')
         && !path::is_windows_reserved_name(name)
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.@".contains(c))
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.@+".contains(c))
 }
 pub fn sign_in_name(name: &str) -> bool { nameable(name) && !name.starts_with('.') && !name.to_ascii_lowercase().ends_with(".lock") }
 
@@ -231,7 +237,7 @@ fn found() -> Vec<Account> {
             names.sort();
             for name in names {
                 if !all.iter().any(|a| a.provider == provider && a.name == name) {
-                    all.push(Account { dir: folder.join(&name).to_string_lossy().into_owned(), name, provider: provider.into(), found: true });
+                    all.push(Account { dir: folder.join(&name).to_string_lossy().into_owned(), name, provider: provider.into(), found: true, hidden: false });
                 }
             }
         }
@@ -265,11 +271,27 @@ pub fn set_order(provider: &str, dirs: &[String]) -> Result<()> {
     fsx::write_json_atomic_private(&f, &all, true)
 }
 
-pub fn accounts() -> Result<Vec<Account>> {
-    let mut all = named()?;
-    for acct in found() {
-        if !all.iter().any(|a| a.provider == acct.provider && (a.name == acct.name || spelled(&a.dir) == spelled(&acct.dir))) { all.push(acct); }
+// Resolve hidden discoveries against today's folders. A moved folder must not be recreated
+// from a stale record. A user-supplied name, even when hidden, still takes its folder's place.
+fn with_discoveries(stored: Vec<Account>) -> Vec<Account> {
+    let (hidden, mut all): (Vec<_>, Vec<_>) = stored.into_iter().partition(|a| a.found);
+    for mut acct in found() {
+        if all.iter().any(|a| a.same_folder(&acct) || (a.provider == acct.provider && a.name == acct.name)) { continue; }
+        acct.hidden = hidden.iter().any(|a| a.same_folder(&acct));
+        all.push(acct);
     }
+    all
+}
+
+pub(crate) fn all_accounts() -> Result<Vec<Account>> { Ok(with_discoveries(named()?)) }
+
+pub fn hidden_accounts() -> Result<Vec<Account>> {
+    Ok(all_accounts()?.into_iter().filter(|a| a.hidden && (a.dir.is_empty() || Path::new(&a.dir).is_dir())).collect())
+}
+
+pub fn accounts() -> Result<Vec<Account>> {
+    let mut all = all_accounts()?;
+    all.retain(|a| !a.hidden);
     let mut providers = Vec::new();
     for a in &all { if !providers.contains(&a.provider) { providers.push(a.provider.clone()); } }
     let orders = read_orders();
@@ -289,44 +311,95 @@ fn own_sign_ins(provider: &str) -> Result<PathBuf> {
     Ok(dir()?.join("sign-ins").join(provider))
 }
 
-pub fn sign_in_new(name: &str, provider: &str) -> Result<PathBuf> {
-    ensure!(sign_in_name(name), "Name the sign-in with letters, digits and - _ . @, not starting with a dot and not ending in .lock");
+fn check_new_name(name: &str) -> Result<()> {
+    ensure!(sign_in_name(name) && !name.starts_with('-') && name.len() <= 100, "Use up to 100 letters, digits or - _ . @ +. Avoid reserved names, a leading dot or dash, and a trailing dot or .lock");
+    Ok(())
+}
+
+/// Return the actual account (including the original capitalization) and whether it was restored.
+/// Restore alone must never create an empty replacement for a folder that has gone away.
+pub fn sign_in_new(name: &str, provider: &str, restore_only: bool) -> Result<(Account, bool)> {
+    let f = accounts_file()?;
+    let _one = file_lock(&f)?;
+    let mut stored = named()?;
+    let matches: Vec<_> = with_discoveries(stored.clone()).into_iter()
+        .filter(|a| a.provider == provider && a.name.eq_ignore_ascii_case(name)).collect();
+    let existing = match matches.as_slice() {
+        [] => None,
+        [only] => Some(only),
+        many => Some(many.iter().find(|a| a.name == name).context("More than one account matches. Use the exact capitalization")?),
+    };
+    if let Some(back) = existing {
+        ensure!(back.hidden, "A {provider} account already goes by {}. Choose Sign in on that account or use another name", back.name);
+        ensure!(back.dir.is_empty() || Path::new(&back.dir).is_dir(), "The folder for {} is no longer available", back.name);
+        stored.retain(|a| !a.found || !a.same_folder(back));
+        for a in &mut stored {
+            if !a.found && a.provider == provider && a.name == back.name { a.hidden = false; }
+        }
+        fsx::write_json_atomic_private(&f, &stored, true)?;
+        return Ok((Account { hidden: false, ..back.clone() }, true));
+    }
+    ensure!(!restore_only, "No removed {provider} account named {name} is available to restore");
+    check_new_name(name)?;
     let folder = own_sign_ins(provider)?;
-    ensure!(!accounts()?.iter().any(|a| a.provider == provider && a.name.eq_ignore_ascii_case(name)), "A {provider} account already goes by {name}. Choose another name");
     let made = folder.join(name);
-    ensure!(!made.exists(), "{} is already there", made.display());
+    ensure!(!made.try_exists()?, "{} is already there", made.display());
+    path::ensure_private_dir(&dir()?.join("sign-ins"))?;
+    path::ensure_private_dir(&folder)?;
+    let account = Account { name: name.into(), provider: provider.into(), dir: made.to_string_lossy().into_owned(), found: true, hidden: false };
+    let before = stored.len();
+    stored.retain(|a| !a.found || !a.same_folder(&account));
+    if stored.len() != before { fsx::write_json_atomic_private(&f, &stored, true)?; }
     path::ensure_private_dir(&made)?;
-    Ok(made)
+    Ok((account, false))
 }
 
-pub fn sign_in_made(name: &str, provider: &str) -> Result<PathBuf> {
-    let acct = found().into_iter().find(|a| a.name == name && a.provider == provider).context("No such account")?;
-    let (folder, own) = (PathBuf::from(&acct.dir), own_sign_ins(provider)?);
-    ensure!(
-        folder.parent().is_some_and(|p| spelled(&p.to_string_lossy()) == spelled(&own.to_string_lossy())),
-        "{name} is a folder this command did not make ({}), so it is left where it is. Sign it out with  entomatica account logout --provider {provider} --account {name},  or move that folder away yourself",
-        folder.display()
-    );
-    Ok(folder)
+/// Keep a named account's mapping, or remember to skip a discovered folder.
+pub fn sign_in_hide(account: &Account) -> Result<()> {
+    let f = accounts_file()?;
+    let _one = file_lock(&f)?;
+    let mut all = named()?;
+    if account.found {
+        if all.iter().any(|a| a.found && a.same_folder(account)) { return Ok(()); }
+        all.push(Account { hidden: true, ..account.clone() });
+    } else {
+        let alias = all.iter_mut().find(|a| !a.found && a.name == account.name && a.same_folder(account))
+            .context("The account changed. Refresh Accounts and try again")?;
+        alias.hidden = true;
+    }
+    fsx::write_json_atomic_private(&f, &all, true)
 }
 
-pub fn sign_in_away(name: &str, provider: &str, stamp: u64) -> Result<(PathBuf, PathBuf)> {
-    let from = sign_in_made(name, provider)?;
-    let to = folder("removed")?.join(format!("{provider}-{name}-{stamp}"));
-    ensure!(!to.exists(), "{} is already there", to.display());
-    fs::rename(&from, &to).with_context(|| format!("Could not move {}. A program may still be using it: end the sessions on this sign-in first", from.display()))?;
-    Ok((from, to))
+/// Only folders in Entomatica's own sign-in directory can be archived.
+pub fn sign_in_made(account: &Account) -> Result<bool> {
+    if !account.found || !sign_in_name(&account.name) { return Ok(false); }
+    let own = own_sign_ins(&account.provider)?;
+    let from = own.join(&account.name);
+    Ok(Path::new(&account.dir) == from && !path::is_symlink_or_reparse(&from)
+        && !path::is_symlink_or_reparse(&own) && !path::is_symlink_or_reparse(&dir()?.join("sign-ins")))
+}
+
+pub fn sign_in_away(account: &Account, stamp: u64) -> Result<PathBuf> {
+    let _one = file_lock(&accounts_file()?)?;
+    ensure!(self::account(&account.name, &account.provider)? == *account, "The account changed. Refresh Accounts and try again");
+    ensure!(sign_in_made(account)?, "Only a folder Entomatica made can be archived");
+    let from = Path::new(&account.dir);
+    let to = folder("removed")?.join(format!("{}-{}-{stamp}", account.provider, account.name));
+    ensure!(!to.try_exists()? && !path::is_symlink_or_reparse(&to), "{} is already there", to.display());
+    fs::rename(from, &to).with_context(|| format!("Could not move {}. A program may still be using it: end the sessions on this sign-in first", from.display()))?;
+    Ok(to)
 }
 
 pub fn account(name: &str, provider: &str) -> Result<Account> {
-    accounts()?.into_iter().find(|a| a.name == name && a.provider == provider)
+    // One taken off the list still answers to its name, so the tasks already on it keep their conversations.
+    all_accounts()?.into_iter().find(|a| a.name == name && a.provider == provider)
         .with_context(|| format!("No {provider} account is named {name}. See  entomatica account list"))
 }
 
 /// The named sign-in this process itself runs on, when its environment points a provider at one.
 pub(crate) fn account_here(provider: &str) -> Option<String> {
     let dir = env::var(crate::provider::sign_in(provider).0).ok().filter(|d| !d.trim().is_empty())?;
-    accounts().ok()?.into_iter().find(|a| a.provider == provider && !a.dir.is_empty() && spelled(&a.dir) == spelled(&dir)).map(|a| a.name)
+    all_accounts().ok()?.into_iter().find(|a| a.provider == provider && !a.dir.is_empty() && spelled(&a.dir) == spelled(&dir)).map(|a| a.name)
 }
 
 pub(crate) fn claude_dir(name: &str) -> Option<PathBuf> {
@@ -335,7 +408,7 @@ pub(crate) fn claude_dir(name: &str) -> Option<PathBuf> {
 }
 
 pub fn account_add(account: Account) -> Result<()> {
-    ensure!(sign_in_name(&account.name), "Name the account with letters, digits and - _ . @ (not starting or ending with a dot, not a reserved name)");
+    check_new_name(&account.name)?;
     ensure!(crate::provider::PROVIDERS.contains(&account.provider.as_str()), "Unknown provider {}", account.provider);
     if !account.dir.is_empty() {
         let d = Path::new(&account.dir);
@@ -344,8 +417,9 @@ pub fn account_add(account: Account) -> Result<()> {
     let f = accounts_file()?;
     let _one = file_lock(&f)?;
     let mut all = named()?;
-    ensure!(!all.iter().any(|a| a.name == account.name && a.provider == account.provider), "That account is already listed");
-    all.push(Account { found: false, ..account });
+    ensure!(!all.iter().any(|a| !a.found && a.name == account.name && a.provider == account.provider), "That name is already in use. Check account list and account list --hidden");
+    all.retain(|a| !a.found || !a.same_folder(&account));
+    all.push(Account { found: false, hidden: false, ..account });
     fsx::write_json_atomic_private(&f, &all, true)
 }
 
@@ -354,7 +428,7 @@ pub fn account_forget(name: &str, provider: &str) -> Result<bool> {
     let _one = file_lock(&f)?;
     let mut all = named()?;
     let before = all.len();
-    all.retain(|a| !(a.name == name && a.provider == provider));
+    all.retain(|a| a.found || !(a.name == name && a.provider == provider));
     if all.len() == before { return Ok(false); }
     fsx::write_json_atomic_private(&f, &all, true)?;
     Ok(true)

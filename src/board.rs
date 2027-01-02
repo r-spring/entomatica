@@ -1000,6 +1000,19 @@ impl Board {
         }
         Ok(out)
     }
+    /// A starting task has a name but no run yet. A running task can be using this
+    /// folder as its default, even when this process has a different default.
+    pub(crate) fn active_sign_in(&self, provider: &str, name: &str, dir: &str) -> Result<Option<u32>> {
+        let ids = query_vec(&self.db,
+            "SELECT t.id FROM tasks t LEFT JOIN runs r ON r.task=t.id AND r.attempt=t.attempt \
+             WHERE t.provider=?1 AND t.state IN ('starting','running') \
+             AND (t.account=?2 OR (r.dir=?3 AND r.ended IS NULL)) ORDER BY t.id",
+            params![provider, name, dir], |r| r.get::<_, u32>(0))?;
+        for id in ids {
+            if matches!(self.task_readonly(id)?.state.as_str(), "starting" | "running") { return Ok(Some(id)); }
+        }
+        Ok(None)
+    }
     pub fn active_owned_pids(&self) -> Result<HashSet<u32>> {
         type Row = (u32, u32, Option<u32>, Option<String>);
         let rows: Vec<Row> = query_vec(

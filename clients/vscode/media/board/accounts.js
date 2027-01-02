@@ -132,13 +132,21 @@ function paintSignInHints(provider, name, headroom, note, swapped = "") {
 }
 const signInHintEls = () => [el("p", { cls: "cmp-headroom", hidden: true, attr: { "aria-live": "polite" } }), el("p", { cls: "cmp-limit-note warn", hidden: true, role: "status" })];
 
-const signInOpen = new Set(), dailySignIns = new Set();
+const dailySignIns = new Set();
 const signInRefresh = asPart("acct.refresh", iconButton("Refresh", "refresh", () => send("accountSync")));
 signInRefresh.title = "Ask each sign-in’s own program who is signed in and how much is used. No prompt is sent and no model is called."; signInRefresh.dataset.focusKey = "ac-refresh";
 let signInAge = el("span", { cls: "age", hidden: true }), signInAgeKey = "", dailyAsked = false, dailyBusy = false, dailyKey = "", metersOpen = false, signInsKey = "", signInsDeps = null;
 const signInTabs = el("div", { cls: "ac-tabs", ariaLabel: "Show one provider’s sign-ins", attr: { role: "tablist" }, hidden: true }), signInList = el("div", { cls: "ac-list" });
-const signInAdd = asPart("acct.add", el("select", { ariaLabel: "Add account", title: "Add an account. Its own program’s sign-in opens in a terminal.", data: { focusKey: "ac-add" }, onchange() { const p = signInAdd.value; signInAdd.value = ""; if (PROVIDER_NAMES[p]) send("accountAdd", { provider: p }); } },
-  el("option", { value: "", text: "Add account" }), AGENT_PROVIDERS.map(([value, text]) => el("option", { value, text, title: value === "antigravity" ? "Antigravity keeps one Google sign-in for this computer, so this signs it in." : "" }))));
+const signInAdd = asPart("acct.add", el("select", { ariaLabel: "Add account", title: "Add a sign-in or restore a removed account.", data: { focusKey: "ac-add" },
+  onchange() {
+    const p = signInAdd.value; signInAdd.value = "";
+    if (boardUi.accountsProvider && boardUi.accountsProvider !== p) setUi({ accountsProvider: PROVIDER_NAMES[p] ? p : "" });
+    if (p === "restore") send("accountRestore");
+    else if (PROVIDER_NAMES[p]) send("accountAdd", { provider: p });
+  } },
+  el("option", { value: "", text: "Add account" }),
+  AGENT_PROVIDERS.map(([value, text]) => el("option", { value, text: value === "antigravity" ? "Antigravity · Sign in" : text })),
+  el("option", { value: "restore", text: "Restore removed…" })));
 
 const dailyRefresh = button("Refresh", () => askDaily(), "Read the days again from what this computer kept. No provider is asked.", "b-sec", "refresh"); dailyRefresh.dataset.focusKey = "ac-daily-refresh";
 const dailyBody = el("div", { cls: "ac-daily-b" });
@@ -191,8 +199,9 @@ function paintMeters(rows, filter) {
 
 const signInsBox = el("section", { cls: "accounts" },
   el("header", {}, el("h3", { text: "Accounts" }), signInAge, metersButton, signInRefresh, iconButton("Close", "x", () => toggleAccounts(false))),
-  signInTabs, metersBox, signInList, dailyBox,
-  el("footer", {}, signInAdd, acNote("Entomatica asks each program who is signed in and how much is used. It keeps the address, the plan and the percentages, never a password or token.")));
+  signInTabs, el("div", { cls: "ac-scroll", data: { scroll: "sign-ins" } }, metersBox, signInList, dailyBox,
+    acNote("Entomatica keeps the address, plan and usage reported by each program. Passwords and tokens stay with the provider.", "ac-x ac-privacy")),
+  el("footer", {}, signInAdd));
 
 function shownSignIns() {
   const ap = new Set((state.accounts || []).map((a) => a.provider)), tp = new Set((state.tasks || []).map((t) => t.provider));
@@ -231,18 +240,31 @@ const looseRunning = (k, tasks) => {
 };
 function signInEl(r, now, mine = [], peers) {
   const provider = r.provider, name = PROVIDER_NAMES[provider], own = isOwnSignIn(r), account = signInAccount(r), id = `${provider}:${r.dir}`, lim = signInLimit(r, now), read = shownReadings(r, now), at = usageMs(r.at), who = signInWho(r), reachable = own || !!account, signedIn = r.signed_in === true;
-  const act = (l, t, tip) => { const b = button(l, () => send(t, { provider, ...(account ? { account } : {}) }), tip, "b-sec"); b.dataset.focusKey = `${id}:${t}`; return b; };
-  const actions = [!r.missing && signedIn && (provider === "claude" || provider === "codex") && accountSettingsButton({ provider }), !r.missing && reachable && act(signedIn ? "Sign in again" : "Sign in", "accountLogin", `Opens ${name}’s own sign-in in a terminal you can see.`), !r.missing && reachable && signedIn && act("Log out", "accountLogout", `${name}’s own sign-out, in a terminal. You are asked first.`), !own && account && act("Remove", "accountRemove", "Forget this sign-in. You are asked first, and told what happens to its folder.")].filter(Boolean);
-  const manage = actions.length ? withToggle(el("details", { cls: "account-login" }, el("summary", { text: "Manage login", title: "Sign in, log out, open web settings, or remove this account.", data: { focusKey: `${id}:manage` } }), el("div", { cls: "row" }, actions)), signInOpen, id) : null;
-  const state1 = r.missing ? "Its program is not on this computer." : !usageMs(r.asked) ? "Not asked yet. Choose Refresh to ask its program." : r.signed_in === false ? "Nobody is signed in." : "";
-  const sub = [typeof r.email === "string" && r.email ? signInName(r) : "", typeof r.plan === "string" ? r.plan : ""].filter(Boolean), order = signInOrder(r, account, id, peers);
+  const names = Array.isArray(r.accounts) ? r.accounts.filter((n) => typeof n === "string" && n) : [];
+  const act = (label, type, tip, target = account) => {
+    const b = button(label, () => send(type, { provider, ...(target ? { account: target } : {}) }), tip, "b-sec");
+    b.dataset.focusKey = `${id}:${type}:${target}`; return b;
+  };
+  const actions = [
+    !r.missing && signedIn && (provider === "claude" || provider === "codex") && accountSettingsButton({ provider }),
+    !r.missing && reachable && act(signedIn ? "Sign in again" : "Sign in", "accountLogin", `Open ${name} sign-in in a terminal.`),
+    !r.missing && reachable && signedIn && act("Log out", "accountLogout", `Sign out with ${name} in a terminal after confirmation.`),
+    ...names.map((n) => act(own || names.length > 1 ? `Remove ${n}` : "Remove", "accountRemove", `Remove ${n} from Accounts. You’ll see what happens before confirming.`, n)),
+  ].filter(Boolean);
+  const manage = actions.length ? el("div", { cls: "account-login", attr: { role: "group", "aria-label": `Manage ${name} · ${who}` } }, actions) : null;
+  const mismatch = !own && !r.missing && signedIn && r.email && !names.some((n) => n.toLowerCase() === who.toLowerCase()) && names.find((n) => n.includes("@"));
+  const state1 = r.missing ? `${name} is not installed on this computer.` : r.signed_in === false ? "Signed out" : !usageMs(r.asked) ? "Use Refresh to check this sign-in." : "";
+  const sub = [r.email && signInName(r) !== who ? signInName(r) : "", typeof r.plan === "string" ? r.plan : ""].filter(Boolean), order = signInOrder(r, account, id, peers);
   const readText = at ? `Read ${agoText(at)}${now - at > USAGE_STALE ? " · stale reading" : ""}` : "";
   const limText = !lim ? "" : lim.seen ? `Seen at a limit ${agoText(lim.seen)}${lim.text ? `: ${lim.text}` : "."}` : lim.until ? `At its limit until ${limitTime(lim.until, now)}.` : "At its limit.";
   const partialNote = !lim ? scopedLimits(r, now).filter((g) => read.some((x) => x.of === g.name)).map((g) => `${g.name} at 100%${g.until ? ` until ${limitTime(g.until, now)}` : ""}; other models still have room.`).join(" ") : "";
+  const identity = who.split(/(?=@)/).map((part, i) => i ? [el("wbr"), part] : part);
   return el("div", { cls: "account", data: { provider } },
-    el("div", { cls: "ac-h" }, el("span", { cls: "pb", title: name, text: name[0] }), el("div", { cls: "ac-n" }, el("b", { text: who, title: who }), el("span", {}, el("span", { cls: "provider-name", text: name }), sub.map((s) => ` · ${s}`))), order ? el("span", { cls: "ac-a" }, order) : null),
-    acNote(state1), read.map(signInMeter), acNote(limText, "ac-x warn"), acNote(partialNote), acNote(typeof r.error === "string" ? r.error : "", "ac-x warn"),
-    mine.length ? runningList(mine) : null, readText || manage ? el("div", { cls: "account-status" }, el("span", { text: readText, title: at ? stamp(at) : "" }), manage) : null);
+    el("div", { cls: "ac-h" }, el("span", { cls: "pb", title: name, text: name[0] }), el("div", { cls: "ac-n" }, el("b", { title: who }, identity), el("span", {}, el("span", { cls: "provider-name", text: name }), sub.map((s) => ` · ${s}`))), order ? el("span", { cls: "ac-a" }, order) : null),
+    acNote(state1), mismatch ? acNote(`Signed in as ${who}. To use ${mismatch}, choose Sign in again.`, "ac-x warn") : null,
+    read.map(signInMeter), acNote(limText, "ac-x warn"), acNote(partialNote), acNote(!r.missing && typeof r.error === "string" ? r.error : "", "ac-x warn"),
+    readText || manage ? el("div", { cls: "account-status" }, readText ? el("span", { text: readText, title: stamp(at) }) : null, manage) : null,
+    mine.length ? runningList(mine) : null);
 }
 function paintSignIns() {
   if (!usageOn() || !boardUi.accounts) return;
@@ -256,14 +278,14 @@ function paintSignIns() {
   const ageKey = busy ? "busy" : String(newest || "");
   if (ageKey !== signInAgeKey) {
     signInAgeKey = ageKey;
-    const age = busy ? el("span", { cls: "age", text: "Refreshing\u2026" }) : newest ? ageSpan(newest, "full") : el("span", { cls: "age", hidden: true });
+    const age = busy ? el("span", { cls: "age", text: "Refreshing\u2026" }) : newest ? ageSpan(newest, "short") : el("span", { cls: "age", hidden: true });
     signInAge.replaceWith(age); signInAge = age;
   }
   paintDaily();
   const live = runningNow(), minBucket = Math.floor(now / 60_000);
-  const deps = [state.usage, state.limits, state.accounts, state.live, busy, filter, signInOpen.size, minBucket, rows.length, modelsRev, metersOpen, state.look?.meters, partsSig()];
+  const deps = [state.usage, state.limits, state.accounts, state.live, state.tasks, busy, filter, minBucket, rows.length, modelsRev, metersOpen, state.look?.meters, partsSig()];
   if (signInsDeps && sameRefs(deps, signInsDeps)) return;
-  const key = rawHash([state.usage, state.limits, state.accounts, busy, filter, [...signInOpen], minBucket, rows.length, live.map(runSig), modelsRev, metersOpen, state.look?.meters, partsSig()]);
+  const key = rawHash([state.usage, state.limits, state.accounts, busy, filter, minBucket, rows.length, live.map(runSig), modelsRev, metersOpen, state.look?.meters, partsSig()]);
   signInsDeps = deps;
   if (key === signInsKey) return;
   signInsKey = key;
@@ -292,7 +314,7 @@ function paintSignIns() {
   }
   for (const r of visible) {
     const mine = tasksByRow.get(r) || [], peers = peersByProv.get(r.provider);
-    entries.push({ key: `r:${r.provider}:${r.dir}`, sig: rawHash([r, mine.map(runSig), signInLimit(r, now), peers?.length || 0, peers?.indexOf(r) ?? -1, signInOpen.has(`${r.provider}:${r.dir}`), minBucket, state.look?.meters, modelsRev]), render: () => signInEl(r, now, mine, peers) });
+    entries.push({ key: `r:${r.provider}:${r.dir}`, sig: rawHash([r, mine.map(runSig), signInLimit(r, now), peers?.length || 0, peers?.indexOf(r) ?? -1, minBucket, state.look?.meters, modelsRev]), render: () => signInEl(r, now, mine, peers) });
   }
   for (const k of [...AGENT_PROVIDERS.map(([p]) => p), "none"]) {
     const mine = looseByProv.get(k);

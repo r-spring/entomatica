@@ -160,7 +160,9 @@ class Client {
   onTerminalClosed(closed) {
     let ours = false;
     for (const [id, term] of this.terminals) if (term === closed) { ours = true; this.terminals.delete(id); this.terminalStarts.delete(id); this.closedHere(id); }
-    for (const [map, fn] of [[this.jobs, (v) => this.jobEnded(v, closed.exitStatus)], [this.refines, (v) => this.refineEnded(v, closed.exitStatus)], [this.signIns, (v) => this.syncSignIns({ ...v, wait: true })]]) {
+    // Login and logout already read this account. Refresh the feed without asking the provider twice.
+    if (this.signIns.delete(closed)) ours = true;
+    for (const [map, fn] of [[this.jobs, (v) => this.jobEnded(v, closed.exitStatus)], [this.refines, (v) => this.refineEnded(v, closed.exitStatus)]]) {
       const hit = map.get(closed);
       if (hit) { ours = true; map.delete(closed); fn(hit); }
     }
@@ -699,6 +701,7 @@ const MESSAGE_HANDLERS = {
   previousTask(m, w) { return typeof m.requestId === 'string' && m.requestId.length <= 64 ? this.previousTask(m.requestId, w) : undefined; },
   accountLogin(m) { return this.signInOrOut(m, false); },
   accountLogout(m) { return this.signInOrOut(m, true); },
+  accountRestore() { return this.restoreSignIn(); },
   schedule(m, _, id) { return id && ['reset', 'at', 'cancel'].includes(m.how) ? this.scheduleTask(id, m.how) : undefined; },
   clearNotifications() { this.bell.clear(); },
   markNotificationsRead() { this.bell.markAllRead(); },

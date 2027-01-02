@@ -109,6 +109,8 @@ fn kept(p: &str, dir: &str) -> Option<Reading> {
     let r: Reading = serde_json::from_slice(&fs::read(file(p, dir).ok()?).ok()?).ok()?;
     (r.provider == p && r.dir == dir).then_some(r)
 }
+/// A replacement login must not inherit the last user's identity or usage.
+pub(crate) fn forget(p: &str, dir: &str) { if let Ok(f) = file(p, dir) { let _ = fs::remove_file(f); } }
 fn keep(r: &Reading) -> Result<()> { fsx::write_json_atomic_private(&file(&r.provider, &r.dir)?, r, false)?; let _ = history::record(r); Ok(()) }
 fn reset(v: &Value) -> Option<u64> {
     match v { Value::String(s) => seconds(s), Value::Number(_) => v.as_f64().filter(|a| a.is_finite() && *a > 0.0).map(|a| a.round() as u64), _ => None }
@@ -379,7 +381,7 @@ fn is_fresh(r: &Reading, now: u64, fresh: u64) -> bool {
     fresh > 0 && r.error.is_empty() && now.saturating_sub(r.asked) < fresh
 }
 
-fn sync_lock(p: &str, dir: &str) -> Result<fs::File> {
+pub(crate) fn sync_lock(p: &str, dir: &str) -> Result<fs::File> {
     let dir_path = folder()?;
     crate::util::path::ensure_private_dir(&dir_path)?;
     let name = limits::file_name(p, dir);
@@ -589,6 +591,7 @@ mod tests {
                 provider: "grok".into(),
                 dir: String::new(),
                 found: false,
+                hidden: false,
             })
             .unwrap();
             assert_eq!(grok_identity_dir("work"), Some(user.join(".grok")));

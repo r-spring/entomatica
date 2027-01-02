@@ -116,7 +116,7 @@ const RE = {
   pref: /^ui\.[a-z0-9._-]{1,61}$/, refineId: /^[A-Za-z0-9-]{1,40}$/,
   stopCannot: /cannot take a stop from the board/, stopNoOwner: /has no owner/,
   refName: /^(?!-)[^\u0000-\u0020\u007f~^:?*[\\]{1,250}$/, commit: /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/,
-  account: /^(?!-)(?!\.+$)[A-Za-z0-9._@-]{1,100}$/, docName: /^(?!-)[^\\/:*?"<>|\r\n]{1,200}\.md$/i,
+  account: /^(?![-.])(?!.*\.(?:lock)?$)[A-Za-z0-9._@+-]{1,100}$/i, docName: /^(?!-)[^\\/:*?"<>|\r\n]{1,200}\.md$/i,
   stamp: /^[0-9a-f]{16}$/, promptId: /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/,
   horizonId: /^[A-Za-z0-9_-]{1,64}$/, codexThread: /^[A-Za-z0-9._:-]{1,200}$/,
   grokSession: /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/, planVar: /^[A-Za-z0-9_.-]{1,64}$/,

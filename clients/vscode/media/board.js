@@ -149,7 +149,7 @@ function pruneDeletedTasks(ids) {
 function clearBoardRuntime() {
   state.addon = null; state.addonSlots = []; state.addonSlotsSig = ""; state.addonSlotsRev = (state.addonSlotsRev || 0) + 1; state.measure = null;
   snapshotReady = false; bumpBoardTasksRev(); indexedBoardRev = -1; indexedAgentsRunRev = -1; renderRunningWhy = new Map();
-  for (const c of [timelines, adapted, changesAsked, delegationSeen, delegationAsked, detailRevs, changesRevs, openPrompts, showAll, detailOpen, briefOpen, turnsAll, openTimelines, openDelegationLogs, typeof openLoose !== "undefined" ? openLoose : null, partsOpen, cardTermFellBack, typeDrafts, typeSent, signInOpen, dailySignIns]) c?.clear?.();
+  for (const c of [timelines, adapted, changesAsked, delegationSeen, delegationAsked, detailRevs, changesRevs, openPrompts, showAll, detailOpen, briefOpen, turnsAll, openTimelines, openDelegationLogs, typeof openLoose !== "undefined" ? openLoose : null, partsOpen, cardTermFellBack, typeDrafts, typeSent, dailySignIns]) c?.clear?.();
   if (typeof delegationRevs !== "undefined") delegationRevs.clear();
   if (typeof disposeCardTerminals === "function") disposeCardTerminals();
   if (typeof resetDaily === "function") resetDaily(); if (typeof lhLastInsights !== "undefined") lhLastInsights = null;

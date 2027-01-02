@@ -1251,9 +1251,10 @@ function syncComposer({ force = false } = {}) {
     else if (fresh && composerPickFree && reading && provider && !(first && draft.account)) { const saved = boardPref("account." + provider, null); if (typeof saved === "string") account = saved; }
     const places = placeOptions(provider);
     fillSelect(placeBox, places); placeBox.value = places.some(([v]) => v === place) ? place : "terminal";
-    fillAgentSignInSelect(providerBox, [["", "No agent · a terminal"], ...AGENT_PROVIDERS], { keepProvider: provider, keepAccount: account });
+    fillAgentSignInSelect(providerBox, [["", "No agent · a terminal"], ...AGENT_PROVIDERS]);
     let resolved = provider && names.includes(account) ? account : "";
     if (((fresh && composerPickFree) || fromBoard) && reading && provider) { const pick = signInPick(provider, resolved); resolved = pick.name; accountSwap = pick.note; }
+    if (provider && account && !names.includes(account)) accountSwap = `“${account}” left the list. This draft now uses ${resolved || "this computer’s sign-in"}.`;
     composerPickFree = false;
     setComposerChoice(provider, resolved); lastComposerProvider = composerProvider(); draft.account = composerAccount();
     replaceKids(modelList, (MODEL_HINTS[provider] || []).map((value) => el("option", { value })));

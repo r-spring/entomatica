@@ -15,6 +15,80 @@ pageTest('a sign-in whose usage has not been read yet leaves the board drawn', '
   assert.equal(await page.evaluate(() => accountRoom.textContent), 'Usage unknown');
 });
 
+pageTest('Add and restore stay visible above a long list and account buttons target the chosen sign-in', 'command=0.35.2&view=sidebar&accounts=1', async (page, { sent }) => {
+  const box = page.getByRole('dialog', { name: 'Accounts' });
+  const add = box.getByRole('combobox', { name: 'Add account' });
+  await add.waitFor();
+  const visible = () => add.evaluate((e) => {
+    const r = e.getBoundingClientRect();
+    return document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === e;
+  });
+  assert.ok(await visible());
+  await box.locator('.ac-scroll').evaluate((e) => { e.scrollTop = e.scrollHeight; });
+  assert.ok(await visible());
+  await box.locator('.ac-tab[data-provider="claude"]').click();
+  await add.selectOption('codex');
+  assert.equal(await box.locator('.ac-tab.on').getAttribute('data-provider'), 'codex');
+  await add.selectOption('restore');
+  assert.equal(await box.locator('.ac-tab.on').textContent(), 'All');
+  assert.equal(await add.inputValue(), '');
+  assert.deepEqual((await sent('accountAdd')).at(-1), { type: 'accountAdd', provider: 'codex' });
+  assert.equal((await sent('accountRestore')).length, 1);
+  const work = box.locator('.account').filter({ hasText: 'work@example.com' });
+  await work.getByRole('button', { name: 'Remove', exact: true }).click();
+  assert.deepEqual((await sent('accountRemove')).at(-1), { type: 'accountRemove', provider: 'claude', account: 'work' });
+  const home = box.locator('.account').filter({ hasText: 'Signed out' });
+  await home.getByRole('button', { name: 'Sign in', exact: true }).click();
+  assert.deepEqual((await sent('accountLogin')).at(-1), { type: 'accountLogin', provider: 'claude', account: 'home' });
+  assert.equal(await home.getByRole('button', { name: 'Log out' }).count(), 0);
+  await box.getByRole('button', { name: 'Remove personal' }).click();
+  assert.deepEqual((await sent('accountRemove')).at(-1), { type: 'accountRemove', provider: 'codex', account: 'personal' });
+  assert.ok(await box.locator('.ac-privacy').isVisible());
+  await page.evaluate(() => savePart('acct.note', false));
+  assert.ok(await box.locator('.ac-privacy').isHidden());
+  assert.ok(await visible());
+}, { width: 360, height: 680 });
+
+pageTest('Accounts warns on a different login and still offers removal without an installed program', 'command=0.35.2&view=sidebar&accounts=1', async (page, { sent }) => {
+  const box = page.getByRole('dialog', { name: 'Accounts' });
+  await box.waitFor();
+  const expected = 'work+design@example.com', alias = 'team+planning-and-illustration-with-a-long-name@example.com';
+  await say(page, { type: 'usage', usage: [
+    { provider: 'claude', accounts: [expected], dir: 'work', signed_in: true, email: 'another@example.com', asked: 123, windows: [] },
+    { provider: 'codex', accounts: ['desk'], dir: 'desk', missing: true, windows: [] },
+    { provider: 'codex', accounts: [alias, 'team@example.com'], dir: 'studio', signed_in: true, email: 'team@example.com', windows: [] },
+    { provider: 'grok', accounts: [], dir: '', default: true, windows: [] },
+  ] });
+  assert.match(await box.locator('.account .warn').first().innerText(), /Signed in as another@example.com.*work\+design@example.com/);
+  const missing = box.locator('.account').filter({ hasText: 'Codex is not installed' });
+  assert.equal(await missing.getByRole('button', { name: 'Sign in' }).count(), 0);
+  await missing.getByRole('button', { name: 'Remove' }).click();
+  assert.deepEqual((await sent('accountRemove')).at(-1), { type: 'accountRemove', provider: 'codex', account: 'desk' });
+  const shared = box.locator('.account').filter({ hasText: alias });
+  assert.equal(await shared.locator('.warn').count(), 0, 'one of the names already matches the login');
+  assert.ok(await shared.locator('.ac-n > *').evaluateAll((labels) => labels.length && labels.every((e) => e.scrollWidth <= e.clientWidth)), 'the full email and aliases are readable in a narrow sidebar');
+  await shared.getByRole('button', { name: 'Remove ' + alias }).click();
+  assert.deepEqual((await sent('accountRemove')).at(-1), { type: 'accountRemove', provider: 'codex', account: alias });
+  assert.equal(await box.locator('.account[data-provider="grok"]').getByRole('button', { name: /Remove/ }).count(), 0);
+  assert.ok(await box.locator('.ac-task').count(), 'tasks whose sign-in is off the list stay visible');
+  assert.ok(await box.locator('.ac-scroll').evaluate((e) => e.scrollWidth <= e.clientWidth));
+}, { width: 320, height: 640 });
+
+pageTest('New task drops a removed account from the choices and explains the change without losing the draft', 'command=0.35.2&view=editor&compose=1', async (page) => {
+  const before = await page.evaluate(() => {
+    providerBox.value = 'claude:home'; providerBox.dispatchEvent(new Event('change'));
+    promptBox.value = 'Keep this draft'; promptBox.dispatchEvent(new Event('input'));
+    return { selected: composerAccount(), accounts: state.accounts };
+  });
+  assert.equal(before.selected, 'home');
+  await say(page, { type: 'accounts', accounts: before.accounts.filter((a) => a.name !== 'home') });
+  const choice = () => page.evaluate(() => [composerAccount(), [...providerBox.options].some((o) => o.value === 'claude:home'), promptBox.value]);
+  assert.deepEqual(await choice(), ['', false, 'Keep this draft']);
+  assert.match(await page.evaluate(() => accountNote.hidden ? '' : accountNote.textContent), /home.*computer’s sign-in/);
+  await say(page, { type: 'accounts', accounts: before.accounts });
+  assert.deepEqual(await choice(), ['', true, 'Keep this draft']);
+});
+
 pageTest('a half-written subtask is still a subtask after the page is loaded again', 'command=0.28.0&view=editor&compose=1', async (page) => {
   const parent = await page.evaluate(() => { const t = state.tasks[0]; composeSubtask(t); promptBox.value = 'Fix the nav'; rememberDraft(); return t.id; });
   const draft = await page.evaluate(() => vscode.getState().draft);
