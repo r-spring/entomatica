@@ -162,6 +162,56 @@ fn panel_detach_keeps_task_live_and_attach_resumes_same_attempt_without_prompt()
 }
 
 #[test]
+fn panel_owner_crash_mid_message_preserves_the_recorded_session_for_one_replacement() {
+    let env = Env::new("reload-owner-crash-");
+    env.ok(&["add", "--provider", "antigravity", "--place", "panel", "--prompt", "Send once", "Interrupted owner"]);
+    env.ok(&["start", "1"]);
+    let open = |args: &[&str]| {
+        let mut child = env.cmd(args).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        let ready = read_json_line(&mut out);
+        (child, out, ready["ready"].clone())
+    };
+    let (mut owner, mut out, first) = open(&["panel", "1"]);
+    assert!(first["prompt"].as_str().unwrap().contains("Send once"));
+    let input = owner.stdin.as_mut().unwrap();
+    writeln!(input, "{}", json!({ "conversation": "conv-crash" })).unwrap();
+    assert_eq!(read_json_line(&mut out)["recorded"], "conv-crash");
+
+    // Only the disposable CLI owns this mock panel. Lose it halfway through a close message,
+    // before a graceful detach or EOF can mark the attempt as ended.
+    input.write_all(br#"{"end":"closed","why":"incomplete"#).unwrap();
+    owner.kill().unwrap();
+    assert!(!owner.wait().unwrap().success());
+    let interrupted = env.json(&["list", "--json"]);
+    let task = &interrupted["tasks"][0];
+    assert_eq!(task["state"], "interrupted");
+    assert_eq!(task["group"], "needs-input");
+    assert_eq!(task["session"], "conv-crash");
+    assert_eq!(task["attempt"], first["attempt"]);
+    assert_eq!(interrupted["occupied"], 1);
+
+    let attach = &["panel", "1", "--attach"];
+    let (mut next, mut out, ready) = open(attach);
+    assert_eq!(ready["attempt"], first["attempt"]);
+    assert_eq!(ready["conversation"], "conv-crash");
+    assert_eq!(ready["prompt"], "");
+    let duplicate = env.cmd(attach).output().unwrap();
+    assert!(!duplicate.status.success());
+    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("already owns"));
+    let input = next.stdin.as_mut().unwrap();
+    writeln!(input, "{}", json!({ "conversation": "conv-crash" })).unwrap();
+    assert_eq!(read_json_line(&mut out)["recorded"], "conv-crash");
+    assert_eq!(env.task(1)["state"], "running");
+    writeln!(input, "{}", json!({ "end": "closed" })).unwrap();
+    assert!(next.wait().unwrap().success());
+    let after = env.json(&["list", "--json"]);
+    assert_eq!(after["occupied"], 0);
+    assert_eq!(after["tasks"][0]["attempt"], first["attempt"]);
+    assert_eq!(after["tasks"][0]["session"], "conv-crash");
+}
+
+#[test]
 fn attaching_a_restored_tab_cannot_consume_a_new_start_ticket() {
     let env = Env::new("reload-pending-start-");
     env.ok(&["add", "--provider", "antigravity", "--place", "panel", "Resume pending"]);

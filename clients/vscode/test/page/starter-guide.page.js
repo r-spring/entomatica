@@ -24,6 +24,21 @@ pageTest('Starter offers a readable example in a narrow sidebar and edits it wit
   assert.deepEqual((await sent()).filter((m) => ['add', 'refine', 'start'].includes(m.type)), []);
 }, { width: 320, height: 680 });
 
+pageTest('Starter rechecks the draft when it changes between rendering and clicking', empty + '&view=editor', async (page) => {
+  const guide = firstTask(page), box = page.locator('#task-prompt');
+  await guide.getByRole('button', { name: 'Edit example' }).evaluate((button) => {
+    promptBox.value = 'Arrived since render';
+    button.click();
+  });
+  assert.equal(await box.inputValue(), 'Arrived since render');
+  await page.keyboard.press('Escape');
+  await guide.getByRole('button', { name: 'Continue draft' }).evaluate((button) => {
+    promptBox.value = '';
+    button.click();
+  });
+  assert.equal(await box.inputValue(), '');
+});
+
 pageTest('Starter preserves a restored title-only draft and remembers dismissal across resizes', empty + '&view=editor&compose=1&title=Keep', async (page) => {
   const guide = firstTask(page), box = page.locator('#task-prompt');
   await box.waitFor();

@@ -239,8 +239,15 @@ class Client {
   postRaw(message) {
     const defer = Boolean(message && DEFER_WHEN_HIDDEN.has(message.type));
     for (const s of this.sinks) {
-      if (!defer || sinkVisible(s)) s.webview.postMessage(message);
-      else { s.dirty = true; if (s.dirtyTypes) s.dirtyTypes.add(message.type); }
+      if (defer && !sinkVisible(s)) {
+        s.dirty = true;
+        if (s.dirtyTypes) s.dirtyTypes.add(message.type);
+        continue;
+      }
+      // Retained views may still be running an older copy of the board script.
+      if (message?.type === 'board' && message.patch && !s.boardPatches) {
+        s.webview.postMessage({ type: 'board', trusted: this.trusted, board: this.board, revision: this.boardRev });
+      } else s.webview.postMessage(message);
     }
   }
   post(message) {
@@ -664,7 +671,8 @@ const MESSAGE_HANDLERS = {
   boardSnapshot(_, w) {
     if (this.state?.mode === 'board' && this.board) w.postMessage({ type: 'board', trusted: this.trusted, board: this.board, revision: this.boardRev });
   },
-  async ready(_, w) {
+  async ready(m, w) {
+    for (const s of this.sinks) if (s.webview === w) s.boardPatches = m.boardPatches === true;
     if (!this.state) await this.refresh();
     this.greet(w);
     if (this.asked) { w.postMessage(this.asked); this.asked = undefined; }

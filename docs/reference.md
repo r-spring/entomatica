@@ -187,7 +187,7 @@ Adding, signing in and out, ordering and removing are yours alone, as `account s
 - `account remove NAME --provider P --logout` signs out and moves an Entomatica sign-in folder, including its conversations, to `~/.entomatica/removed/`. It prints the archive path. The current default and sign-ins in use by running tasks are protected. If sign-out fails the folder stays in place. Folders discovered outside Entomatica are never moved.
 - Without either flag, `account remove NAME --provider P` forgets a name given with `account add`, hides an externally discovered folder, or archives an Entomatica sign-in folder unless the last reading shows someone signed in. Forgetting a name can reveal the original folder name again.
 
-`entomatica account sync` asks each sign-in's own program who is signed in and how much of each allowance is used, and keeps the answers in `~/.entomatica/usage/`. Only you can run it, and the command has no timer of its own: a client may run it for you. No prompt is sent and no model is called:
+`entomatica account sync` asks each sign-in's own program who is signed in and how much of each allowance is used. It saves the answers in `~/.entomatica/usage/`. A client can schedule these checks. The command has no timer of its own and sends no prompts or model requests.
 
 To refresh only the default sign-in, pass an explicit empty name, for example `entomatica account sync --provider codex --account ""`. Omitting the account selects all of that provider's sign-ins.
 

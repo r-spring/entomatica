@@ -92,8 +92,9 @@
     const canFill = () => !promptBox.value && BoardDrafts.isDraftEmpty(composerDraft()) && !promptGate.busy && dictating?.target !== "prompt";
     const example = el("blockquote", { text: sample });
     const edit = button("Edit example", () => {
+      const wantsExample = !example.hidden;
       openComposer();
-      if (!canFill()) return;
+      if (!wantsExample || !canFill()) return;
       withComposer(() => { promptBox.value = sample; }, "Example added to your draft. Nothing has started.");
       rememberDraft();
     }, "", "b-sec");

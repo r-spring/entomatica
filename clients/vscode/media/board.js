@@ -331,4 +331,4 @@ function boardTick(forceAges = false) {
   if (tickCount % 60 === 0 && usageOn()) paintUsage();
 }
 document.addEventListener("visibilitychange", () => { document.body.classList.toggle("page-hidden", document.hidden); if (!document.hidden) boardTick(true); });
-setInterval(boardTick, 1000); render(); send("ready");
+setInterval(boardTick, 1000); render(); send("ready", { boardPatches: true });

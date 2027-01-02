@@ -747,7 +747,9 @@ test('lost feed pipes reconnect once, retain accounts and ignore stale frames', 
 test('board patches require the acknowledged base and new views get full rows', async (t) => {
   const s = await open(t, true, { command: '0.36.1' });
   const page = s.page();
-  await page.tell({ type: 'ready' });
+  await page.tell({ type: 'ready', boardPatches: true });
+  const legacy = s.page();
+  await legacy.tell({ type: 'ready' });
   const feed = s.fake.feeds[0];
   const tasks = [1, 2].map(id => ({ id, title: String(id), state: 'queued' }));
   feed.say({ type: 'board', board: { ...s.fake.board, tasks }, trusted: true, revision: 1 });
@@ -756,6 +758,7 @@ test('board patches require the acknowledged base and new views get full rows', 
   feed.say({ type: 'board_patch', tasks: patch, base: 1, revision: 2 });
   assert.equal(s.client.task(1), one);
   assert.deepEqual(page.last('board'), { type: 'board', patch, base, revision: base + 1 });
+  assert.deepEqual(legacy.last('board').board.tasks, [one, patch[0]]);
   assert.deepEqual(feed.asked.filter(r => r.type === 'board_ack').map(r => r.revision), [1, 2]);
   const other = s.page();
   await other.tell({ type: 'ready' });
@@ -764,6 +767,40 @@ test('board patches require the acknowledged base and new views get full rows', 
   assert.deepEqual(page.last('board'), other.last('board'));
   feed.say({ type: 'board_patch', tasks: patch, base: 1, revision: 2 });
   assert.equal(feed.asked.at(-1).type, 'refresh');
+});
+
+test('a reader restart discards a torn patch and requires a new snapshot before reusing revisions', async (t) => {
+  const s = await open(t, true, { command: '0.36.1' });
+  const page = s.page();
+  await page.tell({ type: 'ready', boardPatches: true });
+  const task = { id: 1, title: 'Original', state: 'queued' };
+  const snapshot = (title) => ({ type: 'board', board: { ...s.fake.board, tasks: [{ ...task, title }] }, trusted: true, revision: 1 });
+  const patch = (title) => ({ type: 'board_patch', tasks: [{ ...task, title }], base: 1, revision: 2 });
+  const old = s.fake.feeds[0];
+  old.say(snapshot(task.title));
+  const base = page.last('board').revision;
+  const line = JSON.stringify(patch('Stale')) + '\n';
+  old.stdout.emit('data', line.slice(0, -4));
+  old.emit('close', 1);
+  assert.equal(s.client.task(1).title, 'Original');
+  assert.deepEqual(old.asked.filter(r => r.type === 'board_ack').map(r => r.revision), [1]);
+
+  const next = fakeChild();
+  s.fake.follow = () => next;
+  await s.client.refresh();
+  next.say({ type: 'hello', protocol: 1, command: '0.36.1' });
+  next.say(patch('Premature'));
+  assert.equal(next.asked.at(-1).type, 'refresh');
+  assert.equal(s.client.task(1).title, 'Original');
+  next.say(snapshot('Recovered'));
+  old.stdout.emit('data', line.slice(-4));
+  assert.equal(s.client.task(1).title, 'Recovered');
+  assert.equal(page.last('board').revision, base + 1);
+  next.say(patch('Current'));
+  assert.equal(s.client.task(1).title, 'Current');
+  assert.equal(page.last('board').base, base + 1);
+  assert.deepEqual(next.asked.filter(r => r.type === 'board_ack').map(r => r.revision), [1, 2]);
+  assert.equal(s.fake.sent('start').length, 0);
 });
 
 test('a stalled snapshot retries only the reader and can recover a board over 4 MiB', async (t) => {
